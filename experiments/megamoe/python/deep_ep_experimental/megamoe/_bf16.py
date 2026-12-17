@@ -50,7 +50,9 @@ def prepare_plan(b, bs, limit, save_type):
     mode = b.gmm1_save_type if save_type is None else save_type
     if not b.need_grad:
         mode = "none"
+    k3_situ = getattr(b, "_k3_situ", False)
     key = (
+        k3_situ,
         bs,
         b.hidden,
         b.intermediate_hidden,
@@ -78,6 +80,8 @@ def prepare_plan(b, bs, limit, save_type):
             b.ranks_per_node,
             **transport,
         )
+        if k3_situ:
+            plan._use_k3_situ()
         plan.prepare(
             bs,
             b.hidden,

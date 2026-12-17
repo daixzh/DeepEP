@@ -2207,7 +2207,9 @@ extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
         mega_moe_moonep_rank<8><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, rank_prefix, admit, signature, probabilities, topk, fp32, integrated_admission);
     } else if (world == 32) {
         mega_moe_moonep_rank<32><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32, integrated_admission);
-    } else {
+    } else if (world == 64) {
         mega_moe_moonep_rank<64><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32, integrated_admission);
+    } else if (world == 128) {
+        mega_moe_moonep_rank<128><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32, integrated_admission);
     }
 }

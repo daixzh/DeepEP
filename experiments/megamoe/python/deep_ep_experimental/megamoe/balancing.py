@@ -23,7 +23,8 @@ from .balancing_plan import FixedOwnerPlan, proportional_rank_plan, plan_expert_
 from .validation import collective_check
 
 
-_SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64)
+_SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
+_PROPORTIONAL_EP_SIZES = (8, 32, 64, 128)
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,7 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
 
 
 class BalancedBF16Buffer:
-    """Collective operator state for EP2/4/8/16/32/64 with at most 32 home + 32 replicas.
+    """Collective operator state for EP2/4/8/16/32/64/128 with at most 32 home + 32 replicas.
 
     ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
     the ordinary BF16 API meanings; users never provide physical parameters.
@@ -167,7 +168,7 @@ class BalancedBF16Buffer:
         error = None
         try:
             if world not in _SUPPORTED_EP_SIZES:
-                raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32/64")
+                raise ValueError("Balanced BF16 currently supports EP2/4/8/16/32/64/128")
             integer("num_experts", num_experts, world, 32 * world)
             if num_experts % world:
                 raise ValueError("logical experts must divide EP")
@@ -177,8 +178,10 @@ class BalancedBF16Buffer:
                 raise ValueError(f"unknown planner {planner!r}; supported: tile, moonep_plus, {', '.join(RANK_PLANNERS)}")
             if num_experts + world * replica_slots > 2048:
                 raise ValueError("at most 2048 global physical expert slots")
-            if planner == "moonep_rank_proportional" and (world not in (8, 32, 64) or replica_slots != num_experts // world):
-                raise ValueError("proportional planner requires EP8/32/64 and one replica slot per home slot")
+            if planner == "moonep_rank_proportional" and (
+                world not in _PROPORTIONAL_EP_SIZES or replica_slots != num_experts // world
+            ):
+                raise ValueError("proportional planner requires EP8/32/64/128 and one replica slot per home slot")
             if planner in ("moonep_plus", "moonep_rank", "moonep_rank_prefix_proportional") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if gradient_return not in ("tile", "staged"):
@@ -482,6 +485,7 @@ def balanced_bf16_mega_moe(
     if not isinstance(sym_buffer, BalancedBF16Buffer):
         raise TypeError("balanced_bf16_mega_moe requires a BalancedBF16Buffer")
     owner, b = sym_buffer, sym_buffer._buffer
+    k3_situ = getattr(owner, "_k3_situ", False)
     with b._lock:
         error, bs, gradients, limit = None, None, False, 0.0
         shared_weights, shared_width = (), 0
@@ -524,6 +528,9 @@ def balanced_bf16_mega_moe(
                 for t in (owner.x, owner.topk_idx, owner.topk_weights, l1_weights, l2_weights, *shared_weights)
             ):
                 raise ValueError("y must not alias an input")
+            if k3_situ and (activation_clamp is not None or fused or owner.gmm1_save_type != "bf16"):
+                raise ValueError("K3 SiTU requires unclipped BF16, with shared experts in MM")
+            b._k3_situ = k3_situ
             limit = 0.0 if activation_clamp is None else float(activation_clamp)
             if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
                 raise ValueError("activation_clamp must be a finite nonnegative float")
@@ -538,7 +545,7 @@ def balanced_bf16_mega_moe(
             error = str(failure)
         signature = None if error else (
             bs, gradients, limit, str(getattr(owner.topk_weights, "dtype", None)),
-            owner._sequence, owner.gradient_return, fused, shared_width,
+            owner._sequence, owner.gradient_return, fused, shared_width, k3_situ,
         )
         rank_mode = owner.planner in RANK_PLANNERS
         online_rank = rank_mode and plan is None

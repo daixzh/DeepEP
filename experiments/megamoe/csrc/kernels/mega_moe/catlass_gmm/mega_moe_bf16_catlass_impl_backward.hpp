@@ -736,6 +736,10 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     if constexpr (g_coreType == AscendC::AIV) {
         if (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine) {
             if (mm.subBlockIdx == 0) {
+                // All dX source rows are immutable until this band retires.
+                // Queue distinct peers first, then drain only peers touched by this worker.
+                const bool deferDx = MegaMoeImpl::K3Bf16Transport(*params.tilingData);
+                MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
                 const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
                                                    band.start, band.count);
@@ -755,12 +759,18 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                         auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
                         auto* src = dxBase + uint64_t(row) * rowBytes;
                         if (peer != rank) {
-                            MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                            if (deferDx) {
+                                MegaMoeUrma::PutSpan<false>(dst, src, count * rowBytes, peer, qp);
+                                dxPeers.Mark<true>(peer);
+                            } else {
+                                MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                            }
                         } else {
                             MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
                                                         mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
                         }
                     });
+                if (deferDx) MegaMoeUrma::DrainForwardPeers<true>(dxPeers, qp);
             }
             startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
             return;

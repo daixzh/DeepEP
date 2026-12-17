@@ -43,7 +43,7 @@
 | 项目 | 当前实现 |
 | --- | --- |
 | 计算 | BF16 训练，Gate/Up → SwiGLU 与路由权重相乘 → GMM2 |
-| 分组 | Host `tile` 支持 EP2/4/8/16/32/64，在线比例 planner 支持 EP8/32/64，所有 rank 同序调用 |
+| 分组 | Host `tile` 支持 EP2/4/8/16/32/64/128，在线比例 planner 支持 EP8/32/64/128，所有 rank 同序调用 |
 | 专家 | 每 rank `L=1..32` 个固定 Home，`S=0..32` 个额外副本槽，`P=L+S<=64` |
 | 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
@@ -269,14 +269,16 @@ CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、�
 
 <a id="large-ep-bf16"></a>
 
-### BF16 多机 EP32/64 验收
+### BF16 多机 EP32/64/128 验收
 
-EP 是进程组的总 rank 数。每节点使用 8 卡时，EP32 使用 4 个节点，EP64 使用 8 个节点。`ranks_per_node=8` 描述连续的节点内 rank 编号。所有节点须在同一 SHMEM 可直接访问的通信域内，能解析组内每个 peer 的对称窗口。每个节点使用同一 Ascend950 wheel、CANN、SHMEM 和前向调度 1。
+EP128 需要整体重编 wheel。所有模式都要求 EP × (L + S) ≤ 2048，在线比例规划 S=L，因此 EP128 每卡最多 8 个常驻专家。以 896 个专家为例，L=S=7，物理槽位共 1792 个。EP128 的跨机数值、通信和性能仍需在 16 节点实测。下方固定 64 个专家的 P1 用例仅适用于 EP32/64。
+
+EP 是进程组的总 rank 数。每节点使用 8 卡时，EP32 使用 4 个节点，EP64 使用 8 个节点，EP128 使用 16 个节点。`ranks_per_node=8` 描述连续的节点内 rank 编号。所有节点须在同一 SHMEM 可直接访问的通信域内，能解析组内每个 peer 的对称窗口。每个节点使用同一 Ascend950 wheel、CANN、SHMEM 和前向调度 1。
 
 | 路径 | EP | 容量和槽位条件 |
 | --- | --- | --- |
-| Host `tile` | 2、4、8、16、32、64 | Home 数 L 为 1 到 32，副本槽 S 为 0 到 32 |
-| 在线 `moonep_rank_proportional` | 8、32、64 | S=L，每个 rank 的输入路由数一致，单卡接收容量须覆盖规划结果 |
+| Host `tile` | 2、4、8、16、32、64、128 | Home 数 L 为 1 到 32，副本槽 S 为 0 到 32 |
+| 在线 `moonep_rank_proportional` | 8、32、64、128 | S=L，每个 rank 的输入路由数一致，单卡接收容量须覆盖规划结果 |
 | 历史 `moonep_plus`、`moonep_rank` | 8 | S=L |
 
 EP16 可继续用两台八卡节点运行 `test_balanced_mega_moe.py --ranks-per-node 8` 验收 Host `tile`。
@@ -348,7 +350,7 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 
 #### 按来源比例分配副本行数
 
-`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8/32/64 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
+`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8/32/64/128 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
 
 `planner="moonep_rank_prefix_proportional"` 在同一 EP8 AIV 核中按 Owner 供需前缀生成目的配额，再按目的 rank 升序选择剩余行数最多的本地专家。保留 1.15 倍直通、按来源比例分配和固定 Owner 梯度归主。P1 对照可在 `p1_ep8.py` 传入 `--planner` 选择两种策略。
 

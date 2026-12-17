@@ -86,6 +86,12 @@ public:
              int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
     ~BF16Plan();
 
+    void UseKimiSiTU()
+    {
+        TORCH_CHECK(weight_before_gmm2_ && !workspace_.defined(), "K3 SiTU requires a new BF16 training plan");
+        kimi_situ_ = true;
+    }
+
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
                  const std::string& save_type, bool fp32_p);
@@ -161,6 +167,7 @@ private:
     c10::optional<c10::Stream> context_stream_;
     c10::optional<c10::Stream> workspace_stream_;
     bool weight_before_gmm2_;
+    bool kimi_situ_{false};
     int ranks_per_node_;
     uint32_t udma_stages_;
     uint32_t udma_qps_;

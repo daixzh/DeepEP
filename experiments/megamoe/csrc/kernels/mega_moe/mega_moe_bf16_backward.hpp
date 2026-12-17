@@ -41,8 +41,10 @@
 
 #include "common/mega_moe_transport.hpp"
 #include "common/mega_moe_udma_qp.hpp"
+#include "common/mega_moe_forward_combine_peers.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#include "../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 #include <type_traits>
 
@@ -362,7 +364,8 @@ private:
     __aicore__ inline void DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx, const Prefix& prefix);
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping,
-                                                MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
+                                                  MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch,
+                                                  ForwardCombinePendingPeers* pending = nullptr);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
     __aicore__ inline bool UseDxRing() const
     {
@@ -664,7 +667,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     epilogueOp_.Init({gatePlane, upPlane, savedState_.ptrSavedGateScale, savedState_.ptrSavedUpScale,
                       savedState_.ptrSavedGateHigh, savedState_.ptrSavedUpLow, savedState_.ptrSavedUpHigh,
                       bwWs_.ptrGradZ, bwWs_.ptrHp, bwWs_.ptrDpProducts, params_.workspaceInfo.ptrDispatchedTopkWeights,
-                      0, 0, tilingData->swigluLimit, savedGateUpMode_, bwWs_.ptrWideDp});
+                      0, 0, tilingData->swigluLimit, savedGateUpMode_, bwWs_.ptrWideDp, tilingData->kimiSiTU != 0U});
     epilogueOp_.UpdateNextProblem({0, n_, 0, 0});
 }
 
@@ -770,7 +773,8 @@ template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst,
                                                                                 uint32_t source, uint32_t sourceRow,
                                                                                 uint32_t rows, int32_t& ping,
-                                                                                MegaMoeTransport::Stage stage)
+                                                                                MegaMoeTransport::Stage stage,
+                                                                                ForwardCombinePendingPeers* pending)
 {
     const auto& peer = params_.peermemInfo;
     GlobalTensor<int32_t> routeIds;
@@ -786,15 +790,37 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     LocalTensor<int32_t> indices{TPosition::VECIN, BW_STAGE_BASE_BYTES + ringBytes, Bf16Route::kIndexBatch};
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (source != rankId_ && (params_.tilingData->udmaStages & stage)) {
+        // The remote path borrows the two MTE slots only after any prior local transfer has drained.
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        static_assert(BW_STAGE_BASE_BYTES + 8U * 64U + Bf16Route::kIndexBatch * sizeof(int32_t) <=
+                      MegaMoeBF16BackwardCatlassImpl::ArchTag::UB_SIZE);
+        LocalTensor<uint8_t> scratch{TPosition::VECIN, BW_STAGE_BASE_BYTES, 8 * 64};
+        LocalTensor<int32_t> routeBatch{TPosition::VECIN, BW_STAGE_BASE_BYTES + 8 * 64, Bf16Route::kIndexBatch};
         auto* target = reinterpret_cast<GM_ADDR>(const_cast<__gm__ QuantOutType*>(dst.GetPhyAddr()));
         auto* src = peer.ptrBase + peer.payloadOffset;
         const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
                                                   params_.tilingData->dispatchRanksPerNode, blockNum_);
         const uint32_t rowBytes = k_ * sizeof(QuantOutType);
-        Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-            MegaMoeUrma::GetForwardRows(target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp,
-                                       [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+        Bf16Route::ForEachSourceBatch(routeIds, routeBatch, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            const auto index = [&](uint32_t row) __aicore__ -> uint32_t {
+                return uint32_t(routeBatch.GetValue(row)) / topK_;
+            };
+            auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr());
+            // VisitCanonicalPeerRows visits each source at most once per band.
+            // Bound outstanding work to one index batch per peer. Each call
+            // submits its WQEs before the next peer reuses the UB scratch.
+            if (pending && rows <= Bf16Route::kIndexBatch) {
+                MegaMoeUrma::GetIndexedRows<8, false>(
+                    target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp, wqe, EVENT_ID3, index);
+                pending->Mark<true>(source);
+            } else {
+                MegaMoeUrma::GetIndexedRows<8>(
+                    target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp, wqe, EVENT_ID3, index);
+            }
         });
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         return;
     }
 #endif
@@ -880,12 +906,27 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
             timer_->SetSlice(expert, row + band.start, band.count);
         }
         MegaMoeTrainTimerSpanScope span(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH);
+        ForwardCombinePendingPeers dyPeers{};
+        ForwardCombinePendingPeers* pending = nullptr;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if ((params_.tilingData->udmaStages & MegaMoeTransport::BackwardDispatch) &&
+            K3Bf16Transport(*params_.tilingData)) pending = &dyPeers;
+#endif
         MegaMoeBF16Impl::VisitCanonicalPeerRows(
             prefix, worldSize_, expertPerRank_, expert, row + band.start, row + band.start + band.count,
             [&](uint32_t peer, uint32_t ordinal, uint32_t target, uint32_t take) __aicore__ {
                 const uint32_t source = preSumBeforeRankWorkSpace_(peer * expertPerRank_ + expert);
-                CopyDispatchedGradRows(output[uint64_t(target) * k_], peer, source + ordinal, take, ping);
+                CopyDispatchedGradRows(output[uint64_t(target) * k_], peer, source + ordinal, take, ping,
+                                       MegaMoeTransport::BackwardDispatch, pending);
             });
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Do not advertise a single row until remote GETs and local MTE writes finish.
+        if (pending && !dyPeers.Empty<true>()) {
+            const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                                      params_.tilingData->dispatchRanksPerNode, blockNum_);
+            MegaMoeUrma::DrainForwardPeers<true>(dyPeers, qp);
+        }
+#endif
         SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
         AtomicAdd(ready.Slot(row), int32_t(1));

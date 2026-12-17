@@ -26,6 +26,7 @@
 
 #include <type_traits>
 
+#include "epilogue/activation/kimi_situ_bf16.hpp"
 #include "kernel_operator.h"
 #include <adv_api/reduce/reduce.h>
 #include "kernel_tiling/kernel_tiling.h"
@@ -84,6 +85,7 @@ public:
         float swigluLimit{kMegaMoeSwigluLimitDisabled};
         uint32_t savedGateUpMode{MegaMoeBF16Impl::kSaveNone};
         GM_ADDR wideDpGmAddr{nullptr};
+        bool kimiSiTU{false};
     };
 
     using Params = Arguments;
@@ -413,6 +415,7 @@ private:
     {
         const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const bool mxClip = params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8;
+        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         auto* dp = reinterpret_cast<__ubuf__ bfloat16_t*>(d.GetPhyAddr());
         auto* gp = reinterpret_cast<__ubuf__ bfloat16_t*>(g.GetPhyAddr());
@@ -483,7 +486,11 @@ private:
                     AscendC::Reg::Exp(exponent, neg, mask);
                     AscendC::Reg::Adds(denom, exponent, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gf, denom, mask);
-                    AscendC::Reg::Mul(h, silu, uf, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(h, gf, uf, mask);
+                    } else {
+                        AscendC::Reg::Mul(h, silu, uf, mask);
+                    }
                     AscendC::Reg::Mul(value, df, h, mask);
                     AscendC::Reg::DataCopy(pp + offset, value, mask);
                     AscendC::Reg::RegTensor<float> hpFp, dh, sig, gradSwish, oneMinusS, inner, term, dGateFp, dUpFp;
@@ -499,6 +506,10 @@ private:
                     AscendC::Reg::Adds(inner, inner, 1.0F, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                    if (kimiSiTU) {
+                        AscendC::Reg::RegTensor<float> unused;
+                        MegaMoeImpl::Activation::KimiSiTU<true>(gf, uf, unused, dh, dGateFp, dUpFp, mask);
+                    }
                     if (clip) {
                         AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
                         AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
@@ -872,6 +883,7 @@ private:
     __aicore__ inline void ComputeForwardAux(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
         constexpr uint16_t lanes = 256U / sizeof(float);
+        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -920,7 +932,11 @@ private:
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                    AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateFp, upFp, mask);
+                    } else {
+                        AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    }
                     if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_)) {
                         AscendC::Reg::Mul(productFp, dHpFp, hFp, mask);
                         AscendC::Reg::ReduceSum(rowSum, productFp, mask);
@@ -962,6 +978,7 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(vectorColumns), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
+        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1062,6 +1079,10 @@ private:
                         AscendC::Reg::Adds(inner, inner, kOne, mask);
                         AscendC::Reg::Mul(term, sig, inner, mask);
                         AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                        if (kimiSiTU) {
+                            AscendC::Reg::RegTensor<float> unused;
+                            MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
+                        }
                         if (limitEnabled) {
                             AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
                         }
@@ -1085,6 +1106,7 @@ private:
     __aicore__ inline void ComputeFusedFullTile()
     {
         constexpr float kOne = 1.0F;
+        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dGate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1161,7 +1183,11 @@ private:
                     AscendC::Reg::RegTensor<bfloat16_t> hpBf;
                     AscendC::Reg::Div<float, &kBackwardDivMode>(auxSilu, gateC, denom, mask);
                     // Match forward's FP32 H for dp and Hp reconstruction.
-                    AscendC::Reg::Mul(hFp, auxSilu, upC, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateC, upC, mask);
+                    } else {
+                        AscendC::Reg::Mul(hFp, auxSilu, upC, mask);
+                    }
                     if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_)) {
                         AscendC::Reg::Mul(productFp, dHpFp, hFp, mask);
                         AscendC::Reg::ReduceSum(rowSum, productFp, mask);
@@ -1185,6 +1211,10 @@ private:
                     AscendC::Reg::Adds(inner, inner, kOne, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                    if (kimiSiTU) {
+                        AscendC::Reg::RegTensor<float> unused;
+                        MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
+                    }
                     if (limitEnabled) {
                         AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
                     }
@@ -1252,6 +1282,7 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
+        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1302,7 +1333,11 @@ private:
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                        AscendC::Reg::Mul(result, silu, upFp, mask);
+                        if (kimiSiTU) {
+                            MegaMoeImpl::Activation::KimiSiTUForward(result, gateFp, upFp, mask);
+                        } else {
+                            AscendC::Reg::Mul(result, silu, upFp, mask);
+                        }
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(output, result, mask);
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                             h + offset + part * kPartSize, output, mask);

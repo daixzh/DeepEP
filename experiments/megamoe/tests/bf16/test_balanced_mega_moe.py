@@ -265,7 +265,7 @@ def main():
     import torch
     import torch_npu  # noqa: F401
     from deep_ep_experimental.megamoe import StoreGroup
-    from deep_ep_experimental.megamoe.balancing import _SUPPORTED_EP_SIZES
+    from deep_ep_experimental.megamoe.balancing import _PROPORTIONAL_EP_SIZES, _SUPPORTED_EP_SIZES
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
@@ -273,14 +273,14 @@ def main():
     if args.online_moonep_plus:
         from datetime import timedelta
         import torch.distributed as dist
-        allowed = (8, 32, 64) if args.proportional else (8,)
+        allowed = _PROPORTIONAL_EP_SIZES if args.proportional else (8,)
         if group.size() not in allowed or args.replica_slots != args.home or args.loops:
             raise ValueError(f"online correctness requires EP in {allowed}, replica slots == home and loops=0")
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
         hccl = dist.group.WORLD
     try:
         if group.size() not in _SUPPORTED_EP_SIZES:
-            raise ValueError("Run with EP2/4/8/16/32/64")
+            raise ValueError("Run with EP2/4/8/16/32/64/128")
         generator = torch.Generator().manual_seed(20261130 + group.rank())
         weights = (
             (torch.randn(args.home, 2 * args.ffn, args.hidden, generator=generator) / args.hidden ** 0.5).bfloat16(),
