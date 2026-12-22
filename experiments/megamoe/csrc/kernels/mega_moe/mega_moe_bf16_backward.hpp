@@ -317,9 +317,9 @@ private:
             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
         if (dynamicReplicaSchedule_) {
             uint32_t nonempty = 0;
+            int64_t cursor = 0;
             for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-                int64_t base;
-                const int64_t rows = ExpertRows(expert, base);
+                const int64_t rows = NextPhysicalRows(expert, cursor);
                 if (rows <= 0) continue;
                 if (expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(nonempty)) {
                     const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
@@ -399,9 +399,9 @@ private:
         }
         if (bwWs_.ptrDynamicSchedule != nullptr && savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
             uint32_t count = 0;
+            int64_t cursor = 0;
             for (uint32_t e = 0U; e < expertPerRank_; ++e) {
-                int64_t base = 0;
-                if (ExpertRows(e, base) > 0) {
+                if (NextPhysicalRows(e, cursor) > 0) {
                     scheduleOrder_[count++] = 0xFF;
                 }
             }
@@ -476,6 +476,17 @@ private:
         if (!prioritizeReplicas_) return true;
         const bool distributed = expert >= gradients_.home || gradients_.SharedHome(expert);
         return distributed == (visit < expertPerRank_);
+    }
+
+    // Only for full, ascending scans of physical slots. Duplicating the prefix
+    // walk here used to cost n*(n+1)/2 GM reads per worker. Reordered visits
+    // must still use ExpertRows to recover the physical base independently.
+    __aicore__ inline int64_t NextPhysicalRows(uint32_t expert, int64_t& cursor) const
+    {
+        const int64_t rows = groupList_.GetValue(expert);
+        const int64_t available = static_cast<int64_t>(maxOutputSize_) - cursor;
+        cursor += rows;
+        return rows < available ? rows : available;
     }
 
     __aicore__ inline int64_t ExpertRows(uint32_t expert, int64_t& base) const
@@ -2190,9 +2201,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
                         uint32_t nonempty = 0;
                         if (dynamicReplicaSchedule_) {
+                            int64_t cursor = 0;
                             for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-                                int64_t base;
-                                const int64_t rows = ExpertRows(expert, base);
+                                const int64_t rows = NextPhysicalRows(expert, cursor);
                                 if (rows <= 0) continue;
                                 if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
                                     const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
@@ -2310,9 +2321,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 uint32_t homeCount = 0U;
                 uint32_t homeCursor = 0U;
                 if (dynamicReplicaSchedule_ && blockIdx_ == 0U) {
+                    int64_t cursor = 0;
                     for (uint32_t e = 0U; e < expertPerRank_; ++e) {
-                        int64_t base = 0;
-                        if (ExpertRows(e, base) <= 0) continue;
+                        if (NextPhysicalRows(e, cursor) <= 0) continue;
                         if (e >= gradients_.home || gradients_.SharedHome(e)) {
                             priorityPool[priorityCount++] = static_cast<uint8_t>(e);
                         } else {
