@@ -490,6 +490,8 @@ class VariantBuild(ConfiguredBuild):
         megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
         timer = os.environ.get("DEEPEP_MEGAMOE_TIMER", "OFF") == "ON"
         variant = "megamoe-timer" if megamoe and timer else ("megamoe" if megamoe else "core")
+        if megamoe and os.environ.get("DEEPEP_MEGAMOE_BUILD_MODE") == "bf16_train":
+            variant += "-bf16-train"
         self.build_base = str(Path(self.build_base) / variant)
         super().finalize_options()
 
