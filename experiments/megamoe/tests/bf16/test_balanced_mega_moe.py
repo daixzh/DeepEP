@@ -215,6 +215,11 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
             buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
             dy = data["dy"].to(device)
+            if args.routes_npy and not balanced:
+                # Bind the replay callback to the tensors used for timing.
+                buffer.dispatch_rebuilder = lambda: redispatch(
+                    x, p, buffer.topk_idx, args.home, common["max_recv_tokens"], hccl
+                )
             buffer.prepare(args.seq)
             for iteration in range(args.warmup + args.loops):
                 for tensor in (x, p, w1, w2, *shared):

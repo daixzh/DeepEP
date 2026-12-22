@@ -18,6 +18,54 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
 [负载均衡说明](docs/balancing.md)。当前提交的 CPU 验证不代表已经通过 CANN 原生编译或 NPU 验收。
 
+## BF16 快速迭代
+
+`DEEPEP_MEGAMOE_BUILD_MODE=full` 为默认值，包含原有量化推理和 BF16。
+`bf16_train` 仅省去量化推理入口，保留普通 BF16、FlexBal、共享专家融合、反向重分发和 MoonEP。
+调用量化推理会明确报错。两种模式编译同一份 BF16 实现。切换模式时分开保存 wheel，
+避免同名文件覆盖。安装后可在 `deep_ep/_build_info.json` 查看 `megamoe.build_mode`。
+
+在已准备好原有 CANN、Torch、SHMEM 和 CATLASS 的仓库根目录执行以下命令。
+重复执行最后一条命令即可增量构建，保留 build 目录，优先使用本地磁盘。
+
+```bash
+export DEEPEP_NPU_ARCH=Ascend950 DEEPEP_BUILD_MEGAMOE=ON
+export DEEPEP_MEGAMOE_UDMA=ON DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1
+export DEEPEP_MEGAMOE_BUILD_MODE=bf16_train DEEPEP_MEGAMOE_TIMER=OFF
+export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/deepep-bf16"
+mkdir -p -m 700 "$DEEPEP_MEGAMOE_OBJECT_CACHE"
+export CMAKE_BUILD_PARALLEL_LEVEL=8
+python -m pip wheel -v --no-deps --no-build-isolation . -w "dist/$DEEPEP_MEGAMOE_BUILD_MODE"
+```
+
+前向、反向、balance 和 moonep_rank 各有独立设备对象。Bisheng 分别提取 Vector、Cube 和 Host
+的依赖，公共头变更会重新检查相关对象。可选缓存需使用私有绝对路径，命中时显示
+`[MegaMoE] hit`。编译器、参数、源码或依赖内容变化会更换缓存键。跨容器复用时保持源码和 SDK
+挂载路径一致。直接替换同路径工具链或系统头时应使用全新构建目录和缓存。
+
+### 200B EP32 固定路由回放
+
+四台各执行一次。每台设置相同的 MASTER_ADDR、MASTER_PORT 和 ROUTES，NODE_RANK 分别为 0–3。
+使用已安装的对应 wheel。输入为 [32,4096,8] 整数 NPY，专家编号 0–255，每个 token 无重复。
+P50-corr 文件 SHA256 为 `6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8`。
+
+```bash
+export DEEPEP_SHMEM_ENDPOINT="tcp://$MASTER_ADDR:$((MASTER_PORT+1))"
+torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
+  --proportional --fuse-shared-and-redispatch --gradient-return tile \
+  --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --home 8 --replica-slots 8 \
+  --save bf16 --probability-dtype fp32 --clamp 10 --ranks-per-node 8 \
+  --routes-npy "$ROUTES" --capacity 78080 --warmup 5 --loops 30 --timeout 300
+```
+
+对照使用普通 BF16 加独立共享专家和外部重分发，FlexBal 用融合路径。
+逐 rank 检查物理路由、配额、槽计数及输出、dX、路由权重梯度、两组路由和两组共享权重梯度。
+仅接受最终 PASS 的结果。每次采样的 `event_ms` 依次为前向、反向、同卡配对前反向的跨卡最大值，
+包含公开接口内的调度与通信。wall 单独统计。评估代码改动时，对比相同输入上不同 wheel
+的 balanced 项，普通路径与融合路径之差包含共享分支和重分发的实现差异。
+
 ## 1. 输入、输出与公开接口
 
 下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
