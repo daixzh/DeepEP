@@ -318,6 +318,9 @@ def build_configuration(environment=None):
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
+    mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full") if megamoe_enabled else "full"
+    if mode not in ("full", "bf16_train"):
+        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be full or bf16_train")
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
@@ -399,6 +402,7 @@ def build_configuration(environment=None):
     result["compiler_path"] = compiler
     result["megamoe"] = {
         "enabled": megamoe_enabled,
+        "build_mode": mode,
         "timer": timer == "ON",
         "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
         "bf16_forward_schedule": forward_schedule,
@@ -590,6 +594,7 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
+            f"-DDEEPEP_MEGAMOE_BUILD_MODE={megamoe.get('build_mode', 'full')}",
             f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '0')}",

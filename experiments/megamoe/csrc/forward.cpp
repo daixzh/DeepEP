@@ -27,6 +27,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out)
 {
+#ifdef DEEPEP_MEGAMOE_BF16_ONLY
+    TORCH_CHECK(false, "Quantized inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
+#else
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");
@@ -158,6 +161,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         c10_npu::NPUCachingAllocator::recordStream(x_scales->storage().data_ptr(), stream);
     }
     return {y, expert_tokens};
+#endif
 }
 
 }  // namespace deepep::megamoe

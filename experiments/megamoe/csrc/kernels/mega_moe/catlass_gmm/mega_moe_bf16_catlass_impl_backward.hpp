@@ -326,13 +326,16 @@ __aicore__ inline void GMM2GradStagedWave(
             }
         };
         auto waitOrBorrowStrip = [&](__gm__ int32_t* slot, uint32_t arrivals, uint32_t row, uint32_t rows) __aicore__ {
-            if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
-                flushPending();
-                while (borrow(slot, arrivals)) {
-                    if (AscendC::ReadGmByPassDCache(slot) >= static_cast<int32_t>(arrivals)) break;
-                }
+            if (recompute) return;
+            const int32_t required = static_cast<int32_t>(arrivals);
+            // The producer count is monotone until this strip retires. A failed
+            // borrow can race the final arrival, so recheck only on that path.
+            if (AscendC::ReadGmByPassDCache(slot) >= required) return;
+            flushPending();
+            while (borrow(slot, arrivals)) {
+                if (AscendC::ReadGmByPassDCache(slot) >= required) return;
             }
-            if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
+            if (AscendC::ReadGmByPassDCache(slot) < required) {
                 flushPending();
                 if (addr.timer) addr.timer->SetSlice(expert, row, rows);
                 MegaMoeTrainTimerWaitScope wait(addr.timer, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
