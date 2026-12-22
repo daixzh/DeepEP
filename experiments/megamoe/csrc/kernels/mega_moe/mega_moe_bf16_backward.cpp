@@ -17,6 +17,8 @@ using namespace AscendC;
 // The Host pass needs only the launch signatures and shared tiling layout.
 #include "mega_moe_bf16_tiling.hpp"
 #if defined(__NPU_DEVICE__)
+#include "kernel_operator.h"
+#include "mc2_common/mc2_kernel_utils.hpp"
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "mega_moe_bf16_backward.hpp"
 #endif
