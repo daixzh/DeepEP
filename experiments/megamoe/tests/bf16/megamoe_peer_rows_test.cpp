@@ -168,6 +168,37 @@ static void CheckDhpWaveOwnership()
     assert(std::all_of(work.begin(), work.end(), [](unsigned count) { return count == 108; }));
 }
 
+static void CheckCanonicalPeerPrefixReuse()
+{
+    for (uint32_t peers : {2U, 8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t pattern = 0; pattern < 4; ++pattern) {
+            std::vector<uint32_t> prefix(peers), reference;
+            for (uint32_t peer = 0; peer < peers; ++peer) {
+                const uint32_t n = pattern == 0 ? 0 : pattern == 1 ? 1 : pattern == 2 ? peer % 3 : (peer == peers / 2 ? 37 : 0);
+                for (uint32_t row = 0; row < n; ++row) reference.push_back(peer);
+                prefix[peer] = reference.size();
+            }
+            struct ReadOnlyPrefix {
+                const std::vector<uint32_t>& ends;
+                uint32_t Get(uint32_t i) const { return ends.at(i); }
+            };
+            for (uint32_t begin = 0; begin <= reference.size(); ++begin) {
+                for (uint32_t end : {begin, begin + 1, begin + 8, static_cast<uint32_t>(reference.size() + 1)}) {
+                    uint32_t seen = begin;
+                    MegaMoeBF16Impl::VisitCanonicalPeerRows(ReadOnlyPrefix{prefix}, peers, 1, 0, begin, end,
+                        [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) {
+                            assert(row == seen && count > 0 && row + count <= end);
+                            assert(ordinal == row - (peer ? prefix[peer - 1] : 0));
+                            for (uint32_t i = 0; i < count; ++i) assert(reference.at(row + i) == peer);
+                            seen += count;
+                        });
+                    assert(seen == std::min<uint32_t>(end, reference.size()));
+                }
+            }
+        }
+    }
+}
+
 static void CheckTokenCountExchange()
 {
     using namespace MegaMoeBF16Impl;
@@ -282,6 +313,7 @@ int main()
     CheckBf16LargeEpTransport();
     CheckForwardPeerTopology();
     CheckTokenCountExchange();
+    CheckCanonicalPeerPrefixReuse();
     CheckBackwardWaveRows();
     CheckDhpWaveOwnership();
     // A prefix above 2^32 still rotates the remainder to the correct worker.

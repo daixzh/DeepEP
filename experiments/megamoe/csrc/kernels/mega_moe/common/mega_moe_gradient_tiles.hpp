@@ -45,7 +45,13 @@ struct GradientTiles {
         hidden = h;
         ffn = f;
         const WindowLayout layout(world, h, f, home, slots - home, zeroCopyWeights);
-        for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
+        if constexpr (g_coreType == AscendC::AIC) {
+            // Cube publishes only local partials and flags. AIV restore and
+            // owner SUM retain the full table and the original map scan.
+            regions[rank] = windows[rank] + baseOffset;
+        } else {
+            for (uint32_t p = 0; p < world; ++p) regions[p] = windows[p] + baseOffset;
+        }
         epochOffset = layout.epochOffset;
         activeOffset = layout.activeOffset;
         flagOffset = layout.tileReadyOffset;

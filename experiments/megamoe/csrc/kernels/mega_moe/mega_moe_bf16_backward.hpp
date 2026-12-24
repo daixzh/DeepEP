@@ -780,13 +780,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
                                                                                 ForwardCombinePendingPeers* pending)
 {
     const auto& peer = params_.peermemInfo;
+    const auto sourceWindow = bf16WinRankAddr[source];
     GlobalTensor<int32_t> routeIds;
-    routeIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-                                 GetRankWinAddrWithOffset(bf16WinRankAddr, source, peer.routeIndices - peer.ptrBase)) +
+    routeIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sourceWindow + (peer.routeIndices - peer.ptrBase)) +
                              sourceRow);
-    GlobalTensor<QuantOutType> input;
-    input.SetGlobalBuffer(
-        reinterpret_cast<__gm__ QuantOutType*>(GetRankWinAddrWithOffset(bf16WinRankAddr, source, peer.payloadOffset)));
     const uint32_t cols = dispatchCopyElementsPerPing_;
     const uint32_t ringBytes = 2U * cols * sizeof(QuantOutType);
     auto slots = StageUb(ringBytes);
@@ -827,6 +824,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
         return;
     }
 #endif
+    GlobalTensor<QuantOutType> input;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(sourceWindow + peer.payloadOffset));
     Bf16Route::ForEachSourceToken(routeIds, indices, rows, topK_, [&](uint32_t row, uint32_t token) __aicore__ {
         for (uint32_t col = 0; col < k_; col += cols) {
             const uint32_t count = k_ - col < cols ? k_ - col : cols;
