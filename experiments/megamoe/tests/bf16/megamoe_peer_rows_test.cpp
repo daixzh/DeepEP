@@ -2,6 +2,7 @@
 // Modified by xixing, guofanfeng 2026
 
 #include <algorithm>
+#include "common/mega_moe_udma_qp.hpp"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -253,8 +254,32 @@ static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_
     assert(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1U; }));
 }
 
+static void CheckBf16LargeEpTransport()
+{
+    using MegaMoeImpl::Bf16DispatchPairFits;
+    using MegaMoeImpl::Bf16LargeEpTrainingTransport;
+    struct Tiling {
+        uint32_t k, n, topK, dispatchRanksPerNode, epWorldSize, forwardSchedule, routeWeightBeforeGmm2;
+    };
+    for (const uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t schedule : {0U, 1U}) {
+            for (uint32_t weighted : {0U, 1U}) {
+                const Tiling t{3584, 3584, 8, 8, ep, schedule, weighted};
+                assert(Bf16LargeEpTrainingTransport(t) == ((ep == 16 || ep == 32) && schedule && weighted));
+            }
+        }
+    }
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 4, 32, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 8, 32, 1, 1}));
+    for (uint32_t rows = 0; rows <= 130; ++rows) {
+        assert(Bf16DispatchPairFits(rows, 64) == (rows > 0 && rows + 1 <= 64));
+    }
+}
+
 int main()
 {
+    CheckBf16LargeEpTransport();
     CheckForwardPeerTopology();
     CheckTokenCountExchange();
     CheckBackwardWaveRows();

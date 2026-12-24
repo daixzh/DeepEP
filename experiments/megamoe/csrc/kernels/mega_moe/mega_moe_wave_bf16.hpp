@@ -927,8 +927,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         // The same scalar writer submits p and X to the same (source,qp).
         // Consume the existing X completion before saving X or publishing ready.
         // Limit the combined burst to the old 64-request X bound.
-        const bool paired = waveWeights_ && rows && rows < Bf16Route::kIndexBatch &&
-                            K3Bf16Transport(*params_.tilingData);
+        const auto& tiling = *params_.tilingData;
+        const bool paired = waveWeights_ && Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
+                            (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling));
         if (paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
