@@ -12,7 +12,7 @@
 
 namespace MegaMoeBalance {
 
-constexpr uint32_t kMaxWorld = 64;
+constexpr uint32_t kMaxWorld = 128;
 constexpr uint32_t kMoonEpWorld = 8;
 constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
@@ -24,6 +24,12 @@ constexpr uint32_t kCopyElements = 4096;
 MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
 {
     return world >= 2 && world <= kMaxWorld && (world & (world - 1)) == 0;
+}
+
+// Only these sizes have a native proportional rank planner specialization.
+MEGAMOE_BALANCE_HD constexpr bool SupportsRankPlanner(int64_t world)
+{
+    return world == 8 || world == 16 || world == 32 || world == 64 || world == 128;
 }
 
 // Serial-number comparison, including UINT32_MAX -> 0. Every rank executes
@@ -49,6 +55,13 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTilesPerPlane(uint32_t rows, uint3
 {
     return uint64_t((rows + kGradTileM - 1) / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN);
 }
+// Concatenate active gradient planes into one round-robin assignment.
+// Each plane keeps its original stride and contributor order.
+MEGAMOE_BALANCE_HD constexpr uint32_t NextOwnerLane32(uint32_t lane, uint64_t tiles)
+{
+    return (lane - static_cast<uint32_t>(tiles)) & 31U;
+}
+
 MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t col, uint32_t cols)
 {
     return uint64_t(row / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN) + col / kGradTileN;

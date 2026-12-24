@@ -21,6 +21,23 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     // Rotate the owner across ranks while keeping the physical QPs fixed.
     return (owner & ~3U) | ((owner + 3U - rank % 4U) % 4U);
 }
+// Private BF16 specialization. No new tiling fields, scratch or QPs.
+template <class T>
+MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
+{
+    return t.k == 3584U && t.n == 6144U && t.topK == 16U && t.dispatchRanksPerNode == 8U &&
+           (t.epWorldSize == 8U || t.epWorldSize == 128U) && t.routeWeightBeforeGmm2;
+}
+
+// As in the W8A8 dispatch scheduler, rotate logical bands inside a quartet.
+// The physical worker still owns the same QP and completion counter.
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t K3Bf16Band(uint32_t owner, uint32_t wave, uint32_t workers,
+                                                 uint32_t world, uint32_t rows)
+{
+    return (workers == 32U && world == 128U && rows % 256U == 0U)
+               ? ((owner & ~3U) | ((owner + (owner >> 2U) + wave) & 3U))
+               : owner;
+}
 }  // namespace MegaMoeImpl
 
 #undef MEGA_MOE_UDMA_QP_HD

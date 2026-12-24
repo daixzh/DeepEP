@@ -19,6 +19,9 @@ def test_replay_is_limited_to_the_hy4_training_contract():
         gmm1_save_type="none", fuse_shared_and_redispatch=False,
     )
     assert _hy4_replay_enabled(owner, 8192, True, None)
+    for size in (8, 16, 32, 128):
+        assert not _hy4_replay_enabled(SimpleNamespace(**{**vars(owner), "world_size": size}), 8192, True, None)
+    assert not _hy4_replay_enabled(SimpleNamespace(**vars(owner), _k3_situ=True), 8192, True, None)
     assert not _hy4_replay_enabled(owner, 4096, True, None)
     assert not _hy4_replay_enabled(owner, 8192, False, None)
     assert not _hy4_replay_enabled(owner, 8192, True, object())

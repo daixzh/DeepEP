@@ -41,8 +41,10 @@
 
 #include "common/mega_moe_transport.hpp"
 #include "common/mega_moe_udma_qp.hpp"
+#include "common/mega_moe_forward_combine_peers.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_dispatch.hpp"
+#include "../mega_moe_urma/mega_moe_combine.hpp"
 #endif
 #include <type_traits>
 
@@ -183,7 +185,7 @@ public:
             InitStageLayout();
             Aiv0CrossRankSync(0U);
             if (gradients_.map && blockIdx_ == 0)
-                gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+                gradients_.Begin(groupList_, false, maxOutputSize_);
             // PrepareWaveChunks on AIV0 only
             if (UseStagedWave(0)) {
                 const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
@@ -251,7 +253,6 @@ public:
         if constexpr (g_coreType == AscendC::AIV) {
             if (subBlockIdx_ != 0) return;
             cumMRows_ = 0;
-            preOffset_ = 0;
             uint32_t nonemptyOrdinal = 0;
             uint32_t precedingTiles = 0;
             for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
@@ -338,9 +339,9 @@ private:
             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
         if (dynamicReplicaSchedule_) {
             uint32_t nonempty = 0;
+            int64_t cursor = 0;
             for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-                int64_t base;
-                const int64_t rows = ExpertRows(expert, base);
+                const int64_t rows = NextPhysicalRows(expert, cursor);
                 if (rows <= 0) continue;
                 if (expert % blockAivNum_ == aivCoreIdx_ && UseStagedWave(nonempty)) {
                     const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
@@ -384,7 +385,8 @@ private:
     __aicore__ inline void DispatchWaveTokensBackward(GM_ADDR dstBase, uint32_t expertIdx, const Prefix& prefix);
     __aicore__ inline void CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst, uint32_t source, uint32_t sourceRow,
                                                   uint32_t rows, int32_t& ping,
-                                                MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch);
+                                                  MegaMoeTransport::Stage stage = MegaMoeTransport::BackwardDispatch,
+                                                  ForwardCombinePendingPeers* pending = nullptr);
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
     __aicore__ inline bool UseDxRing() const
     {
@@ -419,9 +421,9 @@ private:
         }
         if (bwWs_.ptrDynamicSchedule != nullptr && savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
             uint32_t count = 0;
+            int64_t cursor = 0;
             for (uint32_t e = 0U; e < expertPerRank_; ++e) {
-                int64_t base = 0;
-                if (ExpertRows(e, base) > 0) {
+                if (NextPhysicalRows(e, cursor) > 0) {
                     scheduleOrder_[count++] = 0xFF;
                 }
             }
@@ -498,16 +500,23 @@ private:
         return distributed == (visit < expertPerRank_);
     }
 
+    // Only for full, ascending scans of physical slots. Duplicating the prefix
+    // walk here used to cost n*(n+1)/2 GM reads per worker. Reordered visits
+    // must still use ExpertRows to recover the physical base independently.
+    __aicore__ inline int64_t NextPhysicalRows(uint32_t expert, int64_t& cursor) const
+    {
+        const int64_t rows = groupList_.GetValue(expert);
+        const int64_t available = static_cast<int64_t>(maxOutputSize_) - cursor;
+        cursor += rows;
+        return rows < available ? rows : available;
+    }
+
     __aicore__ inline int64_t ExpertRows(uint32_t expert, int64_t& base) const
     {
         base = 0;
-        if (groupListType_ == 0) {
-            if (expert != 0) base = groupList_.GetValue(expert - 1);
-        } else {
-            for (uint32_t e = 0; e < expert; ++e) base += groupList_.GetValue(e);
-        }
-        const int64_t value = groupList_.GetValue(expert);
-        const int64_t rows = groupListType_ == 0 ? value - base : value;
+        // Plan::BF16 always supplies counts (groupListType=1), never cumulative ends.
+        for (uint32_t e = 0; e < expert; ++e) base += groupList_.GetValue(e);
+        const int64_t rows = groupList_.GetValue(expert);
         const int64_t available = static_cast<int64_t>(maxOutputSize_) - base;
         return rows < available ? rows : available;
     }
@@ -595,7 +604,6 @@ private:
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
-    uint32_t groupListType_ = 0;
     uint32_t savedGateUpMode_ = MegaMoeBF16Impl::kSaveNone;
     uint64_t maxOutputSize_ = 0;
     uint32_t dispatchBlockNumPerEP_ = 0;
@@ -618,9 +626,9 @@ private:
     __aicore__ inline void PlanDw()
     {
         uint32_t cost[16] = {}, loads[8] = {}, second[8] = {};
+        int64_t rowCursor = 0;
         for (uint32_t e = 0; e < 16; ++e) {
-            int64_t base = 0;
-            const int64_t rows = ExpertRows(e, base);
+            const int64_t rows = NextPhysicalRows(e, rowCursor);
             cost[e] = rows > 0 ? static_cast<uint32_t>((rows + 255) / 256) : 0U;
         }
         for (uint32_t round = 0; round < 16; ++round) {
@@ -647,7 +655,6 @@ private:
     }
     int32_t epilogueDw1Expert_ = -1;
     int64_t cumMRows_ = 0;
-    int64_t preOffset_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
     bool prioritizeReplicas_ = false;
     bool w2PreRestored_ = false;
@@ -679,7 +686,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     worldSize_ = tilingData->epWorldSize;
     expertPerRank_ = tilingData->expertPerRank;
     dispatchBlockNumPerEP_ = tilingData->blockNumPerEP;
-    groupListType_ = tilingData->groupListType;
     maxOutputSize_ = tilingData->maxOutputSize;
     rankId_ = tilingData->rankId;
     savedGateUpMode_ = tilingData->savedGateUpMode;
@@ -721,7 +727,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     epilogueOp_.Init({gatePlane, upPlane, savedState_.ptrSavedGateScale, savedState_.ptrSavedUpScale,
                       savedState_.ptrSavedGateHigh, savedState_.ptrSavedUpLow, savedState_.ptrSavedUpHigh,
                       bwWs_.ptrGradZ, bwWs_.ptrHp, bwWs_.ptrDpProducts, params_.workspaceInfo.ptrDispatchedTopkWeights,
-                      0, 0, tilingData->swigluLimit, savedGateUpMode_, bwWs_.ptrWideDp});
+                      0, 0, tilingData->swigluLimit, savedGateUpMode_, bwWs_.ptrWideDp, tilingData->kimiSiTU != 0U});
     epilogueOp_.UpdateNextProblem({0, n_, 0, 0});
 }
 
@@ -827,7 +833,8 @@ template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(GlobalTensor<QuantOutType> dst,
                                                                                 uint32_t source, uint32_t sourceRow,
                                                                                 uint32_t rows, int32_t& ping,
-                                                                                MegaMoeTransport::Stage stage)
+                                                                                MegaMoeTransport::Stage stage,
+                                                                                ForwardCombinePendingPeers* pending)
 {
     const auto& peer = params_.peermemInfo;
     GlobalTensor<int32_t> routeIds;
@@ -857,44 +864,47 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
         const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
                                                   params_.tilingData->dispatchRanksPerNode, blockNum_);
         const uint32_t rowBytes = k_ * sizeof(QuantOutType);
-        if (k_ == 1536U && (worldSize_ == 8U || worldSize_ == 64U) && topK_ == 16U) {
+        if (Hy4Pipe()) {
+            // Separate scratch beyond both MTE slots and the index batch.
             constexpr uint32_t ub = BW_STAGE_BASE_BYTES + 4U * 1536U;
+            static_assert(Bf16Route::kIndexBatch * sizeof(int32_t) <= 256U);
             static_assert(ub + 2304U <= 248U * 1024U);
             static_assert(ub + 2304U <= MegaMoeBF16BackwardCatlassImpl::ArchTag::UB_SIZE);
             LocalTensor<uint8_t> wqe{TPosition::VECIN, ub + 256U, 2048U};
             auto* work = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-                auto active = indices;
-                auto* to = target + uint64_t(first) * rowBytes;
-                const uint32_t token0 = uint32_t(active.GetValue(0)) / 16U;
-                bool sequential = count > 1U &&
-                    uint32_t(active.GetValue(count - 1U)) / 16U == token0 + count - 1U;
-                if (sequential) {
-                    for (uint32_t r = 1; r + 1U < count; ++r) {
-                        if (uint32_t(active.GetValue(r)) / 16U != token0 + r) {
-                            sequential = false;
-                            break;
-                        }
-                    }
-                }
-                if (via && !sequential) {
-                    Hy4Relay::GetRuns(to, src, count, rowBytes, inputPeer, qp, work,
-                        [&](uint32_t j) __aicore__ { return uint32_t(active.GetValue(j)) / topK_; });
-                } else if (sequential) {
-                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
-                        to, src + uint64_t(token0) * rowBytes, nullptr, count * rowBytes, inputPeer, qp);
-                } else {
-                    MegaMoeUrma::GetIndexedRows<32U, false>(to, src, count, rowBytes, inputPeer, qp, work, EVENT_ID5,
-                        [&](uint32_t j) __aicore__ { return uint32_t(active.GetValue(j)) / topK_; });
-                }
+                Hy4Relay::GetBatch(target + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp, work, via,
+                    [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
                 if ((first + count) % 256U == 0U || first + count == rows) aclshmemx_udma_qp_quiet(inputPeer, qp);
             });
-        } else {
-            Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-                MegaMoeUrma::GetForwardRows(target + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp,
-                                           [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
-            });
+            return;
         }
+        // The remote path borrows the two MTE slots only after any prior local transfer has drained.
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        static_assert(BW_STAGE_BASE_BYTES + 8U * 64U + Bf16Route::kIndexBatch * sizeof(int32_t) <=
+                      MegaMoeBF16BackwardCatlassImpl::ArchTag::UB_SIZE);
+        LocalTensor<uint8_t> scratch{TPosition::VECIN, BW_STAGE_BASE_BYTES, 8 * 64};
+        LocalTensor<int32_t> routeBatch{TPosition::VECIN, BW_STAGE_BASE_BYTES + 8 * 64, Bf16Route::kIndexBatch};
+        Bf16Route::ForEachSourceBatch(routeIds, routeBatch, rows, [&](uint32_t first, uint32_t count) __aicore__ {
+            const auto index = [&](uint32_t row) __aicore__ -> uint32_t {
+                return uint32_t(routeBatch.GetValue(row)) / topK_;
+            };
+            auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(scratch.GetPhyAddr());
+            // VisitCanonicalPeerRows visits each source at most once per band.
+            // Bound outstanding work to one index batch per peer. Each call
+            // submits its WQEs before the next peer reuses the UB scratch.
+            if (pending && rows <= Bf16Route::kIndexBatch) {
+                MegaMoeUrma::GetIndexedRows<8, false>(
+                    target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp, wqe, EVENT_ID3, index);
+                pending->Mark<true>(source);
+            } else {
+                MegaMoeUrma::GetIndexedRows<8>(
+                    target + uint64_t(first) * rowBytes, src, count, rowBytes, source, qp, wqe, EVENT_ID3, index);
+            }
+        });
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
         return;
     }
 #endif
@@ -904,7 +914,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     constexpr uint32_t tileBase=BW_STAGE_BASE_BYTES+12U*1024U;
     static_assert(tileBase+6U*2U*3072U<=248U*1024U);
     static_assert(tileBase+6U*2U*3072U<=MegaMoeBF16BackwardCatlassImpl::ArchTag::UB_SIZE);
-    if(k_==1536U && topK_==16U) {
+    if (Hy4Pipe()) {
 
         constexpr uint32_t batch=6U;
         constexpr uint32_t width=1536U;
@@ -1025,12 +1035,27 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
             timer_->SetSlice(expert, row + band.start, band.count);
         }
         MegaMoeTrainTimerSpanScope span(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH);
+        ForwardCombinePendingPeers dyPeers{};
+        ForwardCombinePendingPeers* pending = nullptr;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        if ((params_.tilingData->udmaStages & MegaMoeTransport::BackwardDispatch) &&
+            K3Bf16Transport(*params_.tilingData)) pending = &dyPeers;
+#endif
         MegaMoeBF16Impl::VisitCanonicalPeerRows(
             prefix, worldSize_, expertPerRank_, expert, row + band.start, row + band.start + band.count,
             [&](uint32_t peer, uint32_t ordinal, uint32_t target, uint32_t take) __aicore__ {
                 const uint32_t source = preSumBeforeRankWorkSpace_(peer * expertPerRank_ + expert);
-                CopyDispatchedGradRows(output[uint64_t(target) * k_], peer, source + ordinal, take, ping);
+                CopyDispatchedGradRows(output[uint64_t(target) * k_], peer, source + ordinal, take, ping,
+                                       MegaMoeTransport::BackwardDispatch, pending);
             });
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Do not advertise a single row until remote GETs and local MTE writes finish.
+        if (pending && !dyPeers.Empty<true>()) {
+            const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                                      params_.tilingData->dispatchRanksPerNode, blockNum_);
+            MegaMoeUrma::DrainForwardPeers<true>(dyPeers, qp);
+        }
+#endif
         SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
         AtomicAdd(ready.Slot(row), int32_t(1));
@@ -1112,14 +1137,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(
 template <typename TopkWeightT>
 __aicore__ inline bool MegaMoeBF16Backward<TopkWeightT>::UpdateGroupParams(uint32_t expertIdx)
 {
-    int32_t splitValue = 0;
-    if (groupListType_ == 0) {
-        int32_t offset = static_cast<int32_t>(groupList_.GetValue(expertIdx));
-        splitValue = offset - preOffset_;
-        preOffset_ = offset;
-    } else {
-        splitValue = static_cast<uint64_t>(groupList_.GetValue(expertIdx));
-    }
+    const int32_t splitValue = static_cast<int32_t>(groupList_.GetValue(expertIdx));
     Get<M_VALUE>(problemShape_) = splitValue;
     if (cumMRows_ + Get<M_VALUE>(problemShape_) > maxOutputSize_) {
         Get<M_VALUE>(problemShape_) = maxOutputSize_ - cumMRows_;
@@ -1169,7 +1187,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearGradWeightPlane(GM
 template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWeights()
 {
-    int64_t previousGroupEnd = 0;
     uint64_t consumedRows = 0;
     bool zeroUbReady = false;
     const uint64_t gradWeight1PlaneElements = static_cast<uint64_t>(n_) * k_;
@@ -1178,10 +1195,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWei
 
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; ++expertIdx) {
         const int64_t groupValue = static_cast<int32_t>(groupList_.GetValue(expertIdx));
-        const int64_t routedRows = groupListType_ == 0 ? groupValue - previousGroupEnd : groupValue;
-        if (groupListType_ == 0) {
-            previousGroupEnd = groupValue;
-        }
+        const int64_t routedRows = groupValue;
 
         uint64_t effectiveRows = 0;
         if (routedRows > 0 && consumedRows < maxOutputSize_) {
@@ -1304,7 +1318,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true> gmm1Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     // P0-C uses GEMM {m=Me, n=2F, k=K}: Xpacked @ W1.T for canonical
     // weights, or Xpacked @ W1 for transposed storage. Me is set per expert
     // by UpdateGroupParams; K=k_ and 2F=n_ are fixed here.
@@ -1357,7 +1370,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     // the AIC keeps one BlockMmad instance and L1/L0 event state machine.
     BackwardGroupMatmulParam<RowMajor, WeightLayout, GmOutput ? 0U : DUAL_AIV_TARGET, GmOutput, GmOutput, GmOutput> gmm2Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     // P1 GEMM produces dHp, not dh: canonical dHp = dO @ W2 is
     // [Me,K] x [K,F], with GEMM N=F=n_/2 and K=k_. Transposed storage
     // uses W2.T. The epilogue forms dH=FP32(dHp)*FP32(p), then
@@ -1367,7 +1379,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     if constexpr (g_coreType == AscendC::AIV) {
         uint64_t routedRows = 0;
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) routedRows += groupList_.GetValue(expert);
-        epilogueOp_.SetReductionRows(routedRows < maxOutputSize_ ? routedRows : maxOutputSize_);
+        epilogueOp_.SetReductionRows(routedRows < maxOutputSize_ ? routedRows : maxOutputSize_, Hy4Pipe());
     }
     uint32_t nonemptyOrdinal = 0;
     uint32_t precedingTiles = 0;
@@ -1512,9 +1524,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ExpertDx()
     BackwardGroupMatmulParam<RowMajor, WLayout, 0, true, true, true> dx;
     uint32_t cursor = 0U;
     vecSetSyncCom_ = 0; // GM path has no outstanding UB events at P2 exit.
+    int64_t rowCursor = 0;
     for (uint32_t e = 0; e < expertPerRank_; ++e) {
-        int64_t offset = 0;
-        const int64_t rows = ExpertRows(e, offset);
+        const int64_t offset = rowCursor;
+        const int64_t rows = NextPhysicalRows(e, rowCursor);
         if (rows <= 0) continue;
         auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + e * INT_CACHELINE;
         auto* dxReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + e * INT_CACHELINE;
@@ -1556,7 +1569,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradPhase()
         gmm2PingPongIdx_ = 0;
         BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, false> gmm1Params;
         cumMRows_ = 0;
-        preOffset_ = 0;
         // P2 GEMM produces packed dX: canonical dZ @ W1 is
         // [Me,2F] x [2F,K], with GEMM N=k_ and K=n_. Transposed storage
         // uses W1.T; Combine sends the resulting rows to source-rank ptrD.
@@ -1599,7 +1611,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     vecSetSyncCom_ = 0;
     gmm2PingPongIdx_ = 0;
     cumMRows_ = 0;
-    preOffset_ = 0;
     Get<N_VALUE>(problemShape_) = k_;
     Get<K_VALUE>(problemShape_) = n_;
     for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
@@ -1834,7 +1845,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
     uint32_t startBlockIdx = 0;
     BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true> gmm2Params;
     cumMRows_ = 0;
-    preOffset_ = 0;
     for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
         if (!UpdateGroupParams(expertIdx)) {
             continue;
@@ -2125,13 +2135,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
         }
         return;
     }
-    int64_t previousGroupEnd = 0;
     int64_t expertBase = 0;
     int32_t logicalCore = static_cast<int32_t>(workerIdx);
     for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
         const int64_t groupEnd = static_cast<int32_t>(groupList_.GetValue(expert));
-        int64_t expertRows = groupListType_ == 0 ? groupEnd - previousGroupEnd : groupEnd;
-        previousGroupEnd = groupListType_ == 0 ? groupEnd : previousGroupEnd;
+        int64_t expertRows = groupEnd;
         if (expertBase + expertRows > static_cast<int32_t>(maxOutputSize_)) {
             expertRows = static_cast<int64_t>(maxOutputSize_) - expertBase;
         }
@@ -2307,6 +2315,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
             const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
             const uint64_t target = cumMRows_ + begin + part.start;
             if (subBlockIdx_ == 0) {
+                if (!Hy4Pipe()) {
+                    CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
+                                           MegaMoeTransport::BackwardRedispatch);
+                }
 #ifdef DEEPEP_MEGAMOE_UDMA
                 if (src != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::BackwardRedispatch)) {
                     const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
@@ -2315,10 +2327,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
                         savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
                         peer.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT), nullptr,
                         part.count * sizeof(TopkWeightT), src, qp);
+                    if (!Hy4Pipe()) aclshmemx_udma_qp_quiet(src, qp);
                 }
 #endif
-                CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
-                                       MegaMoeTransport::BackwardRedispatch);
+                if (Hy4Pipe()) {
+                    CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
+                                           MegaMoeTransport::BackwardRedispatch);
+                }
 #ifdef DEEPEP_MEGAMOE_UDMA
                 // When X is relayed the routing weights still come from src.
                 const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
@@ -2363,7 +2378,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
-    cumMRows_ = preOffset_ = 0;
+    cumMRows_ = 0;
 }
 
 template <typename TopkWeightT>
@@ -2426,15 +2441,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     // -> W2 Prefetch -> Bucket 1/2 dO Dispatch.
                     Aiv0CrossRankSync(0U);
                     if (gradients_.map && blockIdx_ == 0)
-                        gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+                        gradients_.Begin(groupList_, false, maxOutputSize_);
                     if (UseStagedWave(0)) {
                         const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.ptrcumsumMM)};
                         uint32_t nonempty = 0;
                         if (dynamicReplicaSchedule_) {
+                            int64_t cursor = 0;
                             for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
-                                int64_t base;
-                                const int64_t rows = ExpertRows(expert, base);
+                                const int64_t rows = NextPhysicalRows(expert, cursor);
                                 if (rows <= 0) continue;
                                 if (expert % blockNum_ == blockIdx_ && UseStagedWave(nonempty)) {
                                     const WavePlan plan(rows, n_ / 2, blockNum_, 0, 0);
@@ -2491,7 +2506,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 }
             } else {
                 if (gradients_.map && aivCoreIdx_ == 0)
-                    gradients_.Begin(groupList_, groupListType_ == 0, maxOutputSize_);
+                    gradients_.Begin(groupList_, false, maxOutputSize_);
                 PrepareWaveChunks();
                 if (!dyPublishedDuringShared) {
                     PublishDy();
@@ -2554,9 +2569,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 uint32_t homeCount = 0U;
                 uint32_t homeCursor = 0U;
                 if (dynamicReplicaSchedule_ && blockIdx_ == 0U) {
+                    int64_t cursor = 0;
                     for (uint32_t e = 0U; e < expertPerRank_; ++e) {
-                        int64_t base = 0;
-                        if (ExpertRows(e, base) <= 0) continue;
+                        if (NextPhysicalRows(e, cursor) <= 0) continue;
                         if (e >= gradients_.home || gradients_.SharedHome(e)) {
                             priorityPool[priorityCount++] = static_cast<uint8_t>(e);
                         } else {
@@ -2565,7 +2580,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     }
                 }
                 cumMRows_ = 0;
-                preOffset_ = 0;
                 uint32_t nonemptyOrdinal = 0;
                 uint32_t precedingTiles = 0;
                 for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {

@@ -52,6 +52,7 @@ struct MegaMoeBf16TilingData {
     // Training multiplies p before GMM2; inference weights each route during Unpermute.
     uint32_t routeWeightBeforeGmm2{1};
     uint32_t backwardSplitExperts{0};
+    uint32_t kimiSiTU{0};
     uint32_t dispatchRanksPerNode{0};
     uint32_t udmaStages{0};
     uint32_t udmaQps{0};

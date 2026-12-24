@@ -94,19 +94,53 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
 }
 }  // namespace
 
+static void CheckOwnerRotation()
+{
+    using namespace MegaMoeBalance;
+    constexpr uint32_t dw1 = GradientTilesPerPlane(3584, 3584);
+    constexpr uint32_t dw2 = GradientTilesPerPlane(3584, 1792);
+    static_assert(dw1 == 392 && dw2 == 196);
+    for (uint32_t active = 1; active <= 8; ++active) {
+        for (uint32_t first : {dw1, dw2}) {
+            uint32_t lanes[32], loads[32]{};
+            for (uint32_t w = 0; w < 32; ++w) lanes[w] = w;
+            for (uint32_t tiles : {first, dw1 + dw2 - first}) {
+                for (uint32_t e = 0; e < active; ++e) {
+                    unsigned hits[dw1]{};
+                    for (uint32_t w = 0; w < 32; ++w) {
+                        for (uint32_t j = lanes[w]; j < tiles; j += 32) {
+                            ++hits[j];
+                            ++loads[w];
+                        }
+                        lanes[w] = NextOwnerLane32(lanes[w], tiles);
+                    }
+                    for (uint32_t j = 0; j < tiles; ++j) assert(hits[j] == 1);
+                }
+            }
+            const auto total = active * (dw1 + dw2);
+            for (auto load : loads) assert(load == total / 32 || load == (total + 31) / 32);
+        }
+    }
+}
+
 int main()
 {
+    CheckOwnerRotation();
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 10);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);
     static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
-                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(128));
+                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(256));
+    static_assert(MegaMoeBalance::SupportsWorldSize(128) && MegaMoeBalance::SupportsRankPlanner(128));
+    static_assert(MegaMoeBalance::SupportsRankPlanner(16));
+    static_assert(!MegaMoeBalance::SupportsRankPlanner(4) && !MegaMoeBalance::SupportsRankPlanner(256));
+    static_assert(MegaMoeBalance::RankWindow(128, 7).bytes == 13888);
     static_assert(MegaMoeBalance::kReadyLineInts * sizeof(int32_t) == 64);
     static_assert(MegaMoeBalance::kBaseOffset == 0 && MegaMoeBalance::kWeight1Offset == 1 &&
                   MegaMoeBalance::kWeight2Offset == 2 && MegaMoeBalance::kPhysicalMap == 3 &&
                   MegaMoeBalance::kReady == 4 && MegaMoeBalance::kHomeExperts == 5 &&
                   MegaMoeBalance::kPhysicalExperts == 6 && MegaMoeBalance::kAicWorkers == 7);
     uint32_t cases = 0;
-    for (const auto world : {2U, 4U, 8U, 16U, 32U, 64U}) {
+    for (const auto world : {2U, 4U, 8U, 16U, 32U, 64U, 128U}) {
         assert(MegaMoeBalance::SupportsWorldSize(world));
         for (const auto hidden : {256U, 5120U, 7168U, 131072U})
             for (const auto ffn : {256U, 1536U, 2048U, 131072U})
@@ -116,6 +150,10 @@ int main()
                         ++cases;
                     }
     }
-    assert(cases == 576);
+    Check(16, 4096, 2048, 18, 18);
+    ++cases;
+    Check(128, 3584, 3072, 7, 7);
+    ++cases;
+    assert(cases == 674);
     std::cout << "PASS balance layout: " << cases << " configurations\n";
 }

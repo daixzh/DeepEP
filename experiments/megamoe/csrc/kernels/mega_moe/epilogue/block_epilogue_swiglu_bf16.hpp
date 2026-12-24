@@ -14,7 +14,7 @@
 #define DEEPEP_BLOCK_EPILOGUE_SWIGLU_FORWARD_BF16_HPP
 
 #include "kernel_operator.h"
-#include "epilogue/activation/swiglu_math.hpp"
+#include "epilogue/activation/kimi_situ_bf16.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "catlass/arch/arch.hpp"
 #include "tla/layout.hpp"
@@ -69,6 +69,7 @@ public:
         GM_ADDR savedUpLowGmAddr{nullptr};
         GM_ADDR savedUpHighGmAddr{nullptr};
         bool applyTopkWeight{true};
+        bool kimiSiTU{false};
     };
 
     using Params = Arguments;
@@ -193,6 +194,7 @@ private:
     {
         constexpr uint16_t lanes = 256 / sizeof(float);
         const uint32_t stride = Ops::Base::CeilAlign(uint32_t(nSize), uint32_t(16));
+        const bool kimiSiTU = params_.kimiSiTU;
         const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const float limit = params_.swigluLimit;
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -247,7 +249,11 @@ private:
                         AscendC::Reg::Max(uf, uf, negLim, mask);
                         AscendC::Reg::Min(uf, uf, lim, mask);
                     }
-                    MegaMoeImpl::Activation::SwiGluFp32<true>(value, gf, uf, neg, exp, denom, silu, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(value, gf, uf, mask);
+                    } else {
+                        MegaMoeImpl::Activation::SwiGluFp32<true>(value, gf, uf, neg, exp, denom, silu, mask);
+                    }
                     if (params_.applyTopkWeight) AscendC::Reg::Mul(value, value, weightFp, mask);
                     // Keep H in FP32 through route weighting; only the GEMM input Hp is BF16.
                     AscendC::Reg::Cast<bfloat16_t, float, kCastFP32ToBF16>(output, value, mask);

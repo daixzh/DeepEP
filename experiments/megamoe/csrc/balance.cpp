@@ -3,6 +3,7 @@
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -32,7 +33,7 @@ namespace {
 void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world),
-                "balanced BF16 supports EP=2, 4, 8, 16, 32 or 64");
+                "balanced BF16 supports EP=2, 4, 8, 16, 32, 64 or 128");
     TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
                     replicas <= MegaMoeBalance::kMaxReplicaSlots,
                 "balanced BF16 requires 1..32 home experts and 0..32 replica slots");
@@ -152,7 +153,8 @@ void BalancePlan::enable_rank_planner()
     CheckAlive();
     const uint64_t offset = config_.baseOffset + layout_.totalBytes;
     const MegaMoeBalance::RankWindow window(config_.world, config_.world == 8 ? MegaMoeBalance::kMaxHomeExperts : config_.home);
-    TORCH_CHECK(!rank_enabled_ && (config_.world == 8 || config_.world == 32 || config_.world == 64) && config_.home == config_.replicas &&
+    TORCH_CHECK(!rank_enabled_ && MegaMoeBalance::SupportsRankPlanner(config_.world) &&
+                config_.home == config_.replicas &&
                 offset + window.bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        window.bytes, 0, window.bytes));
@@ -296,9 +298,15 @@ torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_log
         static_cast<int64_t>(platform_.aic),
         static_cast<int64_t>(stream_weights ? layout_.inboxReadyOffset : 0),
         peerWeightsPtr};
+    // The caching allocator can recycle a block whose previous use is still
+    // queued on this stream. A synchronous ACL host copy bypasses that queue.
+    // Use an owned, pinned CPU tensor so nonblocking copy_ orders the write
+    // on the caller stream and keeps the host storage live until completion.
+    const auto options = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU).pinned_memory(true);
+    auto hostDescriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, options);
+    std::copy(words.begin(), words.end(), hostDescriptor.data_ptr<int64_t>());
     auto descriptor = torch::empty({MegaMoeBalance::kForwardDescriptorWords}, context_.options().dtype(torch::kInt64));
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(descriptor.data_ptr(), sizeof(words), words.data(), sizeof(words),
-                                       ACL_MEMCPY_HOST_TO_DEVICE));
+    descriptor.copy_(hostDescriptor, /*non_blocking=*/true);
     // The wrapper retains all three tensors through forward launch. Record
     // their current stream as well for allocator-safe cross-stream destruction.
     Record(physical_to_logical);

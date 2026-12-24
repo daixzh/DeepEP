@@ -38,6 +38,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
     module.attr("balance_protocol") = 4;
+    module.attr("_k3_balanced_situ") = 1;
     module.def("rank_window_size", [](uint32_t world, uint32_t home) {
         return MegaMoeBalance::RankWindow(world, world == 8 ? MegaMoeBalance::kMaxHomeExperts : home).bytes;
     });
@@ -102,6 +103,7 @@ PYBIND11_MODULE(_C, module)
         .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t>(), py::arg("address"), py::arg("bytes"),
              py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
              py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U, py::arg("udma_qps") = 0U)
+        .def("_use_k3_situ", &BF16Plan::UseKimiSiTU)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)
         .def("forward", &BF16Plan::forward, py::arg("out"), py::arg("x"), py::arg("topk_ids"), py::arg("topk_weights"),

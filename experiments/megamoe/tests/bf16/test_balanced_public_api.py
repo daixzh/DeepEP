@@ -442,15 +442,51 @@ def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
     with pytest.raises(ValueError, match=r"MoonEP\+ requires EP8"):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank", **kwargs)
-    if ep == 16:
-        with pytest.raises(ValueError, match="proportional planner requires"):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
-    else:
-        with pytest.raises(ValueError, match="rebuild the wheel"):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
-        native.rank_window_size = lambda world, home: 0
+    with pytest.raises(ValueError, match="rebuild the wheel"):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+    native.rank_window_size = lambda world, home: 0
+    with pytest.raises(NativeSizingReached):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+
+
+def test_ep128_proportional_sizing_and_limits(monkeypatch):
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+
+    class NativeSizingReached(Exception):
+        pass
+
+    def size(world, hidden, intermediate, home, replicas):
+        assert (world, hidden, intermediate) == (128, 3584, 3072)
+        assert home == replicas and home in (7, 8)
+        raise NativeSizingReached
+
+    native = SimpleNamespace(balance_protocol=4, max_balance_ep_ranks=64, rank_window_size=lambda w, h: 0,
+                             bf16_balance_buffer_size=size)
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(api, "_extension", lambda: native)
+
+    def create(home, *, world=128, slots=None, planner="moonep_rank_proportional"):
+        group = StoreGroup(None, world - 1, world, prefix="test", bf16=True)
+        balance.BalancedBF16Buffer(group, home * world, 8192, 16, 3584, 3072,
+                                   replica_slots=home if slots is None else slots,
+                                   max_recv_tokens=131328, planner=planner, ranks_per_node=8)
+
+    with pytest.raises(ValueError, match="EP128 needs the large-EP MegaMoE wheel"):
+        create(7)
+    native.max_balance_ep_ranks = 128
+    for home in (7, 8):
         with pytest.raises(NativeSizingReached):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+            create(home)
+    with pytest.raises(NativeSizingReached):
+        create(7, planner="tile")
+    with pytest.raises(ValueError, match="2048 global physical"):
+        create(9)
+    with pytest.raises(ValueError, match="one replica slot"):
+        create(7, slots=6)
+    with pytest.raises(ValueError, match="currently supports EP"):
+        create(1, world=256)
 
 
 def test_rebuild_uses_microbatch_physical_ids(owner):

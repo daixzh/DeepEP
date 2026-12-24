@@ -7,7 +7,7 @@ from deep_ep_experimental.megamoe._rank_plan import DeviceRankPlan
 from deep_ep_experimental.megamoe.balancing_plan import proportional_rank_plan, remap_physical_ids
 
 
-@pytest.mark.parametrize("world", [32, 64])
+@pytest.mark.parametrize("world", [16, 32, 64, 128])
 def test_bypass_and_capacity(world):
     target = 100
     source = np.eye(world, dtype=np.int32) * target
@@ -26,7 +26,7 @@ def test_bypass_and_capacity(world):
         plan(99)
 
 
-@pytest.mark.parametrize("world", [32, 64])
+@pytest.mark.parametrize("world", [16, 32, 64, 128])
 def test_rank_snapshot_and_source_order(world):
     # Source totals tie. Every expert except the last is initially empty.
     sources = np.zeros((world, world), dtype=np.int32)

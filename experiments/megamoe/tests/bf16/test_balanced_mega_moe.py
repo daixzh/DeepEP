@@ -41,7 +41,13 @@ def arguments():
     parser.add_argument("--loops", type=int, default=0, help="Optional synchronized full public forward+backward wall time")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--ranks-per-node", type=int, default=0)
+    parser.add_argument("--routes-npy", help="Frozen [world, seq, topk] integer routes for proportional replay")
+    parser.add_argument("--capacity", type=int, help="Receive capacity for both ordinary and balanced buffers")
     args = parser.parse_args()
+    if args.routes_npy and not (args.proportional and args.fuse_shared_and_redispatch and args.capacity):
+        parser.error("frozen replay requires proportional fused execution and explicit capacity")
+    if args.capacity is not None and (not args.routes_npy or args.capacity < args.seq * args.topk):
+        parser.error("capacity applies to frozen replay and must cover average rows")
     args.rank_planner |= args.proportional
     args.online_moonep_plus |= args.rank_planner
     max_topk = min(32, int(os.environ.get("WORLD_SIZE", 1)) * args.home)
@@ -108,7 +114,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
     common = dict(
         num_experts=group.size() * args.home, num_max_tokens_per_rank=args.seq, num_topk=args.topk,
         hidden=args.hidden, intermediate_hidden=args.ffn, need_grad=True, gmm1_save_type=args.save,
-        max_recv_tokens=group.size() * args.seq * args.topk, timeout=args.timeout,
+        max_recv_tokens=args.capacity or group.size() * args.seq * args.topk, timeout=args.timeout,
         ranks_per_node=args.ranks_per_node,
         save_dispatched_x=not args.online_moonep_plus,
     )
@@ -181,7 +187,7 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                     if args.online_moonep_plus:
                         plan = buffer.last_plan.snapshot if args.rank_planner else buffer.last_plan
                         replicas = (plan.copies >= 0).any()
-                        if bool(replicas) != (kind not in ("identity", "at-bypass")):
+                        if kind != "frozen" and bool(replicas) != (kind not in ("identity", "at-bypass")):
                             raise AssertionError(f"unexpected MoonEP+ placement for {kind}")
                     if buffer.last_counts.cpu().tolist() != plan.execution_counts[group.rank()].tolist():
                         raise AssertionError(f"physical slot counts disagree for {kind}")
@@ -204,11 +210,16 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 results[kind].update(shared_dw1=shared[0].grad.float().cpu(), shared_dw2=shared[1].grad.float().cpu())
 
         if args.loops:
-            data, plan = payloads["skew"][0]
+            data, plan = payloads["frozen" if args.routes_npy else "skew"][0]
             w1, w2 = [weight.to(device).requires_grad_(True) for weight in weights]
             x, p = [data[name].to(device).requires_grad_(True) for name in ("x", "p")]
             buffer.x, buffer.topk_idx, buffer.topk_weights = x, data["ids"].to(device), p
             dy = data["dy"].to(device)
+            if args.routes_npy and not balanced:
+                # Bind the replay callback to the tensors used for timing.
+                buffer.dispatch_rebuilder = lambda: redispatch(
+                    x, p, buffer.topk_idx, args.home, common["max_recv_tokens"], hccl
+                )
             buffer.prepare(args.seq)
             for iteration in range(args.warmup + args.loops):
                 for tensor in (x, p, w1, w2, *shared):
@@ -216,15 +227,27 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 y = torch.empty_like(x, requires_grad=False)
                 torch.npu.synchronize()
                 group.barrier("balanced smoke timing start")
+                if args.routes_npy:
+                    begin, middle, end = [torch.npu.Event(enable_timing=True) for _ in range(3)]
+                    begin.record()
                 start = time.perf_counter()
                 # Include the dynamic planner in balanced public-call timing.
                 y = invoke(y, w1, w2, None)
+                if args.routes_npy:
+                    middle.record()
                 y.backward(dy)
+                if args.routes_npy:
+                    end.record()
                 torch.npu.synchronize()
                 elapsed = (time.perf_counter() - start) * 1000
                 per_rank = group.all_gather(elapsed, "balanced smoke wall milliseconds")
                 if iteration >= args.warmup:
-                    timings.append(max(per_rank))
+                    if args.routes_npy:
+                        events = group.all_gather([begin.elapsed_time(middle), middle.elapsed_time(end),
+                                                   begin.elapsed_time(end)], "per-rank events")
+                        timings.append(dict(wall=max(per_rank), event_ms=[max(col) for col in zip(*events)]))
+                    else:
+                        timings.append(max(per_rank))
     finally:
         buffer.destroy()
     return results, loads, timings
@@ -265,7 +288,7 @@ def main():
     import torch
     import torch_npu  # noqa: F401
     from deep_ep_experimental.megamoe import StoreGroup
-    from deep_ep_experimental.megamoe.balancing import _SUPPORTED_EP_SIZES
+    from deep_ep_experimental.megamoe.balancing import _PROPORTIONAL_EP_SIZES, _SUPPORTED_EP_SIZES
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env(timeout=args.timeout, bf16=True)
@@ -273,14 +296,14 @@ def main():
     if args.online_moonep_plus:
         from datetime import timedelta
         import torch.distributed as dist
-        allowed = (8, 32, 64) if args.proportional else (8,)
-        if group.size() not in allowed or args.replica_slots != args.home or args.loops:
-            raise ValueError(f"online correctness requires EP in {allowed}, replica slots == home and loops=0")
+        allowed = _PROPORTIONAL_EP_SIZES if args.proportional else (8,)
+        if group.size() not in allowed or args.replica_slots != args.home or (args.loops and not args.routes_npy):
+            raise ValueError(f"online correctness requires EP in {allowed}, replica slots == home and timing requires frozen routes")
         dist.init_process_group("hccl", timeout=timedelta(seconds=args.timeout))
         hccl = dist.group.WORLD
     try:
         if group.size() not in _SUPPORTED_EP_SIZES:
-            raise ValueError("Run with EP2/4/8/16/32/64")
+            raise ValueError("Run with EP2/4/8/16/32/64/128")
         generator = torch.Generator().manual_seed(20261130 + group.rank())
         weights = (
             (torch.randn(args.home, 2 * args.ffn, args.hidden, generator=generator) / args.hidden ** 0.5).bfloat16(),
@@ -291,11 +314,21 @@ def main():
             kinds.extend(["at-bypass", "above-bypass"])
         if args.replica_slots and not args.online_moonep_plus:
             kinds.append("empty-owner")
+        if args.routes_npy:
+            routes = np.load(args.routes_npy, allow_pickle=False)
+            if routes.shape != (group.size(), args.seq, args.topk) or routes.dtype.kind not in "iu":
+                raise ValueError("unexpected route shape or dtype")
+            if routes.min() < 0 or routes.max() >= group.size() * args.home or (np.diff(np.sort(routes), axis=-1) == 0).any():
+                raise ValueError("invalid or repeated expert ID")
+            kinds = ["frozen"]
         payloads = {}
         for kind in kinds:
             payloads[kind] = []
             for index in range(3 if kind == "microbatches" else 1):
-                ids = source_ids(torch, args, group.rank(), group.size(), kind, index)
+                if kind == "frozen":
+                    ids = torch.from_numpy(routes[group.rank()].astype(np.int32))
+                else:
+                    ids = source_ids(torch, args, group.rank(), group.size(), kind, index)
                 local = torch.bincount(ids.reshape(-1).long(), minlength=group.size() * args.home).tolist()
                 counts = np.asarray(group.all_gather(local, f"counts/{kind}/{index}"), dtype=np.int64)
                 p = torch.rand(args.seq, args.topk, generator=generator)
@@ -307,7 +340,9 @@ def main():
                 )
                 if args.proportional and group.size() > 8:
                     from deep_ep_experimental.megamoe.balancing_plan import proportional_rank_plan
-                    plan = proportional_rank_plan(counts, home_experts=args.home, max_recv_tokens=int(counts.sum()))
+                    if args.capacity and counts.sum(axis=0).reshape(group.size(), args.home).sum(axis=1).max() > args.capacity:
+                        raise ValueError("ordinary rank load exceeds capacity")
+                    plan = proportional_rank_plan(counts, home_experts=args.home, max_recv_tokens=args.capacity or int(counts.sum()))
                 else:
                     plan = None if args.online_moonep_plus else placement(args, counts, kind)
                 payloads[kind].append((data, plan))
@@ -327,8 +362,8 @@ def main():
             print(json.dumps(dict(
                 status="PASS", config=vars(args), world=group.size(), loads=loads, ranks=reports,
                 full_public_fwd_bwd_wall_ms=dict(
-                    ordinary_median=statistics.median(original_times) if original_times else None,
-                    balanced_median=statistics.median(balanced_times) if balanced_times else None,
+                    ordinary_median=statistics.median(t["wall"] if args.routes_npy else t for t in original_times) if original_times else None,
+                    balanced_median=statistics.median(t["wall"] if args.routes_npy else t for t in balanced_times) if balanced_times else None,
                     ordinary=original_times, balanced=balanced_times,
                 ),
                 note="Includes host planning/coordination, route validation/remap, replica publication/copy and owner SUM; no MFU claim",

@@ -147,7 +147,13 @@ int main()
                     ++schedules;
                 }
             }
+        // The planner uses 32 lanes for 128 peers. Exercise four peers per
+        // lane at every epoch boundary without quadrupling the CPU test time.
+        for (uint32_t seed = 0; seed < 2; ++seed) {
+            CheckAsynchronousSchedule(128, 32, initial, seed);
+            ++schedules;
+        }
     }
-    assert(schedules == 1728);
+    assert(schedules == 1734);
     std::cout << "PASS balance barrier: overwritten arrival and " << schedules << " asynchronous schedules\n";
 }

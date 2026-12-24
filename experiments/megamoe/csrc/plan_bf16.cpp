@@ -158,7 +158,8 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
         constexpr uint32_t ranksPerNode = 8;
         const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
         peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
-        if (m == 8192 && tiling.forwardSchedule == 0 && tiling.dispatchRanksPerNode == ranksPerNode &&
+        if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
+            tiling.dispatchRanksPerNode == ranksPerNode &&
             tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
             TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
             tiling.hy4RelayBase = base;
@@ -376,6 +377,8 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     MegaMoeBf16TilingData tiling{};
     static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
                   "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
+    TORCH_CHECK(!kimi_situ_ || (limit == 0 && save_type != "mxfp8"), "SiTU needs unclipped BF16");
+    tiling.kimiSiTU = kimi_situ_ ? 1U : 0U;
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     tiling.udmaStages = udma_stages_;

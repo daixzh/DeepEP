@@ -86,28 +86,37 @@ if(api_header)
     list(APPEND megamoe_device_flags "-DASCENDC_API_VERSION=${api_version}")
 endif()
 
-file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
+# Reconfigure only invalidates an entry if its actual options changed.
+function(megamoe_device_object object source)
+    set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_device.py")
+    file(GENERATE OUTPUT "${object}.flags" CONTENT "${BISHENG}\n${ARGN}\n")
+    # The object cache fingerprints the compiler working directory as well as
+    # the full inputs. Keep it stable across different wheel build directories.
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${Python_EXECUTABLE}" "${launcher}" "${object}" "${source}" "${BISHENG}" ${ARGN}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${source}" "${launcher}" "${BISHENG}" "${object}.flags"
+        DEPFILE "${object}.d" VERBATIM)
+endfunction()
+
+set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "Select MegaMoE device entries")
+set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full bf16_train)
+set(entries mega_moe_bf16_forward mega_moe_bf16_backward mega_moe_balance moonep_rank)
+if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "full")
+    list(APPEND entries mega_moe)
+elseif(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_train")
+    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_BF16_ONLY=1)
+else()
+    message(FATAL_ERROR "Expected DEEPEP_MEGAMOE_BUILD_MODE=full or bf16_train")
+endif()
+
 set(megamoe_objects)
-set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
-set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
-add_custom_command(OUTPUT "${object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${entry_source}" -o "${object}"
-    DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${object}")
-
-set(balance_entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_balance.cpp")
-set(balance_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_balance.o")
-add_custom_command(OUTPUT "${balance_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${balance_entry_source}" -o "${balance_object}"
-    DEPENDS "${balance_entry_source}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${balance_object}")
-
-set(rank_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/moonep_rank.cpp")
-set(rank_object "${CMAKE_CURRENT_BINARY_DIR}/moonep_rank.o")
-add_custom_command(OUTPUT "${rank_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${rank_source}" -o "${rank_object}"
-    DEPENDS "${rank_source}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${rank_object}")
+foreach(entry IN LISTS entries)
+    set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/${entry}.cpp")
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/${entry}.o")
+    megamoe_device_object("${object}" "${entry_source}" ${megamoe_device_flags})
+    list(APPEND megamoe_objects "${object}")
+endforeach()
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"

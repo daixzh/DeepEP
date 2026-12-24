@@ -326,13 +326,16 @@ __aicore__ inline void GMM2GradStagedWave(
             }
         };
         auto waitOrBorrowStrip = [&](__gm__ int32_t* slot, uint32_t arrivals, uint32_t row, uint32_t rows) __aicore__ {
-            if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
-                flushPending();
-                while (borrow(slot, arrivals)) {
-                    if (AscendC::ReadGmByPassDCache(slot) >= static_cast<int32_t>(arrivals)) break;
-                }
+            if (recompute) return;
+            const int32_t required = static_cast<int32_t>(arrivals);
+            // The producer count is monotone until this strip retires. A failed
+            // borrow can race the final arrival, so recheck only on that path.
+            if (AscendC::ReadGmByPassDCache(slot) >= required) return;
+            flushPending();
+            while (borrow(slot, arrivals)) {
+                if (AscendC::ReadGmByPassDCache(slot) >= required) return;
             }
-            if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
+            if (AscendC::ReadGmByPassDCache(slot) < required) {
                 flushPending();
                 if (addr.timer) addr.timer->SetSlice(expert, row, rows);
                 MegaMoeTrainTimerWaitScope wait(addr.timer, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
@@ -736,6 +739,10 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     if constexpr (g_coreType == AscendC::AIV) {
         if (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine) {
             if (mm.subBlockIdx == 0) {
+                // All dX source rows are immutable until this band retires.
+                // Queue distinct peers first, then drain only peers touched by this worker.
+                const bool deferDx = MegaMoeImpl::K3Bf16Transport(*params.tilingData);
+                MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
                 const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
                                                    band.start, band.count);
@@ -755,12 +762,18 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                         auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
                         auto* src = dxBase + uint64_t(row) * rowBytes;
                         if (peer != rank) {
-                            MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                            if (deferDx) {
+                                MegaMoeUrma::PutSpan<false>(dst, src, count * rowBytes, peer, qp);
+                                dxPeers.Mark<true>(peer);
+                            } else {
+                                MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                            }
                         } else {
                             MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
                                                         mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
                         }
                     });
+                if (deferDx) MegaMoeUrma::DrainForwardPeers<true>(dxPeers, qp);
             }
             startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
             return;

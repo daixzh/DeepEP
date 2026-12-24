@@ -28,6 +28,7 @@ def load(path):
 
 def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     build = load(ROOT / "build_support.py")
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)
     outputs = []
     for beta, timer in (("OFF", "OFF"), ("ON", "OFF"), ("ON", "ON")):
         monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", beta)
@@ -35,8 +36,14 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
         command = build.VariantBuild(Distribution({"ext_modules": []}))
         command.ensure_finalized()
         outputs.append((command.build_lib, command.build_temp))
-    assert len({row[0] for row in outputs}) == 3
-    assert len({row[1] for row in outputs}) == 3
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "bf16_train")
+    for timer in ("OFF", "ON"):
+        monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
+        command = build.VariantBuild(Distribution({"ext_modules": []}))
+        command.ensure_finalized()
+        outputs.append((command.build_lib, command.build_temp))
+    assert len({row[0] for row in outputs}) == 5
+    assert len({row[1] for row in outputs}) == 5
 
 
 def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):

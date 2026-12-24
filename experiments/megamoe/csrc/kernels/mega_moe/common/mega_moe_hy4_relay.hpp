@@ -111,6 +111,26 @@ HY4_RELAY_INLINE void GetRuns(GM_ADDR dst, GM_ADDR src, uint32_t n, uint32_t byt
         }
     });
 }
+
+// Both directions borrow the caller's 32-entry WQE scratch. Only proxy
+// reads coalesce partial runs. The caller owns the peer completion boundary.
+template<class Token>
+HY4_RELAY_INLINE void GetBatch(GM_ADDR dst, GM_ADDR src, uint32_t count, uint32_t rowBytes, uint32_t peer,
+                               uint32_t qp, __ubuf__ uint8_t* work, bool via, Token token)
+{
+    if (!count) return;
+    const uint32_t first = token(0);
+    bool dense = count > 1U && token(count - 1U) == first + count - 1U;
+    for (uint32_t i = 1; dense && i + 1U < count; ++i) dense = token(i) == first + i;
+    if (dense) {
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+            dst, src + uint64_t(first) * rowBytes, nullptr, count * rowBytes, peer, qp);
+    } else if (via) {
+        GetRuns(dst, src, count, rowBytes, peer, qp, work, token);
+    } else {
+        MegaMoeUrma::GetIndexedRows<32U, false>(dst, src, count, rowBytes, peer, qp, work, EVENT_ID5, token);
+    }
+}
 #endif
 }  // namespace Hy4Relay
 
