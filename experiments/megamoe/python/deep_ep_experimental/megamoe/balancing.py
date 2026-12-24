@@ -13,6 +13,7 @@ from __future__ import annotations
 from ctypes import c_float
 from dataclasses import dataclass
 import math
+import os
 
 from deep_ep._native import require_native
 from deep_ep._runtime import integer
@@ -38,6 +39,21 @@ class _BalancedCall:
     online_plan: object = None
     peer_home_weights: object = None
     rank_launch: tuple | None = None
+    hy4_replay: bool = False
+
+
+def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
+    """Schedule 0 with preloaded replicas, matching the native Hy4Pipe shape."""
+    b = owner._buffer
+    return (
+        online_rank and getattr(owner, "_hy4_relay", False) and b.ranks_per_node == 8
+        and owner.planner == "moonep_rank_proportional" and owner.forward_schedule == 0
+        and owner.world_size == 64 and owner.home_experts == owner.replica_slots == 8
+        and bs == 8192 and owner.hidden == owner.intermediate_hidden == 1536 and owner.num_topk == 16
+        and owner.gmm1_save_type == "none" and owner.gradient_return == "tile"
+        and not owner.fuse_shared_and_redispatch and peer_home_weights is None
+        and b.save_dispatched_x and b._udma_stages == 31 and not b._replica_weight_udma
+    )
 
 
 def vmm_granularity() -> int:
@@ -216,9 +232,14 @@ class BalancedBF16Buffer:
                 )
             if gmm1_save_type not in ("bf16", "mxfp8", "none"):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
+            relay = os.environ.get("HY4_P0_RELAY", "off")
+            if relay not in ("off", "x"):
+                raise ValueError("HY4_P0_RELAY must be off or x")
+            self._hy4_relay = relay == "x"
         except (TypeError, ValueError) as failure:
             error = str(failure)
         signature = (
+            os.environ.get("HY4_P0_RELAY", "off"),
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
@@ -544,8 +565,9 @@ def balanced_bf16_mega_moe(
         online_rank = rank_mode and plan is None
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        call_key = (signature, online_rank, owner.planner)
-        direct_home = online_rank and owner.forward_schedule == 1
+        hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
+        call_key = (signature, online_rank, owner.planner, hy4_replay)
+        direct_home = online_rank and (owner.forward_schedule == 1 or hy4_replay)
         defer_status = direct_home and fused
         if online_rank and error is None:
             try:
@@ -560,6 +582,7 @@ def balanced_bf16_mega_moe(
                 execution = prepare_execution(
                     owner, True, physical_map, l1_weights, l2_weights,
                     direct_home=direct_home, peer_home_weights=peer_home_weights,
+                    hy4_replay=hy4_replay,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -585,7 +608,7 @@ def balanced_bf16_mega_moe(
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
                                  owner.gradient_return, direct_home, placement if defer_status else None,
-                                 peer_home_weights, rank_launch)
+                                 peer_home_weights, rank_launch, hy4_replay=hy4_replay)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)

@@ -278,11 +278,12 @@ __mix__(1, 2) __global__ __aicore__
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
-            op.FetchReplay();
+            if (!op.Hy4Pipe()) op.FetchReplay();
         }
-        MegaMoeSharedBF16::Fence();
+        // AICs wait on the per-expert counter. Other paths retain the fence.
+        if (!op.Hy4Pipe()) MegaMoeSharedBF16::Fence();
     }
-    op.Process(publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess, w2PreRestored, w1PreRestored,
+    op.Process(op.Hy4Pipe() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess, w2PreRestored, w1PreRestored,
                deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
