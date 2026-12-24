@@ -4,6 +4,8 @@
 #include <algorithm>
 #include "common/mega_moe_udma_qp.hpp"
 #include <cassert>
+#include "common/mega_moe_bf16_backward_transport.hpp"
+#include "common/mega_moe_forward_combine_peers.hpp"
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -124,6 +126,25 @@ static void CheckBackwardWaveRows()
             }
         }
     }
+}
+
+static void CheckBf16BackwardBandDrain()
+{
+    using MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain;
+    struct Tiling { uint32_t epWorldSize, dispatchRanksPerNode, k, n, topK; };
+    assert(UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 32));
+    for (uint32_t world : {8U, 16U, 64U, 128U}) {
+        assert(!UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 3584, 8}, 32));
+    }
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 4, 3584, 3584, 8}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 36));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 7168, 3584, 8}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 6144, 16}, 32));
+    MegaMoeImpl::ForwardCombinePendingPeers pending{};
+    assert(pending.Empty<true>());
+    for (uint32_t p : {0U, 4U, 4U, 20U, 31U}) pending.Mark<true>(p);
+    assert(pending.words[0] == ((1ULL << 0) | (1ULL << 4) | (1ULL << 20) | (1ULL << 31)));
+    assert(pending.words[1] == 0);
 }
 
 static void CheckDhpWaveOwnership()
@@ -316,6 +337,7 @@ int main()
     CheckCanonicalPeerPrefixReuse();
     CheckBackwardWaveRows();
     CheckDhpWaveOwnership();
+    CheckBf16BackwardBandDrain();
     // A prefix above 2^32 still rotates the remainder to the correct worker.
     constexpr uint64_t wavePrefix = (uint64_t{1} << 32) + 1;
     static_assert(MegaMoeImpl::GetRotatedBalancedTokenRange(8, 2, 3, wavePrefix).count == 3);

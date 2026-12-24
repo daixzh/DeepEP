@@ -28,6 +28,7 @@
 #define DEEPEP_MEGA_MOE_BF16_BACKWARD_CATLASS_IMPL_HPP
 
 #include "../common/mega_moe_transport.hpp"
+#include "../common/mega_moe_bf16_backward_transport.hpp"
 #include "../common/mega_moe_udma_qp.hpp"
 #include "../common/mega_moe_bf16_peer_row_view.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -741,7 +742,9 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
             if (mm.subBlockIdx == 0) {
                 // All dX source rows are immutable until this band retires.
                 // Queue distinct peers first, then drain only peers touched by this worker.
-                const bool deferDx = MegaMoeImpl::K3Bf16Transport(*params.tilingData);
+                const auto& tiling = *params.tilingData;
+                const bool deferDx = MegaMoeImpl::K3Bf16Transport(tiling) ||
+                    MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, mm.blockNum);
                 MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
                 const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,

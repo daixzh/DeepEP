@@ -40,6 +40,7 @@
 #define MEGA_MOE_BF16_BACKWARD_HPP
 
 #include "common/mega_moe_transport.hpp"
+#include "common/mega_moe_bf16_backward_transport.hpp"
 #include "common/mega_moe_udma_qp.hpp"
 #include "common/mega_moe_forward_combine_peers.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -911,8 +912,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
         ForwardCombinePendingPeers dyPeers{};
         ForwardCombinePendingPeers* pending = nullptr;
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if ((params_.tilingData->udmaStages & MegaMoeTransport::BackwardDispatch) &&
-            K3Bf16Transport(*params_.tilingData)) pending = &dyPeers;
+        const auto& tiling = *params_.tilingData;
+        if ((tiling.udmaStages & MegaMoeTransport::BackwardDispatch) &&
+            (K3Bf16Transport(tiling) || MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, blockNum_))) {
+            pending = &dyPeers;
+        }
 #endif
         MegaMoeBF16Impl::VisitCanonicalPeerRows(
             prefix, worldSize_, expertPerRank_, expert, row + band.start, row + band.start + band.count,
