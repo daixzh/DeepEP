@@ -88,3 +88,30 @@ full 模式的 BF16 EP32 小规模测试覆盖 identity、skew、microbatches、
 
 - `e5c77c8` 的 EP8 / EP16 A/B/B/A 实测、Phase 2a-1（`4e258e2` `tileM=128` dY 行条带，`DY_STRIPE=ON`）EP32 实测、EP32 核内 profiler/Timer 采样以及依赖私有 ATK wheelhouse 的普通 `test_mega_moe.py` 尚未完成。
 - Phase 2b 三个新 placement（EP8 v4.2 minimax / EP32 owner-cost / EP32 small-replicas）目前仅完成独立 CPU oracle 与单测（`experiment/bf16-p2-1224 @ 3a2583f`，417 passed），未接入默认 device planner。
+
+## 2026-12-25 Phase 2 运行时开关：EP32 4K 纯主核 profiler 对照与 SKEW_PEER_CUT
+
+单 wheel 多开关实验：`experiment/bf16-p2-switches-1225`（基础 `b03b8a4`）。本提交只包含 **默认关闭** 的 `DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT=1` 开关（其余 Phase 2 开关见实验分支与最终报告；默认 OFF 行为与 `b03b8a4` 逐位一致）。
+
+### 构建与 CPU 单测
+
+- Ascend950 / CANN 9.2.1 / Python 3.12.16 / torch 2.10.0+cpu / torch_npu 2.10.0.post7 / UDMA ON / forward schedule 1 / Timer OFF。
+- `bf16_train` 与 `full` 双 wheel 构建、仓库外 import 协议校验（`6/4/1/31/128`）以及 4 个共享训练设备对象 SHA256 对等。
+- Linux CPU 全量 `pytest experiments/megamoe/tests -q -rs`：**0 failed / 0 skipped**；新增 `test_bf16_peer_cut.py` 对 200+ 随机偏斜分布逐 cut/transfer 对比 `FastPeerRowCut32` 与通用 `GetPeerRowCut`。
+
+### EP32 4K `dev_p50_corr.npy`（cap 78080，5+30，lab12-4/5/6/7）
+
+计时口径：`torch_npu.profiler` 采集纯主核 `mega_moe_bf16_forward/backward` `dur`；每轮同 rank 配对 F+B 后取 32 卡最大，再对 30 轮求 P50/P95；BF16 峰值 432 TFLOP/s/卡（有效 FLOPs F `1,420,560,433,152` / B `2,841,120,866,304` / paired `4,261,681,299,456`）。Event 为完整公开接口 Event（同轮同卡配对后取最大）。所有 run `status: PASS`、32/32 rank evidence、224 metrics、4 节点 exit 0。
+
+| 版本 | 纯主核 F P50 (MFU) | 纯主核 B P50 (MFU) | 纯主核 paired P50/P95 (MFU) | Event paired P50 (MFU) | max rrmse / scaled |
+|---|---:|---:|---:|---:|---:|
+| all-off（`alloffg-r1`） | 5.9629 (55.15%) | 9.8513 (66.76%) | 15.8099 / 15.8403 (62.40%) | 19.6182 (50.28%) | 0.00227 / 0.0612 |
+| all-off wheel2（`alloff2g-r1`） | 5.9785 (55.00%) | 9.8682 (66.65%) | 15.8351 / 15.8781 (62.30%) | 19.6869 (50.11%) | 0.00227 / 0.0612 |
+| **SKEW_PEER_CUT=1（`skewcutg-r2`）** | **5.9044 (55.69%)** | 9.8589 (66.71%) | **15.7551 / 15.8123 (62.61%)** | **19.1534 (51.51%)** | 0.00227 / 0.0612 |
+
+- 相对 `alloff2g-r1`（同 wheel2）：纯主核 F `-0.0740 ms`（`-1.24%`，MFU `+0.69 pp`），B `-0.0092 ms`（`-0.09%`），paired `-0.0799 ms`（`-0.50%`，`+0.32 pp`）；Event paired `-0.5335 ms`（`-2.71%`，`+1.40 pp`）。
+- 相对 `alloffg-r1`（wheel1 同 harness）：纯主核 F `-0.0585 ms`（`-0.98%`），B `+0.0076 ms`（`+0.08%`），paired `-0.0548 ms`（`-0.35%`，`+0.21 pp`）；Event paired `-0.4648 ms`（`-2.37%`，`+1.23 pp`）。
+- 相对 `alloff-r1`：纯主核 paired `-0.0670 ms`（`-0.42%`，`+0.26 pp`），Event paired `-0.0577 ms`（`-0.30%`，`+0.15 pp`）。
+- 正确性：placement digest/plan status/精度与 all-off 完全相同；32/32 rank 输出张量 hash 与 all-off **逐位一致**（`0/32` rank 不同）。
+- 诊断：所有 run 的 `mega_moe_moonep_rank<32>` 设备规划核占 `2.08~2.65 ms/iter`（`mega_moe_balance` 0.32~0.41 ms、`rank_control` 0.07 ms），是前向主核外 2.88 ms 间隙的主因；Event 波动也主要来自该规划核。
+- 结论：`DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT=1` 纯主核与 Event 均为正收益（B 中性），输出逐位一致，建议启用/合入。
