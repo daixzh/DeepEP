@@ -43,7 +43,7 @@
 | 项目 | 当前实现 |
 | --- | --- |
 | 计算 | BF16 训练，Gate/Up → SwiGLU 与路由权重相乘 → GMM2 |
-| 分组 | Host `tile` 支持 EP2/4/8/16/32/64/128，在线比例 planner 支持 EP8/32/64/128，所有 rank 同序调用 |
+| 分组 | Host `tile` 支持 EP2/4/8/16/32/64/128，在线比例 planner 支持 EP8/16/32/64/128，所有 rank 同序调用 |
 | 专家 | 每 rank `L=1..32` 个固定 Home，`S=0..32` 个额外副本槽，`P=L+S<=64` |
 | 参数 | 连续 canonical BF16 `W1[L,2F,H]`、`W2[L,H,F]` |
 | 路由 | 逻辑 int32 ID，token 内 TopK 不重复；原 token/TopK 顺序与概率不变 |
@@ -350,7 +350,7 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 
 #### 按来源比例分配副本行数
 
-`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8/32/64/128 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
+`BalancedBF16Buffer(..., planner="moonep_rank_proportional")` 启用 EP8/16/32/64/128 在线设备配额。阈值、专家副本位置和各目的地的专家行数沿用 `moonep_rank`。对于在多个 rank 执行的专家，每个目的地按各来源剩余行数占比分配其需求，先取整数部分，再按小数余数从大到小补齐，同余数按来源 rank 升序处理。最后一个目的地接收剩余行。每个来源的行数、每个副本的行数都严格守恒。核内 `SOURCE_QUOTA` 记录这一步。来源高度集中的专家能分散的程度受实际来源分布约束。
 
 `planner="moonep_rank_prefix_proportional"` 在同一 EP8 AIV 核中按 Owner 供需前缀生成目的配额，再按目的 rank 升序选择剩余行数最多的本地专家。保留 1.15 倍直通、按来源比例分配和固定 Owner 梯度归主。P1 对照可在 `p1_ep8.py` 传入 `--planner` 选择两种策略。
 

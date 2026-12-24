@@ -131,7 +131,8 @@ int main()
     static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
                   !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(256));
     static_assert(MegaMoeBalance::SupportsWorldSize(128) && MegaMoeBalance::SupportsRankPlanner(128));
-    static_assert(!MegaMoeBalance::SupportsRankPlanner(16) && !MegaMoeBalance::SupportsRankPlanner(256));
+    static_assert(MegaMoeBalance::SupportsRankPlanner(16));
+    static_assert(!MegaMoeBalance::SupportsRankPlanner(4) && !MegaMoeBalance::SupportsRankPlanner(256));
     static_assert(MegaMoeBalance::RankWindow(128, 7).bytes == 13888);
     static_assert(MegaMoeBalance::kReadyLineInts * sizeof(int32_t) == 64);
     static_assert(MegaMoeBalance::kBaseOffset == 0 && MegaMoeBalance::kWeight1Offset == 1 &&
@@ -149,8 +150,10 @@ int main()
                         ++cases;
                     }
     }
+    Check(16, 4096, 2048, 18, 18);
+    ++cases;
     Check(128, 3584, 3072, 7, 7);
     ++cases;
-    assert(cases == 673);
+    assert(cases == 674);
     std::cout << "PASS balance layout: " << cases << " configurations\n";
 }

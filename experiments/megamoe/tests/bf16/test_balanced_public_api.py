@@ -442,15 +442,11 @@ def test_large_ep_requires_capable_wheel_and_checks_planner(monkeypatch, ep):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, **kwargs)
     with pytest.raises(ValueError, match=r"MoonEP\+ requires EP8"):
         balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank", **kwargs)
-    if ep == 16:
-        with pytest.raises(ValueError, match="proportional planner requires"):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
-    else:
-        with pytest.raises(ValueError, match="rebuild the wheel"):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
-        native.rank_window_size = lambda world, home: 0
-        with pytest.raises(NativeSizingReached):
-            balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+    with pytest.raises(ValueError, match="rebuild the wheel"):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
+    native.rank_window_size = lambda world, home: 0
+    with pytest.raises(NativeSizingReached):
+        balance.BalancedBF16Buffer(group, 64, 3, 2, 256, 256, planner="moonep_rank_proportional", **kwargs)
 
 
 def test_ep128_proportional_sizing_and_limits(monkeypatch):

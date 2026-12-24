@@ -24,7 +24,7 @@ from .validation import collective_check
 
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
-_PROPORTIONAL_EP_SIZES = (8, 32, 64, 128)
+_PROPORTIONAL_EP_SIZES = (8, 16, 32, 64, 128)
 
 
 @dataclass(frozen=True)
@@ -181,7 +181,7 @@ class BalancedBF16Buffer:
             if planner == "moonep_rank_proportional" and (
                 world not in _PROPORTIONAL_EP_SIZES or replica_slots != num_experts // world
             ):
-                raise ValueError("proportional planner requires EP8/32/64/128 and one replica slot per home slot")
+                raise ValueError("proportional planner requires EP8/16/32/64/128 and one replica slot per home slot")
             if planner in ("moonep_plus", "moonep_rank", "moonep_rank_prefix_proportional") and (world != 8 or replica_slots != num_experts // world):
                 raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
             if gradient_return not in ("tile", "staged"):
