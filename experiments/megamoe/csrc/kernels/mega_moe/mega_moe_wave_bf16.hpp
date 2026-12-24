@@ -28,6 +28,7 @@
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
 #include "common/gmm2_aiv_completion.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "common/mega_moe_bf16_first_peer_band.hpp"
 #include "common/mega_moe_bf16_peer_row_view.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
 #include "stage/mega_moe_topk_weight_gather.hpp"
@@ -1037,13 +1038,28 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     const auto owned = GetRotatedBalancedTokenRange(rows, owner, blockNum_, range.begin.packed);
     const uint64_t ownBegin = range.begin.packed + owned.start;
     const uint64_t ownEnd = ownBegin + owned.count;
+    bool firstPeers = false;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const auto& tiling = *params_.tilingData;
+    firstPeers = range.begin.wave == 0U && range.begin.packed == 0U && range.begin.row == 0U &&
+                 range.end.packed < maxOutputSize_ && rows >= blockNum_ && blockNum_ == 32U && worldSize_ == 32U &&
+                 tiling.dispatchRanksPerNode == 8U && tiling.forwardSchedule == 1U && tiling.routeWeightBeforeGmm2 &&
+                 tiling.k == 3584U && tiling.n == 3584U && tiling.topK == 8U &&
+                 (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
+#endif
     auto cursor = range.begin;
     uint32_t groups = waveGroups_;
     WaveSlice slice{};
     while (Next(cursor, groups, expertPerRank_, maxOutputSize_, counts, slice)) {
         const uint64_t expertBase = slice.packed - slice.row;
-        const uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
-        const uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
+        uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
+        uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
+        if (firstPeers && slice.row == 0U && slice.rows <= 64U && slice.rows == counts(slice.expert)) {
+            const PeerCounts<UbPeerPrefix> peerCounts{{waveCumsum_}, expertPerRank_, slice.expert, slice.fullRows};
+            const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_);
+            begin = slice.packed + band.begin;
+            end = begin + band.rows;
+        }
         if (begin < end) {
             MegaMoeTrainTimerPassiveScope dispatch(timer_, MegaMoeTrainTimer::AIV_DISPATCH, slice.expert,
                                                    static_cast<uint32_t>(begin - expertBase), end - begin);
