@@ -250,6 +250,89 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCu
     }
 }
 
+// EP32, eight experts per owner. A lane handles one source of one
+// expert. Use the rank of each remainder instead of serially finding
+// and erasing the largest remainder once per leftover row. Ties still
+// favor the lower source index. The last active destination takes all
+// remaining rows without another division.
+__simt_vf__ __launch_bounds__(256) inline void BuildBf16Ep32ProportionalBoundaries(
+    __gm__ int32_t* sources, __gm__ int32_t* allocation, __gm__ int32_t* boundaries,
+    __ubuf__ int32_t* scratch, int32_t first, int32_t rank)
+{
+    constexpr int ranks = 32;
+    constexpr int home = 8;
+    constexpr int stride = 6 * ranks;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int e = tid / ranks;
+    const int lane = tid % ranks;
+    auto* counts = scratch + home * stride;
+    // BF16 source and allocation rows are dense 256-expert rows.
+    const int index = (tid / home) * (ranks * home) + first + tid % home;
+    auto* load = scratch + (tid % home) * stride + tid / home;
+    load[0] = sources[index];
+    load[ranks] = allocation[index];
+    auto* state = scratch + e * stride;
+    auto* dest = state + 2 * ranks;
+    auto* floorRows = state + 3 * ranks;
+    auto* residues = state + 4 * ranks;
+    auto* localRows = state + 5 * ranks;
+    localRows[lane] = 0;
+    asc_syncthreads();
+
+    int total = 0, prefix = 0, active = 0, ordinal = 0;
+    for (int i = 0; i < ranks; ++i) {
+        const int src = state[i];
+        const int present = state[ranks + i] > 0;
+        total += src;
+        if (i < rank) prefix += src;
+        if (i < lane) ordinal += present;
+        active += present;
+    }
+    if (state[ranks + lane] > 0) dest[ordinal] = lane;
+    if (lane == 0) counts[e] = active;
+    asc_syncthreads();
+    // Keep the loop trip count uniform across the entire invocation.
+    int rounds = 0;
+    for (int i = 0; i < home; ++i) {
+        const int n = counts[i] - 1;
+        rounds = n > rounds ? n : rounds;
+    }
+    int remaining = state[lane];
+    for (int pass = 0; pass < rounds; ++pass) {
+        const bool split = pass + 1 < active;
+        int demand = 0, take = 0, residue = 0;
+        if (split) {
+            demand = state[ranks + dest[pass]];
+            const int64_t product = static_cast<int64_t>(remaining) * demand;
+            take = static_cast<int>(product / total);
+            residue = static_cast<int>(product - static_cast<int64_t>(take) * total);
+            floorRows[lane] = take;
+            residues[lane] = residue;
+        }
+        asc_syncthreads();
+        if (split) {
+            int extra = demand, higher = 0;
+            for (int s = 0; s < ranks; ++s) {
+                extra -= floorRows[s];
+                const int other = residues[s];
+                higher += other > residue || (other == residue && s < lane);
+            }
+            take += higher < extra;
+            if (lane == rank) localRows[dest[pass]] = take;
+            remaining -= take;
+            total -= demand;
+        }
+        asc_syncthreads();
+    }
+    if (active > 1 && lane == rank) localRows[dest[active - 1]] = remaining;
+    asc_syncthreads();
+    // Unsplit experts retain the original allocation boundaries.
+    if (active > 1) {
+        for (int d = 0; d <= lane; ++d) prefix += localRows[d];
+        boundaries[(first + e) * ranks + lane] = prefix;
+    }
+}
+
 // Each destination takes its share from the outstanding source rows. Integer
 // floors plus largest remainders preserve both margins, including sparse loads.
 template<int ranks>
@@ -1749,7 +1832,31 @@ template<int R>
     RANK_STAMP(REPLICA_MAP);
     // Destination mapping uses lanes [0,R). Give independent source quotas
     // to the remaining AIVs so they can execute while mapping is still running.
-    if (proportional && core_num > R) {
+    bool used_ep32_quota = false;
+    if constexpr (R == 32) {
+        constexpr int kBatch = 8;
+        constexpr int kScratchBytes = (kBatch * 6 * R + kBatch) * sizeof(int32_t);
+        static_assert(kScratchBytes <= kPlanningUbSizeBytes);
+        if (proportional && E == 256 && epn == kBatch && ws.prefix - ws.sources == R * E &&
+            ws.boundaries - ws.alloc == R * E && ws.slots - ws.boundaries == R * E) {
+            used_ep32_quota = true;
+            // Keep exact eight-expert batches even when the spare AIV count
+            // does not divide 32. A quota-only AIV can process multiple owners.
+            const int lane_begin = core_num > R ? R : 0;
+            const int quota_workers = core_num - lane_begin;
+            if (core_idx >= lane_begin) {
+                for (int owner = core_idx - lane_begin; owner < R; owner += quota_workers) {
+                    // The mapping stage has retired on this lane; this private
+                    // temporary is no longer live when token preparation begins.
+                    asc_vf_call<BuildBf16Ep32ProportionalBoundaries>(dim3(kBatch * R), tpe_all,
+                        base + ws.alloc, alloc_cumsum, (__ubuf__ int32_t*)work_ub.GetPhyAddr(), owner * kBatch, rank);
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                }
+            }
+        }
+    }
+    if (!used_ep32_quota && proportional && core_num > R) {
         const int quota_workers = matrix_plan.parallel ? matrix_plan.quota_workers : core_num - R;
         if (core_idx >= R && core_idx < R + quota_workers) {
             const int quota_lane = core_idx - R;
@@ -1780,7 +1887,7 @@ template<int R>
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             }
         }
-    } else {
+    } else if (!used_ep32_quota) {
         for (int owner = core_idx; proportional && owner < R; owner += core_num) {
             asc_vf_call<BuildSourceQuotaBoundaries<R>>(dim3(32), tpe_all, base + ws.alloc,
                 alloc_cumsum, E, owner * epn, epn, rank);
