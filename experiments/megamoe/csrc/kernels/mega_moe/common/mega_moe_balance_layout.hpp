@@ -29,7 +29,7 @@ MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
 // Only these sizes have a native proportional rank planner specialization.
 MEGAMOE_BALANCE_HD constexpr bool SupportsRankPlanner(int64_t world)
 {
-    return world == 8 || world == 32 || world == 64 || world == 128;
+    return world == 8 || world == 16 || world == 32 || world == 64 || world == 128;
 }
 
 // Serial-number comparison, including UINT32_MAX -> 0. Every rank executes
