@@ -16,14 +16,44 @@ constexpr uint32_t kMaxWorld = 128;
 constexpr uint32_t kMoonEpWorld = 8;
 constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
+// The EP8 planner, local PeerSlots and per-worker owner queues keep their
+// original capacities. E256 can use 64/128 homes at EP4/2, respectively:
+// world * replicas is still 256. These layouts require a matching device build.
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+constexpr uint32_t kTrainingHomeCapacity = 128;
+#else
+constexpr uint32_t kTrainingHomeCapacity = kMaxHomeExperts;
+#endif
+
+MEGAMOE_BALANCE_HD constexpr bool FitsBalanceSlots(int64_t world, int64_t home, int64_t copies)
+{
+    if (home <= 0 || copies < 0) return false;
+    if (home <= kMaxHomeExperts && copies <= kMaxReplicaSlots) return true;
+    return (world == 2 || world == 4) && home == 256 / world && copies == home && home <= kTrainingHomeCapacity;
+}
+static_assert(kMoonEpWorld * kMaxReplicaSlots >= 256, "small-world local contributor list too short");
+
+struct HomeMask {
+    uint32_t bits[kTrainingHomeCapacity / 32U]{};
+    MEGAMOE_BALANCE_HD constexpr void Set(uint32_t e) { bits[e / 32U] |= 1U << (e % 32U); }
+    MEGAMOE_BALANCE_HD constexpr bool Has(uint32_t e) const { return bits[e / 32U] & (1U << (e % 32U)); }
+    MEGAMOE_BALANCE_HD constexpr bool Any() const
+    {
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < kTrainingHomeCapacity / 32U; ++i) used |= bits[i];
+        return used != 0;
+    }
+};
+
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
 constexpr uint32_t kForwardDescriptorWords = 10;
+constexpr uint32_t kReplicaDescriptorWords = 16;
 constexpr uint32_t kCopyElements = 4096;
 
 MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
 {
-    return world >= 2 && world <= kMaxWorld && (world & (world - 1)) == 0;
+    return world >= 2 && world <= kMaxWorld;
 }
 
 // Only these sizes have a native proportional rank planner specialization.
@@ -57,6 +87,11 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTilesPerPlane(uint32_t rows, uint3
 }
 // Concatenate active gradient planes into one round-robin assignment.
 // Each plane keeps its original stride and contributor order.
+MEGAMOE_BALANCE_HD constexpr uint32_t NextOwnerLane(uint32_t lane, uint32_t workers, uint64_t tiles)
+{
+    return workers ? (lane + workers - static_cast<uint32_t>(tiles % workers)) % workers : 0U;
+}
+
 MEGAMOE_BALANCE_HD constexpr uint32_t NextOwnerLane32(uint32_t lane, uint64_t tiles)
 {
     return (lane - static_cast<uint32_t>(tiles)) & 31U;
@@ -111,6 +146,19 @@ enum ForwardDescriptorWord : uint32_t {
     kAicWorkers = 7,
     kInboxReadyOffset = 8,  // Nonzero for in-kernel owner pushes.
     kPeerHomeWeights = 9,   // Optional [2, kMaxWorld] uint64 device table for zero-copy VMM home weights.
+    kStagedUdmaPull = 10,
+    kSymW1 = 11,
+    kSymS1 = 12,
+    kSymW2 = 13,
+    kSymS2 = 14,
+    kForwardWeightSlotBase = 15,
+};
+
+struct ReplicaDescriptor {
+    int64_t words[kReplicaDescriptorWords]{};
+
+    MEGAMOE_BALANCE_HD explicit operator bool() const { return words[kReady] != 0; }
+    MEGAMOE_BALANCE_HD int64_t operator[](uint32_t i) const { return words[i]; }
 };
 
 struct KernelConfig {

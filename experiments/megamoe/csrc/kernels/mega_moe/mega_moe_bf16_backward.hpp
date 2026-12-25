@@ -853,9 +853,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
             LocalTensor<uint8_t> wqe{TPosition::VECIN, ub + 256U, 2048U};
             auto* work = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-                Hy4Relay::GetBatch(target + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp, work, via,
+                Hy4Relay::ReadBatch<Bf16Route::kIndexBatch>(
+                    target, src, first, count, rows, rowBytes, inputPeer, qp, work, via, !dy,
                     [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
-                if ((first + count) % 256U == 0U || first + count == rows) aclshmemx_udma_qp_quiet(inputPeer, qp);
             });
             return;
         }

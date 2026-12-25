@@ -23,6 +23,10 @@ export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0
 export DEEPEP_MEGAMOE_UDMA=ON
 ```
 
+BF16 训练默认构建模式 1。表中三个选项使用模式 0 的交错调度，启用前请按上面的参数重新构建并安装。运行时设置环境变量不会切换已编译的调度。不启用这三个选项时，原有模式 1 的行为不变。
+
+上游的 `planner_mode` 和 `locality_quota` 可与这三个选项一起配置，默认分别为 `"default"` 和 `False`。所有 rank 必须使用相同的规划参数。偏载通信分段开关 `DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT` 沿用上游默认值，可单独设为 `0` 关闭，不改变回放、反向流水或中转设置。
+
 开启表中任意选项时，需满足以下条件。
 
 - 使用 `planner="moonep_rank_proportional"` 在线规划、BF16 SwiGLU、32 个 AIC 组、`hidden=intermediate_hidden=1536`、`num_topk=16`。

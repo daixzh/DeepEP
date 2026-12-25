@@ -25,6 +25,7 @@ from .validation import collective_check
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
 _PROPORTIONAL_EP_SIZES = (8, 16, 32, 64, 128)
+_PLANNER_MODES = {"default": 0, "device_v4": 1, "owner_cost": 2}
 
 
 @dataclass(frozen=True)
@@ -45,7 +46,7 @@ class _BalancedCall:
 def _training_options(redispatch_x, expert_backward_pipeline, x_relay, *, fused, planner, hidden, ffn, topk,
                       save_mode, gradient_return, udma_stages, replica_weight_udma, zero_copy, world, ranks_per_node):
     # The existing fused shared-expert path owns its replay; it uses neither
-    # the split payload nor the compact preloaded schedule-0 protocol.
+    # the split payload nor the compact preloaded replica weights.
     for name, value in (("redispatch_x", redispatch_x), ("expert_backward_pipeline", expert_backward_pipeline),
                         ("x_relay", x_relay)):
         if type(value) is not bool:
@@ -65,35 +66,13 @@ def _training_options(redispatch_x, expert_backward_pipeline, x_relay, *, fused,
 
 
 def vmm_granularity() -> int:
-    """Return CANN VMM minimum allocation granularity in bytes."""
-    return int(require_native("VMM zero-copy weights").vmm_granularity())
+    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
 
 def allocate_vmm_weight(shape, device):
-    """Allocate a CANN VMM physical block and wrap it as a zero-copy BF16 NPU tensor.
-
-    Returns ``(vmm_buffer, tensor)``. Callers must keep ``vmm_buffer`` alive
-    until AFTER ``BalancedBF16Buffer.destroy()`` (SHMEM finalize) and then call
-    ``vmm_buffer.close()``.
-    """
-    import torch
-
-    native = require_native("VMM zero-copy weights")
-    ext = api._extension()
-    numel = 1
-    for dim in shape:
-        numel *= int(dim)
-    nbytes = numel * 2  # BF16
-    gran = int(native.vmm_granularity())
-    if nbytes == 0 or nbytes % gran != 0:
-        raise ValueError(
-            f"VMM zero-copy BF16 weight shape {tuple(shape)} ({nbytes} bytes) must be a multiple of "
-            f"CANN VMM granularity ({gran} bytes)"
-        )
-    vmm_buf = native.VmmBuffer(nbytes)
-    like = torch.empty((0,), dtype=torch.bfloat16, device=device)
-    tensor = ext.vmm_bf16_tensor(vmm_buf.address, [int(d) for d in shape], like)
-    return vmm_buf, tensor
+    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
 
 def _gather(group, value, stage):
@@ -188,6 +167,8 @@ class BalancedBF16Buffer:
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
+        planner_mode: str = "default",
+        locality_quota: bool = False,
     ):
         import torch.distributed as dist
 
@@ -228,14 +209,10 @@ class BalancedBF16Buffer:
                 raise TypeError("replica_weight_udma must be bool")
             if type(zero_copy_home_weights) is not bool:
                 raise TypeError("zero_copy_home_weights must be bool")
-            if zero_copy_home_weights and (gradient_return != "tile" or not in_kernel_backward_restore):
+            if zero_copy_home_weights or external_vmm_buffers:
                 raise ValueError(
-                    "zero_copy_home_weights=True requires gradient_return='tile' and in_kernel_backward_restore=True"
+                    "Legacy zero_copy_home_weights / external_vmm_buffers were replaced by SymmetricWeightArena"
                 )
-            if zero_copy_home_weights and not external_vmm_buffers:
-                raise ValueError("zero_copy_home_weights=True requires non-empty external_vmm_buffers")
-            if external_vmm_buffers and not zero_copy_home_weights:
-                raise ValueError("external_vmm_buffers requires zero_copy_home_weights=True")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -249,6 +226,10 @@ class BalancedBF16Buffer:
                 )
             if gmm1_save_type not in ("bf16", "mxfp8", "none"):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
+            if planner_mode not in _PLANNER_MODES:
+                raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
+            if type(locality_quota) is not bool:
+                raise TypeError("locality_quota must be bool")
             training = _training_options(
                 redispatch_x, expert_backward_pipeline, x_relay, fused=fuse_shared_and_redispatch,
                 planner=planner, hidden=hidden, ffn=intermediate_hidden, topk=num_topk, save_mode=gmm1_save_type,
@@ -257,7 +238,8 @@ class BalancedBF16Buffer:
             )
             if any(training):
                 if api._extension().bf16_forward_schedule != 0:
-                    raise ValueError("balanced training options require BF16 forward schedule 0")
+                    raise ValueError("balanced training options require a rebuild with "
+                                     "DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0")
                 udma_stages = 31
                 # Per-expert dX needs dZ readiness in physical slot order, not
                 # the dynamic replica order used by in-kernel weight restore.
@@ -269,7 +251,8 @@ class BalancedBF16Buffer:
             expert_backward_pipeline, x_relay,
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
-            tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
+            tile_rows, min_transfer_rows, min_gain_rows, planner, planner_mode, locality_quota,
+            save_dispatched_x, gradient_return,
             fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
             udma_stages, replica_weight_udma,
         )
@@ -293,7 +276,6 @@ class BalancedBF16Buffer:
         )
         if planner in RANK_PLANNERS:
             extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
-        ext_descs = tuple((buf.address, buf.size, buf.handle) for buf in external_vmm_buffers)
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
@@ -301,7 +283,6 @@ class BalancedBF16Buffer:
             save_dispatched_x=save_dispatched_x and not redispatch_x,
             _training_options=training,
             _extra_symmetric_bytes=int(extra),
-            _external_buffers=ext_descs,
             udma_stages=udma_stages,
             _reserve_replica_weight_qps=replica_weight_udma and replica_slots > 0,
         )
@@ -315,6 +296,8 @@ class BalancedBF16Buffer:
         self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
+        self.planner_mode = planner_mode
+        self.locality_quota = locality_quota
         self.gradient_return = gradient_return
         self.in_kernel_backward_restore = in_kernel_backward_restore
         self.zero_copy_home_weights = zero_copy_home_weights
@@ -336,7 +319,15 @@ class BalancedBF16Buffer:
             )
             self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
-                self._balance.enable_rank_planner()
+                if planner_mode != "default" or locality_quota:
+                    self._balance.enable_rank_planner(
+                        planner_mode=_PLANNER_MODES[planner_mode],
+                        locality_quota=locality_quota,
+                        fp32_dw=False,
+                        has_shared=fuse_shared_and_redispatch,
+                    )
+                else:
+                    self._balance.enable_rank_planner()
                 self._native_rank_plan = self._balance
         except Exception as failure:
             error = str(failure)
@@ -444,7 +435,7 @@ class BalancedBF16Buffer:
         if defer_status:
             options["integrated_admission"] = True
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
-                                proportional, signature, probabilities, **options)
+                                proportional, signature=signature, probabilities=probabilities, **options)
         return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
 
     def make_plan(self, bs=None):
@@ -466,19 +457,8 @@ class BalancedBF16Buffer:
         return self
 
     def build_peer_home_weights(self, w1_index: int, w2_index: int):
-        """Build a read-only [2, kMaxWorld] int64 device table of peer SHMEM addresses for one layer."""
-        import torch
-
-        if not self.zero_copy_home_weights:
-            raise RuntimeError("build_peer_home_weights requires zero_copy_home_weights=True")
-        native = require_native("VMM zero-copy weights")
-        max_world = int(getattr(api._extension(), "max_balance_ep_ranks", 8))
-        table = torch.zeros((2, max_world), dtype=torch.int64)
-        for row, index in ((0, w1_index), (1, w2_index)):
-            peers = native.megamoe_external_peer_addresses(self._buffer._runtime.native, int(index))
-            for peer, addr in enumerate(peers):
-                table[row, peer] = int(addr)
-        return table.to(device=self._buffer._device)
+        """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+        raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
     def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
         """Return the single reusable replica/execution weight buffer shared across layers."""

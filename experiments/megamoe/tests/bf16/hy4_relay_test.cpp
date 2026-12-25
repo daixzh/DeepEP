@@ -37,6 +37,11 @@ struct IO {
 int main()
 {
     assert(!Hy4Relay::MakeLayout(0, 0, 1, 0).Remote(1));
+    for (uint32_t rows : {0U, 1U, 31U, 32U, 63U, 64U, 65U, 256U}) {
+        assert(Hy4Relay::DirectPair(false, true, rows, 64) == (rows > 0 && rows < 64));
+        assert(!Hy4Relay::DirectPair(true, true, rows, 64));    // X and p have different peers
+        assert(!Hy4Relay::DirectPair(false, false, rows, 64));  // dY has no weight packet
+    }
     uint32_t schedules = 0;
     for (uint32_t ranks : {8U, 16U, 32U, 64U, 128U}) {
         for (uint32_t width : {4U, 8U}) {

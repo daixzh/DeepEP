@@ -269,15 +269,6 @@ uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t to
     return static_cast<uint32_t>(rows);
 }
 
-void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
-{
-    for (int64_t peer = 0; peer < world; ++peer) {
-        void* address = aclshmem_ptr(window, static_cast<int32_t>(peer));
-        TORCH_CHECK(address != nullptr, "MegaMoE cannot resolve SHMEM peer ", peer);
-        addresses[peer] = reinterpret_cast<uint64_t>(address);
-    }
-}
-
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes)

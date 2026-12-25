@@ -47,25 +47,76 @@ def _extension():
     return extension
 
 
+def build_mode() -> str:
+    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, flexbal_train or flexbal_dev)."""
+    # Wheels predating selective builds always shipped all three capabilities.
+    return getattr(_extension(), "build_mode", "full")
+
+
+def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
+    mode = build_mode()
+    if mode == "full":
+        return
+    if bf16_training:
+        if mode in ("train", "bf16_train"):
+            return
+        feature = "BF16 training"
+    elif w8a8_training:
+        if mode in ("train", "w8a8_train", "flexbal_train", "flexbal_dev"):
+            return
+        feature = "W8A8 training"
+    else:
+        feature = "inference (need_grad=False)"
+    raise RuntimeError(
+        f"MegaMoE wheel built with DEEPEP_MEGAMOE_BUILD_MODE={mode} does not include {feature}. "
+        "Install a compatible wheel or rebuild with DEEPEP_MEGAMOE_BUILD_MODE=full."
+    )
+
+
 class _MegaRuntime(Runtime):
     _megamoe = True
 
-    def __init__(self, group, capacity, timeout=120, *, bf16=False, bf16_training=False,
-                 udma_qps=0, debug_collectives=False, **kwargs):
+    def __init__(
+        self,
+        group,
+        capacity,
+        timeout=120,
+        *,
+        bf16=False,
+        bf16_training=False,
+        w8a8_training=False,
+        udma_qps=0,
+        weight_arena=None,
+        debug_collectives=False,
+        **kwargs,
+    ):
+        self._megamoe_train = bf16 or w8a8_training
+        self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
-        self._megamoe_udma_port_weighted_qps = bf16_training and udma_qps > 0
-        self._megamoe = not bf16
-        self._megamoe_train = bf16
+        self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
+        self._use_caller_stream = bf16 or w8a8_training
+        self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
-    def use_bf16_caller_stream(self):
+    def use_caller_stream(self):
         # The buffer lock orders submissions on the host. Order the shared SHMEM window
-        # on the device as well when successive BF16 calls use different streams.
+        # on the device as well when successive calls use different streams.
         caller = npu_api().current_stream(self.device)
         if caller != self.stream:
             caller.wait_stream(self.stream)
             self.stream = caller
         return caller
+
+    use_bf16_caller_stream = use_caller_stream
+
+
+def _default_flexbal_max_recv_tokens(max_tokens: int, topk: int, world_size: int, home_experts: int) -> int:
+    avg_rows = max_tokens * topk
+    # Align with moonep_rank's 1.15x home-bypass threshold and 256-row HomeRowBudget.
+    min_rows = max((avg_rows * 115 + 99) // 100, avg_rows + 256)
+    aligned = (min_rows + 255) // 256 * 256
+    worst_rows = max_tokens * world_size * min(topk, 2 * home_experts)
+    return min(aligned, worst_rows)
 
 
 def _pair(value, name):
@@ -174,6 +225,8 @@ class SymmBuffer:
             if udma_stages is None:
                 udma_stages = getattr(_extension(), "bf16_default_udma_stages", 0) if bf16_training else 0
             integer("udma_stages", udma_stages, 0, 31)
+            if _external_buffers:
+                raise ValueError("Legacy external VMM buffers were replaced by SymmetricWeightArena")
             if udma_stages:
                 if not bf16_training:
                     raise ValueError("UDMA stage mask requires BF16 training")
@@ -182,7 +235,7 @@ class SymmBuffer:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
                 token_qps = int(get_qps())
                 udma_qps = token_qps
-                if _reserve_replica_weight_qps and not _external_buffers and udma_stages & 1:
+                if _reserve_replica_weight_qps and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
@@ -212,6 +265,8 @@ class SymmBuffer:
         collective_check(group, "configuration", error, config)
         ext = _extension()
         if bf16:
+            if need_grad:
+                _check_build_mode(True, False)
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(
@@ -271,7 +326,6 @@ class SymmBuffer:
             bf16_training=bf16 and need_grad,
             udma_qps=udma_qps,
             debug_collectives=debug_collectives,
-            external_buffers=_external_buffers,
         )
         if bf16:
             self._runtime.barrier()

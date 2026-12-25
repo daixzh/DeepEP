@@ -81,6 +81,23 @@ def test_training_options_are_independent(monkeypatch):
     assert len(signatures) == 8
 
 
+@pytest.mark.parametrize("flag", ["redispatch_x", "expert_backward_pipeline", "x_relay"])
+def test_schedule_one_rejects_training_options(monkeypatch, flag):
+    with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0"):
+        capture_options(monkeypatch, schedule=1, **{flag: True})
+
+
+def test_rank_planner_options_coexist_with_replay(monkeypatch):
+    flags = dict(redispatch_x=True, expert_backward_pipeline=True, x_relay=True)
+    default = capture_options(monkeypatch, **flags)
+    v4 = capture_options(monkeypatch, planner_mode="device_v4", **flags)
+    local = capture_options(monkeypatch, locality_quota=True, **flags)
+    assert len({cfg["signature"] for cfg in (default, v4, local)}) == 3
+    for cfg in (default, v4, local):
+        assert cfg["_training_options"] == (True, True, True)
+        assert cfg["udma_stages"] == 31 and not cfg["save_dispatched_x"]
+
+
 def test_default_and_shared_replay_compatibility(monkeypatch):
     assert capture_options(monkeypatch, schedule=1)["save_dispatched_x"]
     shared = dict(fuse_shared_and_redispatch=True, schedule=1, gmm1_save_type="bf16")
@@ -94,7 +111,8 @@ def test_default_and_shared_replay_compatibility(monkeypatch):
     [
         dict(world=8, homes=64),
         dict(world=128, homes=16),
-        dict(schedule=1),
+        dict(planner_mode="unknown"),
+        dict(locality_quota=1),
         dict(planner="tile"),
         dict(hidden=3584),
         dict(intermediate_hidden=3072),

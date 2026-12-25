@@ -5,7 +5,6 @@
 #include "runtime/instances.hpp"
 #include <array>
 #include <memory>
-#include "host/data_plane/shmem_host_rma.h"
 #include "host/init/shmem_host_init.h"
 #include <cassert>
 #include <cstdlib>
@@ -49,6 +48,18 @@ void fails(Action action)
 int aclrtGetCurrentContext(aclrtContext* context)
 {
     *context = current_context;
+    return 0;
+}
+int aclrtSetCurrentContext(aclrtContext context)
+{
+    current_context = context;
+    return 0;
+}
+int aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle handle, uint64_t flags, int type, aclrtMemFabricHandle* fabric)
+{
+    assert(handle != nullptr && flags == ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION);
+    assert(type == ACL_MEM_SHARE_HANDLE_TYPE_FABRIC && fabric != nullptr);
+    fabric->words[0] = reinterpret_cast<uintptr_t>(handle);
     return 0;
 }
 const char* aclrtGetSocName()
@@ -149,11 +160,6 @@ void* aclshmemx_get_buffer_ptr(const void* addr)
     return fault == "translate"   ? nullptr
            : fault == "unaligned" ? static_cast<char*>(symmetric_address) + 16
                                   : symmetric_address;
-}
-void* aclshmem_ptr(void*, int)
-{
-    // This fixture does not register any external peer mappings.
-    return nullptr;
 }
 int aclshmemx_init_status()
 {
@@ -387,11 +393,11 @@ int main(int argc, char** argv)
         training_udma = true;
         fails([&]() {
             deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, false, false, false,
-                                    false, false, {}, true, {}, expected_qps + 1, true);
+                                    false, false, {}, true, 0, true);
         });
         assert(allocations == 0 && !deepep::Session::busy());
         deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, false, false, false,
-                                false, false, {}, true, {}, expected_qps, true);
+                                false, false, {}, true, expected_qps, true);
         assert(qp_count == static_cast<int>(expected_qps) && allocations == 1);
         session.close();
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());

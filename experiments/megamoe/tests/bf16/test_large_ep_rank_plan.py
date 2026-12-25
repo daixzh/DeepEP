@@ -50,3 +50,27 @@ def test_rank_snapshot_and_source_order(world):
     work[-1] = -(16 + (world - 1)*16 + 2)
     with pytest.raises(ValueError, match=f"rank={world-1}: duplicate"):
         result.check_status()
+
+
+@pytest.mark.parametrize("world,home", [(16, 4), (32, 8), (64, 2)])
+def test_generalized_home_row_budget(world, home):
+    target = 16384
+    capacity = target + 2048
+    source = np.zeros((world, world * home), dtype=np.int32)
+    for r in range(world):
+        source[r, r * home:(r + 1) * home] = target // home
+    # Rank 0 (node 0) has >15% surplus (3128 > 16384*0.15=2457.6), donating large
+    # chunks to ranks 8 & 10 (node 1) plus a tiny 128-row cross-node slice to rank 9.
+    source[8, 8 * home] -= 1500
+    source[8, 0] += 1500
+    source[10, 10 * home] -= 1500
+    source[10, 0] += 1500
+    source[9, 9 * home] -= 128
+    source[9, 1] += 128
+    plan = proportional_rank_plan(source, home_experts=home, max_recv_tokens=capacity)
+    assert plan.receive_counts.max() <= capacity
+    # Rank 9's tiny 128-row cross-node deficit is retained on owner 0 rather than spawning a replica.
+    assert (plan.copies[9] < 0).all()
+    assert plan.receive_counts[0] == target + 128
+    # Ranks 8 and 10 still spawn replicas for their 1500-row chunks.
+    assert (plan.copies[8] >= 0).any() and (plan.copies[10] >= 0).any()

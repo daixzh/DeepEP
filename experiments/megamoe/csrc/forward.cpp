@@ -20,6 +20,7 @@
 
 namespace deepep::megamoe {
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
@@ -27,9 +28,6 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out)
 {
-#ifdef DEEPEP_MEGAMOE_BF16_ONLY
-    TORCH_CHECK(false, "Quantized inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
-#else
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");
@@ -161,8 +159,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         c10_npu::NPUCachingAllocator::recordStream(x_scales->storage().data_ptr(), stream);
     }
     return {y, expert_tokens};
-#endif
 }
+#endif
 
 }  // namespace deepep::megamoe
 
@@ -304,7 +302,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
             if (readback->initialize(plannerStatus->numel())) planner_readback_ = std::move(readback);
         }
         rankPlanner->rank_plan(plannerInputs[0], topkIds, plannerInputs[1], plannerInputs[2], maxRecvTokens,
-                               rankProportional, plannerSignature, topkWeights, rankPrefix, true);
+                               rankProportional, false, -1, false, true, true, plannerSignature, topkWeights,
+                               rankPrefix, true, false);
         // Still launch MegaMoE if the event fails. Peers must enter the same
         // forward, and Python can read the status on the caller stream.
         if (planner_readback_) statusRecorded = planner_readback_->record(stream.stream());

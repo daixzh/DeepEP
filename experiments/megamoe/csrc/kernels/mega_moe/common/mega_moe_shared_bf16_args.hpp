@@ -8,6 +8,8 @@ namespace MegaMoeImpl {
 constexpr uint32_t kSharedActivationRows = 512;
 constexpr uint32_t kSharedDownRows = 128;
 constexpr uint32_t kSharedDownColumns = 256;
+constexpr uint32_t kBf16SharedDownRows = kSharedDownRows;
+constexpr uint32_t kBf16SharedDownColumns = kSharedDownColumns;
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__

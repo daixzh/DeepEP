@@ -73,10 +73,10 @@ uint32_t SaveMode(const std::string& mode)
     return kSaveBf16;
 }
 
-bool Bf16EnvSwitch(const char* name)
+bool Bf16EnvSwitchDefaultOn(const char* name)
 {
     const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return false;
+    if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0 && std::strcmp(value, "OFF") != 0 && std::strcmp(value, "off") != 0 &&
            std::strcmp(value, "false") != 0 && std::strcmp(value, "FALSE") != 0;
 }
@@ -381,6 +381,7 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
     MegaMoeBf16TilingData tiling{};
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
+    tiling.forwardSchedule = need_grad ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
     tiling.bf16Switches = TrainingSwitches(redispatch_x, expert_backward_pipeline, x_relay);
     const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
                                      0.0, tiling.bf16Switches ? "none" : "bf16", MegaMoeBF16Impl::kTopkWeightFp32, GetPlatformInfo());
@@ -442,7 +443,7 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
     }
     auto tiling = tiling_;
     tiling.transW = tiling.transW2 = trans_w;
-    tiling.bf16Switches |= Bf16EnvSwitch("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
+    tiling.bf16Switches |= Bf16EnvSwitchDefaultOn("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
     return tiling;
 }
 

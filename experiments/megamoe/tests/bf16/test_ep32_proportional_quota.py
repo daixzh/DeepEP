@@ -13,7 +13,7 @@ def test_ep32_quota_device_body_matches_legacy_boundaries(tmp_path):
         pytest.skip("C++17 compiler is required")
     root = Path(__file__).resolve().parents[2]
     source = (root / "csrc/kernels/mega_moe/moonep_rank.cpp").read_text()
-    simt = source[source.index("// EP32, eight experts per owner."):source.index("// EP8 quota tiles are staged")]
+    simt = source[source.index("// EP32, eight experts per owner."):source.index("// Locality-aware source quota:")]
     executable = tmp_path / "quota"
     test = tmp_path / "quota.cpp"
     test.write_text(r'''
@@ -63,7 +63,7 @@ int main()
         expected.fill(-99);
         for (int thread = 0; thread < home; ++thread) {
             threadIdx.x = thread;
-            BuildSourceQuotaBoundaries<ranks>(sources.data(), alloc.data(), expected.data(), E, first, home, rank);
+            BuildSourceQuotaBoundaries<ranks>(sources.data(), alloc.data(), expected.data(), E, first, home, rank, ranks);
         }
     };
     for (int fixture = 0; fixture < 4; ++fixture) {
@@ -97,7 +97,7 @@ int main()
         for (int lane = 0; lane < home * ranks; ++lane) {
             lanes.emplace_back([&, lane] {
                 threadIdx.x = lane;
-                BuildBf16Ep32ProportionalBoundaries(sources.data(), alloc.data(), actual.data(), scratch.data() + 1,
+                BuildEp32ProportionalBoundaries(sources.data(), alloc.data(), actual.data(), scratch.data() + 1,
                                                     first, localRanks[fixture]);
             });
         }

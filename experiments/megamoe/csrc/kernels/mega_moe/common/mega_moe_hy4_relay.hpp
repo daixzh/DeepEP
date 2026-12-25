@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "mega_moe_udma_qp.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define HY4_RELAY_INLINE __aicore__ inline
@@ -79,6 +80,13 @@ HY4_RELAY_INLINE void GatherRuns(uint32_t rows, Token token, PostRun post)
     }
 }
 
+// A weight GET and the X rows may share a completion only on the same peer.
+// Keep the upstream request limit, including the slot taken by the weights.
+HY4_RELAY_INLINE bool DirectPair(bool via, bool weights, uint32_t rows, uint32_t indexBatch)
+{
+    return !via && weights && MegaMoeImpl::Bf16DispatchPairFits(rows, indexBatch);
+}
+
 #if defined(DEEPEP_MEGAMOE_UDMA) && (defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__))
 // Each worker owns one queue. Keep the X storage alive through Drain().
 struct DeviceIO {
@@ -131,6 +139,22 @@ HY4_RELAY_INLINE void GetBatch(GM_ADDR dst, GM_ADDR src, uint32_t count, uint32_
     } else {
         MegaMoeUrma::GetIndexedRows<32U, false>(dst, src, count, rowBytes, peer, qp, work, EVENT_ID5, token);
     }
+}
+
+// Shared by forward dispatch and backward source replay. The direct short
+// path uses the upstream GET and completion. Proxy weights drain separately.
+template<uint32_t IndexBatch, class Token>
+HY4_RELAY_INLINE void ReadBatch(GM_ADDR dst, GM_ADDR src, uint32_t first, uint32_t count, uint32_t rows,
+                                uint32_t rowBytes, uint32_t peer, uint32_t qp, __ubuf__ uint8_t* work,
+                                bool via, bool weights, Token token)
+{
+    auto* target = dst + uint64_t(first) * rowBytes;
+    if (DirectPair(via, weights, rows, IndexBatch)) {
+        MegaMoeUrma::GetForwardRows(target, src, count, rowBytes, peer, qp, token);
+        return;
+    }
+    GetBatch(target, src, count, rowBytes, peer, qp, work, via, token);
+    if ((first + count) % 256U == 0U || first + count == rows) aclshmemx_udma_qp_quiet(peer, qp);
 }
 #endif
 }  // namespace Hy4Relay

@@ -63,10 +63,14 @@ class DeviceRankPlan:
         """Materialize host diagnostics only for an explicit reader."""
         world = self.mapping.shape[0]
         e = world * self._home
-        # RankWorkspace contains sources[W,E], prefix[E], balance[W], transfers[W,W], alloc[W,E].
-        sources = self._work[:world * e].reshape(world, e).cpu().numpy()
-        begin = (world + 1) * e + world + world * world
-        alloc = self._work[begin:begin + world * e].reshape(world, e).cpu().numpy()
+        stride = ((e + 7) // 8) * 8
+        # RankWorkspace contains sources[W,stride], prefix[stride], balance[W], transfers[W,W], alloc[W,stride].
+        sources = self._work[:world * stride].reshape(world, stride)[:, :e].cpu().numpy()
+        prefix = world * stride
+        balance = prefix + stride
+        transfers = ((balance + world + 7) // 8) * 8
+        begin = ((transfers + world * world + 7) // 8) * 8
+        alloc = self._work[begin:begin + world * stride].reshape(world, stride)[:, :e].cpu().numpy()
         copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
         return plan_from_quota(sources, copies, self._quota_fn(sources, alloc.T),
                                home_experts=self._home, max_recv_tokens=self._capacity)
