@@ -24,8 +24,8 @@ __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens,
 }
 
 template <class Visit>
-__aicore__ inline void ForEachSourceBatch(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices,
-                                         uint32_t rows, Visit visit)
+__aicore__ inline void ForEachSourceBatch(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
+                                          Visit visit)
 {
     for (uint32_t begin = 0; begin < rows; begin += kIndexBatch) {
         const uint32_t count = rows - begin < kIndexBatch ? rows - begin : kIndexBatch;
@@ -38,8 +38,8 @@ __aicore__ inline void ForEachSourceBatch(GlobalTensor<int32_t> routeIds, LocalT
 }
 
 template <class Visit>
-__aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices,
-                                          uint32_t rows, uint32_t topK, Visit visit)
+__aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
+                                          uint32_t topK, Visit visit)
 {
     ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t begin, uint32_t count) __aicore__ {
         for (uint32_t i = 0; i < count; ++i) visit(begin + i, uint32_t(indices.GetValue(i)) / topK);

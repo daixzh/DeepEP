@@ -12,7 +12,7 @@ __host_aicore__
 constexpr uint64_t SharedWideTileCount(uint32_t m, uint32_t n)
 {
     return ((uint64_t(m) + kSharedWideRows - 1U) / kSharedWideRows) *
-           ((uint64_t(n) + kSharedDownColumns - 1U) / kSharedDownColumns);
+           ((uint64_t(n) + kBf16SharedDownColumns - 1U) / kBf16SharedDownColumns);
 }
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
