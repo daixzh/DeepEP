@@ -2,7 +2,10 @@
 // Modified by xixing, guofanfeng 2026
 
 #include <algorithm>
+#include "common/mega_moe_udma_qp.hpp"
 #include <cassert>
+#include "common/mega_moe_bf16_backward_transport.hpp"
+#include "common/mega_moe_forward_combine_peers.hpp"
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -125,6 +128,25 @@ static void CheckBackwardWaveRows()
     }
 }
 
+static void CheckBf16BackwardBandDrain()
+{
+    using MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain;
+    struct Tiling { uint32_t epWorldSize, dispatchRanksPerNode, k, n, topK; };
+    assert(UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 32));
+    for (uint32_t world : {8U, 16U, 64U, 128U}) {
+        assert(!UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 3584, 8}, 32));
+    }
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 4, 3584, 3584, 8}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 36));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 7168, 3584, 8}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 6144, 16}, 32));
+    MegaMoeImpl::ForwardCombinePendingPeers pending{};
+    assert(pending.Empty<true>());
+    for (uint32_t p : {0U, 4U, 4U, 20U, 31U}) pending.Mark<true>(p);
+    assert(pending.words[0] == ((1ULL << 0) | (1ULL << 4) | (1ULL << 20) | (1ULL << 31)));
+    assert(pending.words[1] == 0);
+}
+
 static void CheckDhpWaveOwnership()
 {
     for (uint32_t cores : {24U, 32U}) {
@@ -165,6 +187,37 @@ static void CheckDhpWaveOwnership()
             });
     }
     assert(std::all_of(work.begin(), work.end(), [](unsigned count) { return count == 108; }));
+}
+
+static void CheckCanonicalPeerPrefixReuse()
+{
+    for (uint32_t peers : {2U, 8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t pattern = 0; pattern < 4; ++pattern) {
+            std::vector<uint32_t> prefix(peers), reference;
+            for (uint32_t peer = 0; peer < peers; ++peer) {
+                const uint32_t n = pattern == 0 ? 0 : pattern == 1 ? 1 : pattern == 2 ? peer % 3 : (peer == peers / 2 ? 37 : 0);
+                for (uint32_t row = 0; row < n; ++row) reference.push_back(peer);
+                prefix[peer] = reference.size();
+            }
+            struct ReadOnlyPrefix {
+                const std::vector<uint32_t>& ends;
+                uint32_t Get(uint32_t i) const { return ends.at(i); }
+            };
+            for (uint32_t begin = 0; begin <= reference.size(); ++begin) {
+                for (uint32_t end : {begin, begin + 1, begin + 8, static_cast<uint32_t>(reference.size() + 1)}) {
+                    uint32_t seen = begin;
+                    MegaMoeBF16Impl::VisitCanonicalPeerRows(ReadOnlyPrefix{prefix}, peers, 1, 0, begin, end,
+                        [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) {
+                            assert(row == seen && count > 0 && row + count <= end);
+                            assert(ordinal == row - (peer ? prefix[peer - 1] : 0));
+                            for (uint32_t i = 0; i < count; ++i) assert(reference.at(row + i) == peer);
+                            seen += count;
+                        });
+                    assert(seen == std::min<uint32_t>(end, reference.size()));
+                }
+            }
+        }
+    }
 }
 
 static void CheckTokenCountExchange()
@@ -253,12 +306,38 @@ static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_
     assert(std::all_of(visits.begin(), visits.end(), [](unsigned count) { return count == 1U; }));
 }
 
+static void CheckBf16LargeEpTransport()
+{
+    using MegaMoeImpl::Bf16DispatchPairFits;
+    using MegaMoeImpl::Bf16LargeEpTrainingTransport;
+    struct Tiling {
+        uint32_t k, n, topK, dispatchRanksPerNode, epWorldSize, forwardSchedule, routeWeightBeforeGmm2;
+    };
+    for (const uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t schedule : {0U, 1U}) {
+            for (uint32_t weighted : {0U, 1U}) {
+                const Tiling t{3584, 3584, 8, 8, ep, schedule, weighted};
+                assert(Bf16LargeEpTrainingTransport(t) == ((ep == 16 || ep == 32) && schedule && weighted));
+            }
+        }
+    }
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 4, 32, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 8, 32, 1, 1}));
+    for (uint32_t rows = 0; rows <= 130; ++rows) {
+        assert(Bf16DispatchPairFits(rows, 64) == (rows > 0 && rows + 1 <= 64));
+    }
+}
+
 int main()
 {
+    CheckBf16LargeEpTransport();
     CheckForwardPeerTopology();
     CheckTokenCountExchange();
+    CheckCanonicalPeerPrefixReuse();
     CheckBackwardWaveRows();
     CheckDhpWaveOwnership();
+    CheckBf16BackwardBandDrain();
     // A prefix above 2^32 still rotates the remainder to the correct worker.
     constexpr uint64_t wavePrefix = (uint64_t{1} << 32) + 1;
     static_assert(MegaMoeImpl::GetRotatedBalancedTokenRange(8, 2, 3, wavePrefix).count == 3);

@@ -40,6 +40,7 @@
 #define MEGA_MOE_BF16_BACKWARD_HPP
 
 #include "common/mega_moe_transport.hpp"
+#include "common/mega_moe_bf16_backward_transport.hpp"
 #include "common/mega_moe_udma_qp.hpp"
 #include "common/mega_moe_forward_combine_peers.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -837,9 +838,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
                                                                                 ForwardCombinePendingPeers* pending)
 {
     const auto& peer = params_.peermemInfo;
+    const auto sourceWindow = bf16WinRankAddr[source];
     GlobalTensor<int32_t> routeIds;
-    routeIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-                                 GetRankWinAddrWithOffset(bf16WinRankAddr, source, peer.routeIndices - peer.ptrBase)) +
+    routeIds.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sourceWindow + (peer.routeIndices - peer.ptrBase)) +
                              sourceRow);
     const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
                                            params_.tilingData->dispatchRanksPerNode);
@@ -849,10 +850,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
     const uint32_t inputPeer = via ? relay.Proxy(source) : source;
     const uint64_t payload = via ? relay.Offset(source, fieldBytes)
                                  : peer.payloadOffset + ((Hy4Pipe() && dy) ? fieldBytes : 0ULL);
-    GlobalTensor<QuantOutType> input;
-    input.SetGlobalBuffer(
-        reinterpret_cast<__gm__ QuantOutType*>(GetRankWinAddrWithOffset(bf16WinRankAddr, inputPeer, payload)));
-    if (via) input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     const uint32_t cols = dispatchCopyElementsPerPing_;
     const uint32_t ringBytes = 2U * cols * sizeof(QuantOutType);
     auto slots = StageUb(ringBytes);
@@ -908,6 +905,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::CopyDispatchedGradRows(
         return;
     }
 #endif
+    const auto inputWindow = via ? bf16WinRankAddr[inputPeer] : sourceWindow;
+    GlobalTensor<QuantOutType> input;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(inputWindow + payload));
+    if (via) input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
 
     // For k=1536 UB0..192 KiB belongs to P1/P2. The 12 KiB after
     // that contains the existing pair, index batch, and UDMA WQEs.
@@ -1038,8 +1039,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
         ForwardCombinePendingPeers dyPeers{};
         ForwardCombinePendingPeers* pending = nullptr;
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if ((params_.tilingData->udmaStages & MegaMoeTransport::BackwardDispatch) &&
-            K3Bf16Transport(*params_.tilingData)) pending = &dyPeers;
+        const auto& tiling = *params_.tilingData;
+        if ((tiling.udmaStages & MegaMoeTransport::BackwardDispatch) &&
+            (K3Bf16Transport(tiling) || MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, blockNum_))) {
+            pending = &dyPeers;
+        }
 #endif
         MegaMoeBF16Impl::VisitCanonicalPeerRows(
             prefix, worldSize_, expertPerRank_, expert, row + band.start, row + band.start + band.count,

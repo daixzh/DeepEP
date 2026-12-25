@@ -29,6 +29,20 @@ MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
            (t.epWorldSize == 8U || t.epWorldSize == 128U) && t.routeWeightBeforeGmm2;
 }
 
+// Native training recipe validated for the 200B workload. Keep the K3
+// transport and its independent band rotation unchanged.
+template <class T>
+MEGA_MOE_UDMA_QP_HD constexpr bool Bf16LargeEpTrainingTransport(const T& t)
+{
+    return t.k == 3584U && t.n == 3584U && t.topK == 8U && t.dispatchRanksPerNode == 8U &&
+           (t.epWorldSize == 16U || t.epWorldSize == 32U) && t.forwardSchedule == 1U && t.routeWeightBeforeGmm2;
+}
+
+MEGA_MOE_UDMA_QP_HD constexpr bool Bf16DispatchPairFits(uint32_t rows, uint32_t xRequestLimit)
+{
+    return rows != 0U && rows < xRequestLimit;  // One contiguous p request plus one X request per row.
+}
+
 // As in the W8A8 dispatch scheduler, rotate logical bands inside a quartet.
 // The physical worker still owns the same QP and completion counter.
 MEGA_MOE_UDMA_QP_HD constexpr uint32_t K3Bf16Band(uint32_t owner, uint32_t wave, uint32_t workers,

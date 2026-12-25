@@ -59,6 +59,31 @@ struct PeerRowCut {
     uint32_t extraPeers;
 };
 
+// Experimental runtime-gated fast cut for 32-peer skewed slices. Advance the
+// round count by the active-peer count instead of binary searching the prefix.
+// The result is identical to GetPeerRowCut.
+template <typename PeerCounts>
+MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut32(const PeerCounts& counts, const PeerRowLimits& limits,
+                                                             uint32_t prefixRows)
+{
+    if (prefixRows == 0U) return {0U, 0U};
+    if (prefixRows >= limits.total) return {limits.maximum, 0U};
+    uint32_t round = prefixRows / 32U;
+    if (static_cast<uint64_t>(prefixRows) <= static_cast<uint64_t>(limits.minimum) * 32U)
+        return {round, prefixRows % 32U};
+    for (;;) {
+        uint32_t used = 0U, active = 0U;
+        for (uint32_t peer = 0U; peer < 32U; ++peer) {
+            const uint32_t count = counts.Get(peer);
+            used += count < round ? count : round;
+            active += static_cast<uint32_t>(count > round);
+        }
+        const uint32_t left = prefixRows - used;
+        if (left < active) return {round, left};
+        round += left / active;
+    }
+}
+
 template <typename PeerCounts>
 MEGA_MOE_PEER_HOST_DEVICE inline PeerRowLimits GetPeerRowLimits(const PeerCounts& counts, uint32_t peers)
 {
@@ -214,7 +239,7 @@ public:
     MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
                                                         uint32_t sliceBegin, uint32_t sliceEnd, uint32_t ownedBegin,
                                                         uint32_t ownedEnd, uint32_t peers, uint32_t rank,
-                                                        uint32_t ranksPerNode = 0U)
+                                                        uint32_t ranksPerNode = 0U, bool fastCut = false)
         : counts_(counts),
           peers_(peers),
           rank_(rank),
@@ -232,6 +257,9 @@ public:
             regularSlice_ = CreateRegularPeerSlice(peers, sliceBegin, sliceEnd);
             ordinal_ = FindRegularPeerOrdinal(regularSlice_, peers, ownedBegin - sliceBegin);
             destination_ += regularSlice_.Prefix(ordinal_);
+        } else if (fastCut && peers == 32U && ranksPerNode == 8U) {
+            beginCut_ = FastPeerRowCut32(counts, limits, sliceBegin);
+            endCut_ = FastPeerRowCut32(counts, limits, sliceEnd);
         } else {
             beginCut_ = GetPeerRowCut(counts, peers, limits, sliceBegin);
             endCut_ = GetPeerRowCut(counts, peers, limits, sliceEnd);

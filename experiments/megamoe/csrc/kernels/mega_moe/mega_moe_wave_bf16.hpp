@@ -29,6 +29,7 @@
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
 #include "common/gmm2_aiv_completion.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "common/mega_moe_bf16_first_peer_band.hpp"
 #include "common/mega_moe_bf16_peer_row_view.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
 #include "stage/mega_moe_topk_weight_gather.hpp"
@@ -965,11 +966,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         auto* dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
         auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, inputOffset);
         const auto qp = ForwardQueue();
-        // K3 pairs only short reads. HY4 can also issue the weight early,
-        // but a proxy X read must drain the original weight peer separately.
-        const bool hy4 = params_.tilingData->hy4RelayBase != 0;
-        const bool paired = waveWeights_ && rows &&
-                            (hy4 || (rows < Bf16Route::kIndexBatch && K3Bf16Transport(*params_.tilingData)));
+        // Native paired reads share one completion and stay within the X request limit.
+        // HY4 batches X separately and drains the weight peer too when X comes from a proxy.
+        const auto& tiling = *params_.tilingData;
+        const bool hy4 = tiling.hy4RelayBase != 0;
+        const bool paired = waveWeights_ &&
+                            (hy4 ? rows != 0U
+                                 : Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
+                                       (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling)));
         if (paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
@@ -1140,19 +1144,35 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     const auto owned = GetRotatedBalancedTokenRange(rows, owner, blockNum_, range.begin.packed);
     const uint64_t ownBegin = range.begin.packed + owned.start;
     const uint64_t ownEnd = ownBegin + owned.count;
+    bool firstPeers = false;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const auto& tiling = *params_.tilingData;
+    firstPeers = range.begin.wave == 0U && range.begin.packed == 0U && range.begin.row == 0U &&
+                 range.end.packed < maxOutputSize_ && rows >= blockNum_ && blockNum_ == 32U && worldSize_ == 32U &&
+                 tiling.dispatchRanksPerNode == 8U && tiling.forwardSchedule == 1U && tiling.routeWeightBeforeGmm2 &&
+                 tiling.k == 3584U && tiling.n == 3584U && tiling.topK == 8U &&
+                 (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
+#endif
     auto cursor = range.begin;
     uint32_t groups = waveGroups_;
     WaveSlice slice{};
     while (Next(cursor, groups, expertPerRank_, maxOutputSize_, counts, slice)) {
         const uint64_t expertBase = slice.packed - slice.row;
-        const uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
-        const uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
+        uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
+        uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
+        if (firstPeers && slice.row == 0U && slice.rows <= 64U && slice.rows == counts(slice.expert)) {
+            const PeerCounts<UbPeerPrefix> peerCounts{{waveCumsum_}, expertPerRank_, slice.expert, slice.fullRows};
+            const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_);
+            begin = slice.packed + band.begin;
+            end = begin + band.rows;
+        }
         if (begin < end) {
             MegaMoeTrainTimerPassiveScope dispatch(timer_, MegaMoeTrainTimer::AIV_DISPATCH, slice.expert,
                                                    static_cast<uint32_t>(begin - expertBase), end - begin);
-            const PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
+            PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
                                                      worldSize_,    expertPerRank_,
                                                      rankId_,       params_.tilingData->dispatchRanksPerNode};
+            layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
             layout.ForEachSpan(
                 slice, begin, end, dispatchPeerLimits_, [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
                     CopyWavePayload(t.sourceRank, layout.SourceRow(slice, t),
@@ -1223,9 +1243,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRan
                     MegaMoeTrainTimerPassiveScope save(timer_, MegaMoeTrainTimer::AIV_SAVE_GATE_UP, slice.expert,
                                                        slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_, f);
 #endif
-                    const PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {},
+                    PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {},
                                                              worldSize_,    expertPerRank_,
                                                              rankId_,       params_.tilingData->dispatchRanksPerNode};
+                    layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
                     const uint64_t first = slice.packed + m;
                     layout.ForEachSpan(slice, first, first + shape.m(), savePeerLimits_,
                                        [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
@@ -1316,9 +1337,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
     LocalTensor<bfloat16_t> buffers[2] = {{TPosition::VECIN, 0, rowElements},
                                           {TPosition::VECIN, rowElements * uint32_t(sizeof(bfloat16_t)), rowElements}};
     using namespace MegaMoeBF16Impl::Wave;
-    const PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
+    PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
                                              worldSize_,    expertPerRank_,
                                              rankId_,       params_.tilingData->dispatchRanksPerNode};
+    layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
     auto* sliceOutput = reinterpret_cast<__gm__ bfloat16_t*>(SliceOutput(scratchRow));
     layout.ForEachSpan(
         slice, begin, end, combinePeerLimits_, [&](const PeerTransfer& t, uint64_t packedRow) __aicore__ {
@@ -1641,8 +1663,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SaveDispatchWeights()
     GlobalTensor<TopkWeightT> src, dst;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ TopkWeightT*>(waveWeights_));
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ TopkWeightT*>(params_.workspaceInfo.ptrDispatchedTopkWeights));
-    const PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_},  {},      worldSize_,
+    PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_},  {},      worldSize_,
                                              expertPerRank_, rankId_, params_.tilingData->dispatchRanksPerNode};
+    layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
     const WaveCounts counts{waveExpertRows_};
     Cursor cursor{};
     WaveSlice slice{};

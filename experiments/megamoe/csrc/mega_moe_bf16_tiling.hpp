@@ -21,6 +21,13 @@ constexpr uint32_t BACKWARD_DP_PARTIAL_TILE_N = 256U;
 // up = clamp(up, -L, L). FLT_MAX disables the clamp.
 static constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;
 
+// Runtime-only BF16 Phase 2 switches. Every bit defaults to OFF and is read
+// from the host environment (DEEPEP_MEGAMOE_BF16_*=1) when a call is planned,
+// so all variants share a single compiled wheel.
+enum MegaMoeBf16Switch : uint32_t {
+    kMegaMoeBf16SkewPeerCut = 1U << 0,
+};
+
 struct MegaMoeBf16TilingData {
     uint32_t expertPerRank;
     uint32_t m;
@@ -64,6 +71,7 @@ struct MegaMoeBf16TilingData {
     uint64_t peerHomeWeights{0};
     uint64_t replaySourceX{0};
     uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
+    uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
     MegaMoeImpl::SharedBF16Args shared{};
     // Nonzero only for the compact schedule-0 HY4 training graph.
     uint64_t hy4RelayBase{0};

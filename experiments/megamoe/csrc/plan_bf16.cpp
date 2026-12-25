@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string_view>
 #include <vector>
@@ -70,6 +71,14 @@ uint32_t SaveMode(const std::string& mode)
     if (mode == "mxfp8") return kSaveMxFp8;
     TORCH_CHECK(mode == "bf16", "gmm1_save_type must be none, bf16 or mxfp8");
     return kSaveBf16;
+}
+
+bool Bf16EnvSwitch(const char* name)
+{
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') return false;
+    return std::strcmp(value, "0") != 0 && std::strcmp(value, "OFF") != 0 && std::strcmp(value, "off") != 0 &&
+           std::strcmp(value, "false") != 0 && std::strcmp(value, "FALSE") != 0;
 }
 
 float ClampLimit(double limit)
@@ -421,6 +430,7 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
     }
     auto tiling = tiling_;
     tiling.transW = tiling.transW2 = trans_w;
+    tiling.bf16Switches = Bf16EnvSwitch("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
     return tiling;
 }
 

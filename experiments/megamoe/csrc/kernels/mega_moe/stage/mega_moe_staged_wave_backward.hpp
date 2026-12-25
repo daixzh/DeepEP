@@ -37,17 +37,25 @@ template <class Prefix, class Copy>
 MEGAMOE_BWD_WAVE_HD inline void VisitCanonicalPeerRows(const Prefix& prefix, uint32_t sources, uint32_t experts,
                                                        uint32_t expert, uint32_t row, uint32_t end, Copy copy)
 {
+    if (row >= end) return;
     uint32_t lo = 0, hi = sources;
+    uint32_t before = 0, after = 0;
     while (lo < hi) {
         const uint32_t mid = lo + (hi - lo) / 2;
-        if (prefix.Get(mid * experts + expert) <= row)
+        const uint32_t split = prefix.Get(mid * experts + expert);
+        if (split <= row) {
+            before = split;
             lo = mid + 1;
-        else
+        } else {
+            after = split;
             hi = mid;
+        }
     }
-    uint32_t begin = lo ? prefix.Get((lo - 1) * experts + expert) : 0;
+    // At convergence before and after are prefix[lo-1] and prefix[lo]
+    // (if present). Use the probes already read by this immutable cursor.
+    uint32_t begin = before;
     for (uint32_t peer = lo; row < end && peer < sources; ++peer) {
-        const uint32_t next = prefix.Get(peer * experts + expert);
+        const uint32_t next = (peer == lo) ? after : prefix.Get(peer * experts + expert);
         const uint32_t stop = next < end ? next : end;
         if (row < stop) {
             copy(peer, row - begin, row, stop - row);
