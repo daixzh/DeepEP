@@ -87,6 +87,11 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTilesPerPlane(uint32_t rows, uint3
 }
 // Concatenate active gradient planes into one round-robin assignment.
 // Each plane keeps its original stride and contributor order.
+MEGAMOE_BALANCE_HD constexpr uint32_t NextOwnerLane(uint32_t lane, uint32_t workers, uint64_t tiles)
+{
+    return workers ? (lane + workers - static_cast<uint32_t>(tiles % workers)) % workers : 0U;
+}
+
 MEGAMOE_BALANCE_HD constexpr uint32_t NextOwnerLane32(uint32_t lane, uint64_t tiles)
 {
     return (lane - static_cast<uint32_t>(tiles)) & 31U;

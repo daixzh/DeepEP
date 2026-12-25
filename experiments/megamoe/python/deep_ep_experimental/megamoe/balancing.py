@@ -26,6 +26,7 @@ from .validation import collective_check
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
 _PROPORTIONAL_EP_SIZES = (8, 16, 32, 64, 128)
+_PLANNER_MODES = {"default": 0, "device_v4": 1, "owner_cost": 2}
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,8 @@ class BalancedBF16Buffer:
         tile_rows: int = 256,
         min_transfer_rows: int = 256,
         min_gain_rows: int = 0,
+        planner_mode: str = "default",
+        locality_quota: bool = False,
     ):
         import torch.distributed as dist
 
@@ -210,6 +213,10 @@ class BalancedBF16Buffer:
                 )
             if gmm1_save_type not in ("bf16", "mxfp8", "none"):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
+            if planner_mode not in _PLANNER_MODES:
+                raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
+            if type(locality_quota) is not bool:
+                raise TypeError("locality_quota must be bool")
             relay = os.environ.get("HY4_P0_RELAY", "off")
             if relay not in ("off", "x"):
                 raise ValueError("HY4_P0_RELAY must be off or x")
@@ -220,7 +227,8 @@ class BalancedBF16Buffer:
             os.environ.get("HY4_P0_RELAY", "off"),
             num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
-            tile_rows, min_transfer_rows, min_gain_rows, planner, save_dispatched_x, gradient_return,
+            tile_rows, min_transfer_rows, min_gain_rows, planner, planner_mode, locality_quota,
+            save_dispatched_x, gradient_return,
             fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
             udma_stages, replica_weight_udma,
         )
@@ -263,6 +271,8 @@ class BalancedBF16Buffer:
         self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
+        self.planner_mode = planner_mode
+        self.locality_quota = locality_quota
         self.gradient_return = gradient_return
         self.in_kernel_backward_restore = in_kernel_backward_restore
         self.zero_copy_home_weights = zero_copy_home_weights
@@ -282,7 +292,15 @@ class BalancedBF16Buffer:
             )
             self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
-                self._balance.enable_rank_planner()
+                if planner_mode != "default" or locality_quota:
+                    self._balance.enable_rank_planner(
+                        planner_mode=_PLANNER_MODES[planner_mode],
+                        locality_quota=locality_quota,
+                        fp32_dw=False,
+                        has_shared=fuse_shared_and_redispatch,
+                    )
+                else:
+                    self._balance.enable_rank_planner()
                 self._native_rank_plan = self._balance
         except Exception as failure:
             error = str(failure)

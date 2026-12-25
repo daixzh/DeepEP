@@ -1137,7 +1137,14 @@ def remap_physical_ids_fast(plan, source_rank, logical_ids):
     return result.reshape(ids.shape)
 
 
-def proportional_rank_plan(source_counts, *, home_experts, max_recv_tokens):
+def _default_home_row_budget(ranks, home, target, capacity, max_home_rows=256):
+    """Mirror MegaMoeBalance::HomeRowBudget for multi-node proportional planning."""
+    if ranks <= 8 or (ranks % 8) != 0 or home <= 0 or home > 32 or capacity <= target or target < 2048:
+        return 0
+    return int(min(max_home_rows, capacity - target, target // 64))
+
+
+def proportional_rank_plan(source_counts, *, home_experts, max_recv_tokens, home_row_budget=None):
     """CPU reference for online MoonEP placement and largest-remainder source quotas."""
     source, home = _counts(source_counts, home_experts)
     ranks, experts = source.shape
@@ -1146,6 +1153,11 @@ def proportional_rank_plan(source_counts, *, home_experts, max_recv_tokens):
     if not np.all(loads == loads[0]) or loads[0] > capacity or source.sum() > _I32_MAX:
         raise ValueError("online rank planning needs equal source totals within capacity and int32 indexing")
     target = int(loads[0])
+    budget = (
+        _default_home_row_budget(ranks, home, target, capacity)
+        if home_row_budget is None
+        else _integer(home_row_budget, "home_row_budget", 0, 256)
+    )
     totals = source.sum(axis=0)
     allocation = np.zeros((experts, ranks), dtype=np.int64)
     allocation[np.arange(experts), np.arange(experts) // home] = totals
@@ -1162,14 +1174,22 @@ def proportional_rank_plan(source_counts, *, home_experts, max_recv_tokens):
         for owner, debt in enumerate(transfers):
             first = owner * home
             remaining = allocation[first:first + home, owner]
+            retained = np.zeros(home, dtype=np.int64)
+            left = budget
             while debt.max() > 0:
                 dest, local = int(debt.argmax()), int(remaining.argmax())
-                moved = min(debt[dest], remaining[local])
+                moved = int(min(debt[dest], remaining[local]))
                 if moved <= 0:
                     raise ValueError("infeasible MoonEP transfer")
+                if left > 0 and moved <= left and (owner // 8 != dest // 8):
+                    retained[local] += moved
+                    left -= moved
+                else:
+                    allocation[first + local, dest] += moved
                 remaining[local] -= moved
-                allocation[first + local, dest] += moved
                 debt[dest] -= moved
+            if left < budget:
+                remaining += retained
     copies = np.full((ranks, home), -1, dtype=np.int32)
     for dest in range(ranks):
         remote = [e for e in range(experts) if e // home != dest and allocation[e, dest]]

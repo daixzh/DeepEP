@@ -59,29 +59,37 @@ struct PeerRowCut {
     uint32_t extraPeers;
 };
 
-// Experimental runtime-gated fast cut for 32-peer skewed slices. Advance the
+// Generalized fast cut for skewed slices across any peer count. Advance the
 // round count by the active-peer count instead of binary searching the prefix.
-// The result is identical to GetPeerRowCut.
+// The result is identical to GetPeerRowCut for all peers >= 1.
 template <typename PeerCounts>
-MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut32(const PeerCounts& counts, const PeerRowLimits& limits,
-                                                             uint32_t prefixRows)
+MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut(const PeerCounts& counts, uint32_t peers,
+                                                           const PeerRowLimits& limits, uint32_t prefixRows)
 {
-    if (prefixRows == 0U) return {0U, 0U};
+    if (prefixRows == 0U || peers == 0U) return {0U, 0U};
     if (prefixRows >= limits.total) return {limits.maximum, 0U};
-    uint32_t round = prefixRows / 32U;
-    if (static_cast<uint64_t>(prefixRows) <= static_cast<uint64_t>(limits.minimum) * 32U)
-        return {round, prefixRows % 32U};
+    uint32_t round = prefixRows / peers;
+    if (static_cast<uint64_t>(prefixRows) <= static_cast<uint64_t>(limits.minimum) * peers)
+        return {round, prefixRows % peers};
     for (;;) {
-        uint32_t used = 0U, active = 0U;
-        for (uint32_t peer = 0U; peer < 32U; ++peer) {
+        uint64_t used = 0U;
+        uint32_t active = 0U;
+        for (uint32_t peer = 0U; peer < peers; ++peer) {
             const uint32_t count = counts.Get(peer);
             used += count < round ? count : round;
             active += static_cast<uint32_t>(count > round);
         }
-        const uint32_t left = prefixRows - used;
-        if (left < active) return {round, left};
-        round += left / active;
+        const uint64_t left = static_cast<uint64_t>(prefixRows) - used;
+        if (left < active) return {round, static_cast<uint32_t>(left)};
+        round += static_cast<uint32_t>(left / active);
     }
+}
+
+template <typename PeerCounts>
+MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut32(const PeerCounts& counts, const PeerRowLimits& limits,
+                                                             uint32_t prefixRows)
+{
+    return FastPeerRowCut(counts, 32U, limits, prefixRows);
 }
 
 template <typename PeerCounts>
@@ -279,9 +287,9 @@ public:
             endCut_ = state->end;
             ordinal_ = state->ordinal;
             destination_ = state->destination;
-        } else if (fastCut && peers == 32U && ranksPerNode == 8U) {
-            beginCut_ = FastPeerRowCut32(counts, limits, sliceBegin);
-            endCut_ = FastPeerRowCut32(counts, limits, sliceEnd);
+        } else if (fastCut && peers > 0U) {
+            beginCut_ = FastPeerRowCut(counts, peers, limits, sliceBegin);
+            endCut_ = FastPeerRowCut(counts, peers, limits, sliceEnd);
         } else {
             beginCut_ = GetPeerRowCut(counts, peers, limits, sliceBegin);
             endCut_ = GetPeerRowCut(counts, peers, limits, sliceEnd);

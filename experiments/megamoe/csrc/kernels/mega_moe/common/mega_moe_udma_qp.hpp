@@ -32,7 +32,7 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
 MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
 {
-    if (workers != 32U || ranksPerNode != 8U || world < 32U || world % ranksPerNode != 0U) {
+    if (workers != 32U || ranksPerNode != 8U || world < 16U || world % ranksPerNode != 0U) {
         return owner;
     }
     return InterleavedUdmaQueue(owner, rank);
@@ -45,13 +45,13 @@ MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
            (t.epWorldSize == 8U || t.epWorldSize == 128U) && t.routeWeightBeforeGmm2;
 }
 
-// Native training recipe validated for the 200B workload. Keep the K3
-// transport and its independent band rotation unchanged.
+// Generalized multi-node staged BF16 training transport (paired weight+X GET).
+// Queue depth is dynamically bounded by Bf16DispatchPairFits(rows, kIndexBatch).
 template <class T>
 MEGA_MOE_UDMA_QP_HD constexpr bool Bf16LargeEpTrainingTransport(const T& t)
 {
-    return t.k == 3584U && t.n == 3584U && t.topK == 8U && t.dispatchRanksPerNode == 8U &&
-           (t.epWorldSize == 16U || t.epWorldSize == 32U) && t.forwardSchedule == 1U && t.routeWeightBeforeGmm2;
+    return t.dispatchRanksPerNode > 0U && t.epWorldSize > t.dispatchRanksPerNode &&
+           (t.epWorldSize % t.dispatchRanksPerNode) == 0U && t.forwardSchedule == 1U && t.routeWeightBeforeGmm2;
 }
 
 MEGA_MOE_UDMA_QP_HD constexpr bool Bf16DispatchPairFits(uint32_t rows, uint32_t xRequestLimit)

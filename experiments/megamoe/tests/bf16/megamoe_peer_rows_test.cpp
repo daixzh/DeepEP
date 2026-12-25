@@ -132,14 +132,15 @@ static void CheckBf16BackwardBandDrain()
 {
     using MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain;
     struct Tiling { uint32_t epWorldSize, dispatchRanksPerNode, k, n, topK; };
-    assert(UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 32));
-    for (uint32_t world : {8U, 16U, 64U, 128U}) {
-        assert(!UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 3584, 8}, 32));
+    for (uint32_t world : {2U, 4U, 8U, 16U, 32U, 64U, 128U}) {
+        assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 3584, 8}, 32));
+        assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 4, 4096, 4096, 6}, 24));
+        assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 7168, 5120, 8}, 36));
+        assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 6144, 16}, 32));
     }
-    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 4, 3584, 3584, 8}, 32));
-    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 36));
-    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 7168, 3584, 8}, 32));
-    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 6144, 16}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{32, 8, 3584, 3584, 8}, 0));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{1, 1, 3584, 3584, 8}, 32));
+    assert(!UseEp32Bf16BackwardBandDrain(Tiling{256, 8, 3584, 3584, 8}, 32));
     MegaMoeImpl::ForwardCombinePendingPeers pending{};
     assert(pending.Empty<true>());
     for (uint32_t p : {0U, 4U, 4U, 20U, 31U}) pending.Mark<true>(p);
@@ -317,13 +318,16 @@ static void CheckBf16LargeEpTransport()
         for (uint32_t schedule : {0U, 1U}) {
             for (uint32_t weighted : {0U, 1U}) {
                 const Tiling t{3584, 3584, 8, 8, ep, schedule, weighted};
-                assert(Bf16LargeEpTrainingTransport(t) == ((ep == 16 || ep == 32) && schedule && weighted));
+                assert(Bf16LargeEpTrainingTransport(t) == (ep > 8U && schedule && weighted));
+                const Tiling general{4096, 4096, 6, 8, ep, schedule, weighted};
+                assert(Bf16LargeEpTrainingTransport(general) == (ep > 8U && schedule && weighted));
             }
         }
     }
-    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1, 1}));
-    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 4, 32, 1, 1}));
-    assert(!Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 8, 32, 1, 1}));
+    assert(Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1, 1}));
+    assert(Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 4, 32, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 0, 32, 1, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 6, 32, 1, 1}));
     for (uint32_t rows = 0; rows <= 130; ++rows) {
         assert(Bf16DispatchPairFits(rows, 64) == (rows > 0 && rows + 1 <= 64));
     }

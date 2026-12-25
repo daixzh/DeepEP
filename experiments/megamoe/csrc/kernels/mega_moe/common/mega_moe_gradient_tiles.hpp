@@ -234,19 +234,19 @@ struct GradientTiles {
         const uint64_t epoch = Epoch();
         OwnerQueue queues[2 * kMaxHomeExperts];
         uint32_t count = 0;
-        const bool rotate = world == 32U && workers == 32U && home == 8U && hidden == 3584U && ffn == 1792U;
         uint32_t lane = worker;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = m ? ffn : hidden;
             const uint32_t rows = m ? hidden : 2 * ffn;
-            if (worker >= tileCount[m]) continue;
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * sizeof(bfloat16_t);
-                queues[count++] = {e, m, cols, lane, tileCount[m], 0, local, output};
-                if (rotate) lane = NextOwnerLane32(lane, tileCount[m]);
+                if (lane < tileCount[m]) {
+                    queues[count++] = {e, m, cols, lane, tileCount[m], 0, local, output};
+                }
+                lane = NextOwnerLane(lane, workers, tileCount[m]);
             }
         }
         // Retain static tile ownership and the exact contributor summation order.

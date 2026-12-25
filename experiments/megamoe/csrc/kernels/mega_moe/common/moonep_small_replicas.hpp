@@ -13,18 +13,28 @@
 #endif
 
 namespace MegaMoeBalance {
-// Only the contiguous 4 x 8 placement with the 200B training geometry.
-// The limit bounds the *sum* retained by one owner, not each donation.
+// Retain tiny cross-node slices at their owner on multi-node placements
+// (world > 8, divisible by 8) across arbitrary (home, H, F, M, K) geometries.
+// The limit bounds the *sum* retained by one owner, capped by both receive
+// slack (capacity - m * k) and a small fraction (~1.56%) of average rank load.
 constexpr int32_t kHomeRows = DEEPEP_MEGAMOE_W8A8_EP32_HOME_ROWS;
-static_assert(kHomeRows >= 0 && kHomeRows <= 256, "EP32 home budget exceeds one row group");
+static_assert(kHomeRows >= 0 && kHomeRows <= 256, "home budget exceeds one row group");
 
 inline constexpr int32_t HomeRowBudget(int world, int home, int hidden, int ffn, int64_t m, int64_t k,
                                       int64_t capacity, bool proportional, bool fixed)
 {
-    if (world != 32 || home != 8 || hidden != 3584 || ffn != 1792 || m != 4096 || k != 8 ||
-        fixed || !proportional || capacity <= m * k)
+    (void)hidden;
+    (void)ffn;
+    const int64_t avg = m * k;
+    if (world <= 8 || (world % 8) != 0 || home <= 0 || home > 32 ||
+        fixed || !proportional || capacity <= avg || avg < 2048)
         return 0;
-    return capacity - m * k < kHomeRows ? static_cast<int32_t>(capacity - m * k) : kHomeRows;
+    int64_t budget = kHomeRows;
+    const int64_t slack = capacity - avg;
+    const int64_t loadCap = avg / 64;
+    if (slack < budget) budget = slack;
+    if (loadCap < budget) budget = loadCap;
+    return static_cast<int32_t>(budget);
 }
 
 // Every greedy (target, expert) pair occurs at most once. A transfer exhausts

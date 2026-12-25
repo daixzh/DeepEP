@@ -1148,10 +1148,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
 #ifdef DEEPEP_MEGAMOE_UDMA
     const auto& tiling = *params_.tilingData;
     firstPeers = range.begin.wave == 0U && range.begin.packed == 0U && range.begin.row == 0U &&
-                 range.end.packed < maxOutputSize_ && rows >= blockNum_ && blockNum_ == 32U && worldSize_ == 32U &&
-                 tiling.dispatchRanksPerNode == 8U && tiling.forwardSchedule == 1U && tiling.routeWeightBeforeGmm2 &&
-                 tiling.k == 3584U && tiling.n == 3584U && tiling.topK == 8U &&
-                 (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
+                 range.end.packed < maxOutputSize_ && rows >= blockNum_ && worldSize_ >= 8U &&
+                 (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ && tiling.forwardSchedule == 1U &&
+                 tiling.routeWeightBeforeGmm2 && (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
 #endif
     auto cursor = range.begin;
     uint32_t groups = waveGroups_;
@@ -1162,7 +1161,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
         uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
         if (firstPeers && slice.row == 0U && slice.rows <= 64U && slice.rows == counts(slice.expert)) {
             const PeerCounts<UbPeerPrefix> peerCounts{{waveCumsum_}, expertPerRank_, slice.expert, slice.fullRows};
-            const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_);
+            const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_, worldSize_,
+                                                  params_.tilingData->dispatchRanksPerNode, blockNum_);
             begin = slice.packed + band.begin;
             end = begin + band.rows;
         }

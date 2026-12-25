@@ -192,24 +192,39 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildRouteHi
 }
 
 
-// For EP8 small expert groups a TopK row fits in a register bitmap. Check
-// the logical IDs and weights while the same row updates the histogram.
+// Fused route/weight admission + histogram across all expert counts:
+// Mode 0: <=64 experts (1x uint64 bitmap), Mode 1: <=256 experts (4x uint64 bitmap),
+// Mode 2: >256 experts (per-row seen[32] scan for topk <= 32).
+template <int Mode>
 __simt_vf__ __launch_bounds__(64) inline void BuildCheckedHistogramSimt(
     __ubuf__ int32_t* ids, __ubuf__ int32_t* hist, __ubuf__ int32_t* errors,
     __gm__ uint8_t* weights, int rows, int topk, int experts, bool fp32)
 {
     int mask = 0;
     for (int row = threadIdx.x; row < rows; row += 64) {
-        uint64_t seen = 0;
+        uint64_t seen0 = 0, seen1 = 0, seen2 = 0, seen3 = 0;
+        int32_t seen[Mode == 2 ? 32 : 1];
         for (int slot = 0; slot < topk; ++slot) {
             const int i = row * topk + slot;
             const auto expert = static_cast<uint32_t>(ids[i]);
             if (expert >= static_cast<uint32_t>(experts)) {
                 mask |= 1;
             } else {
-                const uint64_t bit = uint64_t{1} << expert;
-                if (seen & bit) mask |= 2;
-                seen |= bit;
+                if constexpr (Mode == 0) {
+                    const uint64_t bit = uint64_t{1} << expert;
+                    if (seen0 & bit) mask |= 2;
+                    seen0 |= bit;
+                } else if constexpr (Mode == 1) {
+                    const uint64_t bit = uint64_t{1} << (expert & 63U);
+                    const uint32_t word = expert >> 6U;
+                    uint64_t& target = word == 0U ? seen0 : (word == 1U ? seen1 : (word == 2U ? seen2 : seen3));
+                    if (target & bit) mask |= 2;
+                    target |= bit;
+                } else {
+                    for (int prior = 0; prior < slot; ++prior)
+                        if (seen[prior] == static_cast<int32_t>(expert)) mask |= 2;
+                    seen[slot] = static_cast<int32_t>(expert);
+                }
                 asc_atomic_add(hist + expert, 1);
             }
             const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
@@ -1150,7 +1165,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(ENTRY_INIT);
     using ArchTag = PlanningAscend950;
     Catlass::Arch::Resource<ArchTag> resource;
-    const bool combineAdmission = integrated_admission && admit && R == 8 && logicalExperts <= 64;
+    const bool combineAdmission = integrated_admission && admit &&
+                                  (AlignUpBytes(E * kInt32Bytes, 32) + 32 +
+                                       kRouteHistogramTileElems * kInt32Bytes <= kPlanningUbSizeBytes);
     auto* rankCounters = reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters);
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (combineAdmission && capture) {
@@ -1291,10 +1308,20 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 kSourceDupSimtMaxThreads));
             if (combineAdmission) {
                 auto* histogram = (__ubuf__ int32_t*)work_ub.GetPhyAddr();
-                asc_vf_call<BuildCheckedHistogramSimt>(
-                    dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
-                    histogram + E, probabilities + static_cast<uint64_t>(base) * (fp32 ? 4 : 2),
-                    len / topk, topk, logicalExperts, fp32);
+                auto* probs = probabilities + static_cast<uint64_t>(base) * (fp32 ? 4 : 2);
+                if (logicalExperts <= 64) {
+                    asc_vf_call<BuildCheckedHistogramSimt<0>>(
+                        dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
+                        histogram + E, probs, len / topk, topk, logicalExperts, fp32);
+                } else if (logicalExperts <= 256) {
+                    asc_vf_call<BuildCheckedHistogramSimt<1>>(
+                        dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
+                        histogram + E, probs, len / topk, topk, logicalExperts, fp32);
+                } else {
+                    asc_vf_call<BuildCheckedHistogramSimt<2>>(
+                        dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
+                        histogram + E, probs, len / topk, topk, logicalExperts, fp32);
+                }
             } else {
                 asc_vf_call<BuildRouteHistogramSimt>(
                     dim3(thread_count),
@@ -1326,7 +1353,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             const int mask = int(work_ub.GetValue(E) != 0) |
                              (int(work_ub.GetValue(E + 1) != 0) << 1) |
                              (int(work_ub.GetValue(E + 2) != 0) << 2);
-            WriteGmByPassDCache(rankCounters + core_idx * MegaMoeBalance::kReadyLineInts + 3, mask);
+            WriteGmByPassDCache(core_expert_counts + kMaxPlanningCores * E + core_idx * 8, mask);
         }
     }
     RANK_STAMP(HIST_CORE);
@@ -1335,7 +1362,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     if (combineAdmission && core_idx == 0) {
         int errors = 0;
         for (int lane = 0; lane < route_core_num; ++lane)
-            errors |= ReadGmByPassDCache(rankCounters + lane * MegaMoeBalance::kReadyLineInts + 3);
+            errors |= ReadGmByPassDCache(core_expert_counts + kMaxPlanningCores * E + lane * 8);
         auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[rank] + window.admission);
         WriteGmByPassDCache(row, static_cast<uint32_t>(signature));
         WriteGmByPassDCache(row + 1, static_cast<uint32_t>(signature >> 32));
@@ -1951,8 +1978,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             // largest remaining local expert segment.
             // Consume the original greedy quotas unchanged. Credit retained rows
             // only after the last choice so they cannot be donated a second time.
-            int32_t retained[8] = {};
-            int32_t left = (R == 32 && epn == 8) ? homeBudget : 0;
+            int32_t retained[MegaMoeBalance::kMaxHomeExperts] = {};
+            int32_t left = (epn <= static_cast<int32_t>(MegaMoeBalance::kMaxHomeExperts)) ? homeBudget : 0;
             for (int32_t iter = 0; !rank_prefix && cost_moves < 0 && iter < R + epn; ++iter) {
                 int32_t target_rank = 0;
                 int32_t max_quota = quota_ub.GetValue(0);
@@ -1994,8 +2021,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 quota_ub.SetValue(target_rank, max_quota - take);
             }
 
-            if (left < homeBudget && epn == 8) {
-                for (int32_t e = 0; e < 8; ++e) {
+            if (left < homeBudget && epn <= static_cast<int32_t>(MegaMoeBalance::kMaxHomeExperts)) {
+                for (int32_t e = 0; e < epn; ++e) {
                     const int32_t pos = owner_row_offset + e;
                     s_alloc_ub.SetValue(pos, s_alloc_ub.GetValue(pos) + retained[e]);
                 }
