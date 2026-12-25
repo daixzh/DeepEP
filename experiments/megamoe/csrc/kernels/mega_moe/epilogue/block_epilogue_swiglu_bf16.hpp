@@ -192,9 +192,19 @@ private:
 
     __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize, uint32_t tileRow)
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeSwigluDirectForActivation<true>(mSize, nSize, tileRow);
+        } else {
+            ComputeSwigluDirectForActivation<false>(mSize, nSize, tileRow);
+        }
+    }
+
+    template <bool UseSiTU>
+    __aicore__ inline void ComputeSwigluDirectForActivation(uint16_t mSize, uint16_t nSize, uint32_t tileRow)
+    {
         constexpr uint16_t lanes = 256 / sizeof(float);
         const uint32_t stride = Ops::Base::CeilAlign(uint32_t(nSize), uint32_t(16));
-        const bool kimiSiTU = params_.kimiSiTU;
         const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const float limit = params_.swigluLimit;
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -249,7 +259,7 @@ private:
                         AscendC::Reg::Max(uf, uf, negLim, mask);
                         AscendC::Reg::Min(uf, uf, lim, mask);
                     }
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         MegaMoeImpl::Activation::KimiSiTUForward(value, gf, uf, mask);
                     } else {
                         MegaMoeImpl::Activation::SwiGluFp32<true>(value, gf, uf, neg, exp, denom, silu, mask);
