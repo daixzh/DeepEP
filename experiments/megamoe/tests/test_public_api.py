@@ -127,6 +127,28 @@ def test_bf16_sizing_uses_plan_topology(backend, monkeypatch, world, homes, widt
         buf.destroy()
 
 
+@pytest.mark.parametrize("bits", range(8))
+def test_bf16_window_uses_buffer_options(backend, monkeypatch, bits):
+    group = api.StoreGroup(None, 0, 8, prefix="features", bf16=True)
+    monkeypatch.setattr(group, "all_gather", lambda value, stage: [value] * group.size())
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.training_udma_qps = lambda: 8
+    options = api._TrainingOptions(bool(bits & 1), bool(bits & 2), bool(bits & 4))
+    buf = api.SymmBuffer(
+        group, 128, 32, 16, 1536, 1536, mma_type="bf16xbf16", need_grad=True, max_recv_tokens=1024,
+        ranks_per_node=4, udma_stages=31, gmm1_save_type="none", _training_options=options,
+    )
+    try:
+        expected = options._asdict() if bits else {}
+        backend.ext.bf16_buffer_size.assert_called_once_with(
+            32, 1536, 1536, 16, 8, 16, 1024, True, ranks_per_node=4, **expected
+        )
+        assert buf._training_options == options
+    finally:
+        buf.destroy()
+
+
 def test_non_finite_route_weights_and_bad_capacity_fail_before_launch(backend):
     backend.buffer.topk_weights.data[2, 0] = np.nan
     with pytest.raises(ValueError, match="token=2.*finite"):

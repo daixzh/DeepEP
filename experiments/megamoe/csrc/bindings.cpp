@@ -81,7 +81,8 @@ PYBIND11_MODULE(_C, module)
         .def("close", &BalancePlan::close);
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
-               py::arg("max_recv"), py::arg("need_grad") = true, py::arg("ranks_per_node") = 0);
+               py::arg("max_recv"), py::arg("need_grad") = true, py::arg("ranks_per_node") = 0,
+               py::arg("redispatch_x") = false, py::arg("expert_backward_pipeline") = false, py::arg("x_relay") = false);
     using deepep::megamoe::bf16::BackwardResult;
     using deepep::megamoe::bf16::BF16Plan;
     using deepep::megamoe::bf16::ForwardResult;
@@ -100,9 +101,10 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("dw2", &BackwardResult::dw2)
         .def_readonly("timer", &BackwardResult::timer);
     py::class_<BF16Plan>(module, "BF16Plan")
-        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t>(), py::arg("address"), py::arg("bytes"),
+        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t, bool, bool, bool>(), py::arg("address"), py::arg("bytes"),
              py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U, py::arg("udma_qps") = 0U)
+             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U, py::arg("udma_qps") = 0U,
+             py::arg("redispatch_x") = false, py::arg("expert_backward_pipeline") = false, py::arg("x_relay") = false)
         .def("_use_k3_situ", &BF16Plan::UseKimiSiTU)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)

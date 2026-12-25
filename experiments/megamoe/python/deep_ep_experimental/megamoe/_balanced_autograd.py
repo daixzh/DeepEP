@@ -12,8 +12,8 @@ from ._rank_plan import RANK_PLANNERS
 
 @torch.no_grad()
 def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None,
-                      hy4_replay=False):
-    if hy4_replay:
+                      source_replay=False):
+    if source_replay:
         # The online planner fills physical_map after allocation. Restore only
         # the mapped slots on the caller stream once the plan is admitted.
         w1e, w2e = owner._get_shared_execution_weights(w1, w2, compact=True)
@@ -56,7 +56,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         collective_check(owner.group, "balanced execution buffers", error)
     execution_w1, execution_w2, ready, descriptor = execution
     pulls_weights = getattr(b, "_replica_weight_udma", False)
-    if call.hy4_replay:
+    if call.training.redispatch_x:
         if call.has_replicas:
             owner._balance.restore_replica_weights(w1, w2, physical_map, execution_w1, execution_w2)
     elif call.has_replicas and call.peer_home_weights is None and (pulls_weights or not (call.direct_home and shared_weights)):
@@ -82,7 +82,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False,
-        b.save_dispatched_x and not call.hy4_replay and not (shared and getattr(owner, "redispatch_x", True)), descriptor,
+        b.save_dispatched_x and not call.training.redispatch_x and not (shared and getattr(owner, "redispatch_x", True)), descriptor,
         shared, **options,
     )
     if call.online_plan is not None:
@@ -110,14 +110,14 @@ class BalancedBF16Function(torch.autograd.Function):
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
         dispatch = result.dispatch_output
-        if call.hy4_replay:
+        if call.training.redispatch_x:
             # The input view belongs to a reusable buffer. A subsequent layer
             # may overwrite it before the first layer's backward.
             dispatch = x.detach().clone(memory_format=torch.contiguous_format)
             call = replace(call, execution=None)
         ctx.owner, ctx.native, ctx.call = owner, native, call
         ctx.sequence = owner._sequence
-        ctx.rebuild = None if owner._buffer.save_dispatched_x else owner.dispatch_rebuilder
+        ctx.rebuild = None if owner._buffer.save_dispatched_x or call.training.redispatch_x else owner.dispatch_rebuilder
         # Home tensors also retain autograd's version checking: an optimizer
         # update between this forward and its backward must not go unnoticed.
         # Reusable replica weight buffers are NOT retained across invocations;
@@ -150,7 +150,7 @@ class BalancedBF16Function(torch.autograd.Function):
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_control
             signature = None if error else (
-                ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay
+                ctx.sequence, call.save_type, call.limit, bool(shared), call.training
             )
             if owner.planner in RANK_PLANNERS:
                 rank_control(owner, "balanced backward", error, signature)
@@ -164,7 +164,8 @@ class BalancedBF16Function(torch.autograd.Function):
             tile_return = has_replicas and call.gradient_return == "tile"
             in_kernel_restore = (
                 tile_return
-                and not call.hy4_replay
+                and not call.training.redispatch_x
+                and not call.training.expert_backward_pipeline
                 and owner.physical_slots > owner.home_experts
                 and bool(getattr(owner, "in_kernel_backward_restore", False))
             )
@@ -184,7 +185,7 @@ class BalancedBF16Function(torch.autograd.Function):
                     execution_w2[:owner.home_experts].copy_(_w2)
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             shared_grads = ()
-            options = {"source_replay": True} if call.hy4_replay else {}
+            options = {"source_replay": True} if call.training.redispatch_x else {}
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))

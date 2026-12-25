@@ -83,7 +83,8 @@ class PlannerStatusReadback;
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
-             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
+             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0,
+             bool redispatch_x = false, bool expert_backward_pipeline = false, bool x_relay = false);
     ~BF16Plan();
 
     void UseKimiSiTU()
@@ -171,6 +172,7 @@ private:
     int ranks_per_node_;
     uint32_t udma_stages_;
     uint32_t udma_qps_;
+    uint32_t training_switches_;
 
     std::unique_ptr<PlannerStatusReadback> planner_readback_;
     int context_rank_ = -1;
@@ -178,5 +180,6 @@ private:
 };
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
-                    int64_t local_experts, int64_t max_recv, bool need_grad, int64_t ranks_per_node = 0);
+                    int64_t local_experts, int64_t max_recv, bool need_grad, int64_t ranks_per_node = 0,
+                    bool redispatch_x = false, bool expert_backward_pipeline = false, bool x_relay = false);
 }  // namespace deepep::megamoe::bf16

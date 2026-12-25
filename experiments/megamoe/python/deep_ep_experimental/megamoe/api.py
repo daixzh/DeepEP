@@ -8,7 +8,7 @@ from __future__ import annotations
 from functools import lru_cache
 import importlib
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from deep_ep._runtime import Runtime, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
@@ -20,6 +20,17 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     WeightPair = tuple[Tensor, Tensor]
+
+
+class _TrainingOptions(NamedTuple):
+    """Resolved once, before allocating the BF16 symmetric window."""
+
+    redispatch_x: bool = False
+    expert_backward_pipeline: bool = False
+    x_relay: bool = False
+
+    def native_kwargs(self):
+        return self._asdict() if any(self) else {}
 
 
 @lru_cache(maxsize=1)
@@ -108,6 +119,7 @@ class SymmBuffer:
         _external_buffers=(),
         udma_stages: int | None = None,
         _reserve_replica_weight_qps: bool = False,
+        _training_options: _TrainingOptions = _TrainingOptions(),
     ):
         import torch
         import torch.distributed as dist
@@ -195,6 +207,7 @@ class SymmBuffer:
             _extra_symmetric_bytes,
             udma_stages,
             udma_qps,
+            _training_options,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -212,6 +225,7 @@ class SymmBuffer:
                     max_recv_tokens,
                     need_grad,
                     **({"ranks_per_node": ranks_per_node} if ranks_per_node else {}),
+                    **_training_options.native_kwargs(),
                 )
             )
         else:
@@ -232,6 +246,7 @@ class SymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
+        self._training_options = _training_options
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
         self._replica_weight_udma = udma_qps > token_qps

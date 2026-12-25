@@ -51,8 +51,10 @@ def prepare_plan(b, bs, limit, save_type):
     if not b.need_grad:
         mode = "none"
     k3_situ = getattr(b, "_k3_situ", False)
+    training = getattr(b, "_training_options", None)
     key = (
         k3_situ,
+        training,
         bs,
         b.hidden,
         b.intermediate_hidden,
@@ -79,6 +81,7 @@ def prepare_plan(b, bs, limit, save_type):
             b.need_grad,
             b.ranks_per_node,
             **transport,
+            **(training.native_kwargs() if training else {}),
         )
         if k3_situ:
             plan._use_k3_situ()

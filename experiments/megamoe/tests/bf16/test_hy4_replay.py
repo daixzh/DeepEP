@@ -1,69 +1,138 @@
-"""CPU coverage for HY4 selection, saved inputs and replica ownership."""
+"""CPU coverage for BF16 training options, saved inputs and replica ownership."""
 
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from deep_ep_experimental.megamoe._balanced_autograd import BalancedBF16Function, prepare_execution
-from deep_ep_experimental.megamoe.balancing import _BalancedCall, _hy4_replay_enabled
+autograd = import_module("deep_ep_experimental.megamoe._balanced_autograd")
+balancing = import_module("deep_ep_experimental.megamoe.balancing")
 
 
-def _owner(world=8, homes=8, width=8):
-    buffer = SimpleNamespace(save_dispatched_x=True, _udma_stages=31, _replica_weight_udma=False,
-                             ranks_per_node=width)
-    return SimpleNamespace(
-        _buffer=buffer, _hy4_relay=True, planner="moonep_rank_proportional",
-        world_size=world, forward_schedule=0, home_experts=homes, replica_slots=homes,
-        hidden=1536, intermediate_hidden=1536, num_topk=16, gradient_return="tile",
-        gmm1_save_type="none", fuse_shared_and_redispatch=False, num_max_tokens_per_rank=8192,
+def capture_options(monkeypatch, *, world=8, homes=8, width=4, schedule=0, **kwargs):
+    """Use the public constructor, stopping just before device allocation."""
+    captured = {}
+    native = SimpleNamespace(
+        bf16_forward_schedule=schedule,
+        balance_protocol=4,
+        max_balance_ep_ranks=128,
+        bf16_balance_buffer_size=lambda *a: 0,
+        rank_planner_window_bytes=0,
+        rank_window_size=lambda *a: 0,
     )
 
+    def check(group, stage, error, signature=None):
+        if error:
+            raise ValueError(error)
+        if stage == "balanced configuration":
+            captured["signature"] = signature
 
-@pytest.mark.parametrize("world,homes,width", [
-    (8, 8, 8), (8, 32, 8), (16, 32, 8), (32, 16, 4), (64, 8, 8), (128, 4, 8), (128, 8, 0),
-])
-def test_hy4_replay_is_independent_of_relay_topology(world, homes, width):
-    owner = _owner(world, homes, width)
-    for rows in (1, 4096, 8191, 8192):
-        assert _hy4_replay_enabled(owner, rows, True, None)
+    class Stop(Exception):
+        pass
+
+    def allocate(*args, **config):
+        captured.update(config)
+        raise Stop
+
+    monkeypatch.setattr(balancing, "collective_check", check)
+    monkeypatch.setattr(balancing.api, "_extension", lambda: native)
+    monkeypatch.setattr(balancing.api, "SymmBuffer", allocate)
+    group = balancing.StoreGroup(None, 0, world, prefix="options", bf16=True)
+    settings = dict(
+        num_experts=world * homes,
+        num_max_tokens_per_rank=8192,
+        num_topk=16,
+        hidden=1536,
+        intermediate_hidden=1536,
+        replica_slots=homes,
+        max_recv_tokens=151552,
+        planner="moonep_rank_proportional",
+        ranks_per_node=width,
+        gmm1_save_type="none",
+    )
+    settings.update(kwargs)
+    with pytest.raises(Stop):
+        balancing.BalancedBF16Buffer(group, **settings)
+    return captured
 
 
-def test_replay_is_limited_to_the_hy4_training_contract():
-    owner = _owner()
-    buffer = owner._buffer
-    assert not _hy4_replay_enabled(_owner(8, 64), 8192, True, None)
-    assert not _hy4_replay_enabled(_owner(128, 16), 8192, True, None)
-    assert not _hy4_replay_enabled(SimpleNamespace(**vars(owner), _k3_situ=True), 8192, True, None)
-    for rows in (0, 8193):
-        assert not _hy4_replay_enabled(owner, rows, True, None)
-    assert not _hy4_replay_enabled(owner, 8192, False, None)
-    assert not _hy4_replay_enabled(owner, 8192, True, object())
-    for obj, changes in (
-        (owner, dict(_hy4_relay=False, planner="tile", world_size=4, forward_schedule=1,
-                     home_experts=4, replica_slots=4, hidden=3584, intermediate_hidden=3072, num_topk=8,
-                     gmm1_save_type="bf16", gradient_return="staged", fuse_shared_and_redispatch=True)),
-        (buffer, dict(save_dispatched_x=False, _udma_stages=0, _replica_weight_udma=True)),
-    ):
-        for key, value in changes.items():
-            original = getattr(obj, key)
-            setattr(obj, key, value)
-            assert not _hy4_replay_enabled(owner, 8192, True, None), key
-            setattr(obj, key, original)
+@pytest.mark.parametrize(
+    "world,homes,width", [(8, 8, 8), (8, 32, 8), (16, 32, 8), (32, 16, 4), (64, 8, 8), (128, 4, 8), (128, 8, 0)]
+)
+def test_replay_without_relay(monkeypatch, world, homes, width):
+    config = capture_options(monkeypatch, world=world, homes=homes, width=width, redispatch_x=True)
+    assert config["_training_options"] == (True, False, False)
+    assert not config["save_dispatched_x"]
 
 
-def test_source_snapshot_and_replica_lifetime(monkeypatch):
+def test_training_options_are_independent(monkeypatch):
+    import itertools
+
+    signatures = set()
+    for flags in itertools.product((False, True), repeat=3):
+        options = balancing.api._TrainingOptions(*flags)
+        config = capture_options(monkeypatch, **options._asdict())
+        assert config["_training_options"] == options
+        assert config["save_dispatched_x"] == (not options.redispatch_x)
+        assert config["udma_stages"] == (31 if any(flags) else None)
+        signatures.add(config["signature"])
+    assert len(signatures) == 8
+
+
+def test_default_and_shared_replay_compatibility(monkeypatch):
+    assert capture_options(monkeypatch, schedule=1)["save_dispatched_x"]
+    shared = dict(fuse_shared_and_redispatch=True, schedule=1, gmm1_save_type="bf16")
+    assert not capture_options(monkeypatch, **shared)["save_dispatched_x"]
+    assert not any(capture_options(monkeypatch, **shared, redispatch_x=True)["_training_options"])
+    assert capture_options(monkeypatch, **shared, redispatch_x=False)["save_dispatched_x"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(world=8, homes=64),
+        dict(world=128, homes=16),
+        dict(schedule=1),
+        dict(planner="tile"),
+        dict(hidden=3584),
+        dict(intermediate_hidden=3072),
+        dict(num_topk=8),
+        dict(udma_stages=0),
+        dict(gmm1_save_type="bf16"),
+        dict(gradient_return="staged"),
+        dict(replica_weight_udma=True),
+        dict(expert_backward_pipeline=1),
+        dict(x_relay="off"),
+        dict(redispatch_x="off"),
+        dict(x_relay=True, width=0),
+        dict(x_relay=True, width=8),
+        dict(x_relay=True, width=3),
+        dict(expert_backward_pipeline=True, fuse_shared_and_redispatch=True),
+    ],
+)
+def test_incompatible_options_rejected_before_allocation(monkeypatch, invalid):
+    with pytest.raises(ValueError):
+        capture_options(monkeypatch, **{"redispatch_x": True, **invalid})
+
+
+@pytest.mark.parametrize("bits", range(8))
+def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
     """Exercise actual autograd with a small CPU double for the device calls."""
     import threading
+
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    replay, pipeline, relay = bool(bits & 1), bool(bits & 2), bool(bits & 4)
+    options = balancing.api._TrainingOptions(replay, pipeline, relay)
     runtime = SimpleNamespace(ensure_alive=lambda: None, use_bf16_caller_stream=lambda: None)
-    buffer = SimpleNamespace(_runtime=runtime, _lock=threading.Lock(), _device=torch.device("cpu"),
-                             save_dispatched_x=True)
+    buffer = SimpleNamespace(
+        _runtime=runtime, _lock=threading.Lock(), _device=torch.device("cpu"), save_dispatched_x=not replay
+    )
     x = torch.full((2, 4), 5, dtype=torch.bfloat16, requires_grad=True)
     p = torch.ones((2, 1), requires_grad=True)
     w1, w2 = (torch.full((1, 4, 4), val, dtype=x.dtype, requires_grad=True) for val in (2, 3))
-    scratch = (torch.empty_like(w1), torch.empty_like(w2))
+    scratch = tuple(torch.empty((1 if replay else 2, 4, 4), dtype=x.dtype) for _ in range(2))
     restored = []
 
     def restore(a, b, mapping, u, v):
@@ -72,38 +141,61 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch):
         v.copy_(b)
 
     owner = SimpleNamespace(
-        _buffer=buffer, _sequence=1,
+        _buffer=buffer,
+        _sequence=1,
         _get_shared_execution_weights=lambda a, b, compact: scratch,
-        _balance=SimpleNamespace(base_offset=16, restore_replica_weights=restore,
-                                 rank_control=lambda *args: torch.tensor(0)),
-        hidden=4, home_experts=1, replica_slots=1, physical_slots=2,
-        planner="moonep_rank_proportional", in_kernel_backward_restore=True,
+        _balance=SimpleNamespace(
+            base_offset=16,
+            restore_replica_weights=restore,
+            rank_control=lambda *args: torch.tensor(0),
+            aic_workers=32,
+            publish_weights=lambda *a: None,
+            make_forward_descriptor=lambda *a: torch.ones(1),
+        ),
+        hidden=4,
+        home_experts=1,
+        replica_slots=1,
+        physical_slots=2,
+        planner="moonep_rank_proportional",
+        in_kernel_backward_restore=True,
     )
     ids = torch.zeros((2, 1), dtype=torch.int32)
     mapping = torch.tensor([[0, 1]], dtype=torch.int32)
 
     def forward(out, src, ids, p, u, v, cap, limit, mode, timer, save_x, desc, shared, **kwargs):
-        assert not save_x and desc is None and not shared and kwargs["compact_replica_weights"]
-        assert torch.equal(u, w1) and torch.equal(v, w2)
-        return SimpleNamespace(y=out.copy_(src), counts=ids, saved_state=torch.empty(0), dispatch_output=None)
+        assert save_x != replay and (desc is None) == replay and not shared
+        assert kwargs.get("compact_replica_weights", False) == replay
+        assert torch.equal(u[:1], w1) and torch.equal(v[:1], w2)
+        return SimpleNamespace(
+            y=out.copy_(src),
+            counts=ids,
+            saved_state=torch.empty(0),
+            dispatch_output=src.detach().clone() + 1 if save_x else None,
+        )
 
     def backward(dy, p, u, v, counts, saved, dispatch, *args, **kwargs):
-        assert kwargs["source_replay"] and not kwargs.get("restore_replicas_in_kernel")
-        assert torch.all(dispatch == 5)
-        assert torch.equal(u, w1) and torch.equal(v, w2)
-        return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.ones_like(p),
-                               dw1=torch.ones_like(u), dw2=torch.ones_like(v))
+        # Tile reduction returns home gradients even when execution uses all physical slots.
+        assert args[-3] is mapping and args[-1] == owner.home_experts
+        assert kwargs.get("source_replay", False) == replay
+        assert kwargs.get("restore_replicas_in_kernel", False) == (not replay and not pipeline)
+        assert torch.all(dispatch == (5 if replay else 6))
+        assert torch.equal(u[:1], w1) and torch.equal(v[:1], w2)
+        return SimpleNamespace(
+            dx=dy.clone(), dtopk_weights=torch.ones_like(p), dw1=torch.ones_like(w1), dw2=torch.ones_like(w2)
+        )
 
     def run():
-        execution = prepare_execution(owner, True, mapping, w1, w2, direct_home=True,
-                                      hy4_replay=True)
+        execution = autograd.prepare_execution(owner, True, mapping, w1, w2, direct_home=replay, source_replay=replay)
         assert execution[0] is scratch[0] and execution[1] is scratch[1]
-        call = _BalancedCall(8, 0.0, "none", True, execution, direct_home=True,
-                             hy4_replay=True)
+        call = balancing._BalancedCall(8, 0.0, "none", True, execution, direct_home=replay, training=options)
         native = SimpleNamespace(forward=forward, backward=backward)
-        return BalancedBF16Function.apply(owner, native, call, ids, mapping, x, p, w1, w2, torch.empty_like(x))
+        return autograd.BalancedBF16Function.apply(owner, native, call, ids, mapping, x, p, w1, w2, torch.empty_like(x))
 
+    from replay_checks import check_training
+
+    owner.redispatch_x, owner.expert_backward_pipeline, owner.x_relay = options
     y = run()
+    check_training(y, owner)
     with torch.no_grad():
         x.zero_()
         for t in scratch:
@@ -111,6 +203,152 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch):
     loss = y.float().sum()
     loss.backward(retain_graph=True)
     loss.backward()
-    assert len(restored) == 3
+    assert len(restored) == (3 if replay else 2 if pipeline else 0)
     for tensor in (x, p, w1, w2):
         assert torch.all(tensor.grad == 2)
+
+
+def test_replay_runners_require_the_optimized_path(monkeypatch):
+    from test_balanced_mega_moe import arguments
+    from test_mega_moe import make_buffer, parse_args
+    import deep_ep_experimental.megamoe as moe
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    shape = "--hidden 1536 --ffn 1536 --seq 512 --topk 16".split()
+    options = shape + "--home 8 --replica-slots 8 --proportional --save none --expect-schedule 0".split()
+    assert not arguments(options).redispatch_x
+    options.append("--redispatch-x")
+    assert arguments(options).redispatch_x
+    with pytest.raises(SystemExit):
+        arguments(options + ["--fuse-shared-and-redispatch"])
+    command = [
+        "0,1,2,3,4,5,6,7",
+        *shape,
+        "--expert-per-rank",
+        "8",
+        "--api",
+        "balanced",
+        "--redispatch-x",
+        "--expert-backward-pipeline",
+        "--save-gmm1-output",
+        "none",
+    ]
+    args = parse_args(command + ["--skip", "performance", "--atk"])
+    assert args.atk and parse_args(command + ["--skip", "precision"]).api == "balanced"
+    monkeypatch.setattr(moe, "BalancedBF16Buffer", lambda *a, **kw: kw)
+    config = make_buffer(None, None, args, 8)
+    assert config["save_dispatched_x"] and config["udma_stages"] == 31
+    assert config["replica_slots"] == 8 and config["planner"] == "moonep_rank_proportional"
+    with pytest.raises(SystemExit):
+        parse_args(command + ["--inference"])
+    assert config["redispatch_x"] and config["expert_backward_pipeline"] and not config["x_relay"]
+    with pytest.raises(SystemExit):
+        parse_args(command + ["--x-relay"])
+    with pytest.raises(SystemExit):
+        arguments(options + ["--x-relay"])
+
+
+def test_balanced_replay_rejects_silent_fallback(monkeypatch):
+    import deep_ep_experimental.megamoe as moe
+    from perf_compare import fused_forward
+
+    monkeypatch.setattr(moe, "balanced_bf16_mega_moe", lambda *a, **kw: None)
+    x = torch.zeros((2, 4))
+    with pytest.raises(AssertionError, match="did not select"):
+        fused_forward(
+            SimpleNamespace(),
+            x,
+            None,
+            None,
+            None,
+            None,
+            8,
+            save_gmm1_output="none",
+            swiglu_limit=0,
+            api="balanced",
+            collect_counts=False,
+        )
+
+
+def test_logical_counts_include_remote_replicas(monkeypatch):
+    from replay_checks import logical_counts
+
+    buffer = SimpleNamespace(
+        rank=0,
+        world_size=2,
+        group=object(),
+        home_experts=2,
+        physical_slots=4,
+        last_counts=torch.tensor([3, 4, 5, 0], dtype=torch.int32),
+        last_plan=SimpleNamespace(mapping=torch.tensor([[0, 1, 3, -1], [2, 3, 0, -1]])),
+    )
+
+    def reduce(totals, group):
+        assert group is buffer.group and totals.tolist() == [3, 4, 0, 5]
+        totals.add_(torch.tensor([7, 0, 2, 3]))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    assert logical_counts(buffer).tolist() == [10, 4]
+    buffer.last_counts[3] = 1
+    with pytest.raises(AssertionError, match="unmapped"):
+        logical_counts(buffer)
+
+
+def test_feature_settings_keep_legacy_redispatch(monkeypatch):
+    import deep_ep_experimental.megamoe as moe
+    from test_balanced_mega_moe import arguments, run_path
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    options = (
+        "--seq 512 --hidden 1536 --ffn 1536 --topk 16 --home 8 --replica-slots 8 "
+        "--proportional --save none --expect-schedule 0 --ranks-per-node 4"
+    ).split()
+    group = SimpleNamespace(size=lambda: 8)
+
+    class Stop(Exception):
+        pass
+
+    def capture(group, **kw):
+        assert kw["planner"] == "moonep_rank_proportional"
+        assert kw["save_dispatched_x"] == bool(flags)
+        for key in ("redispatch_x", "expert_backward_pipeline", "x_relay"):
+            assert kw.get(key, False) == ("--" + key.replace("_", "-") in flags)
+        raise Stop
+
+    monkeypatch.setattr(moe, "BalancedBF16Buffer", capture)
+    for flags in ([], ["--redispatch-x"], ["--expert-backward-pipeline"], ["--x-relay"]):
+        with pytest.raises(Stop):
+            run_path(torch, group, arguments(options + flags), True, {}, (), None)
+
+
+def test_native_plan_receives_each_buffers_options(monkeypatch):
+    import itertools
+    from unittest.mock import Mock
+
+    bf16 = import_module("deep_ep_experimental.megamoe._bf16")
+    constructor = Mock()
+    native = SimpleNamespace(BF16Plan=constructor, megamoe_workspace_address=lambda _: 4096)
+    monkeypatch.setattr(balancing.api, "_extension", lambda: native)
+    monkeypatch.setattr(bf16, "require_native", lambda _: native)
+    b = SimpleNamespace(
+        hidden=1536,
+        intermediate_hidden=1536,
+        num_topk=16,
+        num_experts=128,
+        topk_weights=torch.empty(0),
+        x=torch.empty(8, 1536),
+        need_grad=True,
+        max_recv_tokens=1024,
+        ranks_per_node=4,
+        group=SimpleNamespace(size=lambda: 8),
+        _runtime=SimpleNamespace(native=SimpleNamespace(capacity=1 << 28), rank=0, world_size=8),
+        _plan_key=None,
+        _udma_stages=31,
+        _udma_qps=8,
+    )
+    for index, flags in enumerate(itertools.product((False, True), repeat=3), 1):
+        b._training_options = balancing.api._TrainingOptions(*flags)
+        for _ in range(2):
+            bf16.prepare_plan(b, 8, 0.0, "none")
+        assert constructor.call_count == index
+        assert constructor.call_args.kwargs == dict(udma_stages=31, udma_qps=8, **b._training_options.native_kwargs())

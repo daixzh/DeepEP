@@ -321,6 +321,13 @@ def fused_forward(op, x, ids, weights, w1, w2, capacity, *, save_gmm1_output, sw
     op.gmm1_save_type = save_gmm1_output
     op.max_recv_tokens = capacity
     y = torch.empty_like(x, requires_grad=False)
+    if api == "balanced":
+        from deep_ep_experimental.megamoe import balanced_bf16_mega_moe
+        from replay_checks import check_training, logical_counts
+
+        balanced_bf16_mega_moe(y, w1, w2, op, activation_clamp=swiglu_limit)
+        check_training(y, op)
+        return y, logical_counts(op) if collect_counts else None
     counts = torch.zeros(w1.shape[0], dtype=torch.int32, device=x.device) if collect_counts else None
     bf16_mega_moe(y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation_clamp=swiglu_limit)
     return y, counts

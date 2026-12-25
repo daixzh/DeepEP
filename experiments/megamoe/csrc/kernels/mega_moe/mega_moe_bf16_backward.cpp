@@ -73,13 +73,13 @@ __mix__(1, 2) __global__ __aicore__
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
-            if (!op.Hy4Pipe()) op.FetchReplay();
+            if (!op.UseSourceReplay()) op.FetchReplay();
         }
         // HY4 fetches X and dY together in Process. Its per-expert counters
         // replace the whole-replay fence before GMM1 recomputation.
-        if (!op.Hy4Pipe()) MegaMoeSharedBF16::Fence();
+        if (!op.UseSourceReplay()) MegaMoeSharedBF16::Fence();
     }
-    op.Process(op.Hy4Pipe() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess,
+    op.Process(op.UseSourceReplay() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess,
                w2PreRestored, w1PreRestored, deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);

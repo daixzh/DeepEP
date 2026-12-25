@@ -5,8 +5,6 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-[HY4-Flash BF16 融合训练优化、配置与验证](docs/hy4-flash-bf16.md)
-
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
@@ -19,6 +17,8 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
 首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
 [负载均衡说明](docs/balancing.md)。当前提交的 CPU 验证不代表已经通过 CANN 原生编译或 NPU 验收。
+
+在线比例规划和模式 0 支持独立设置 `redispatch_x`、`expert_backward_pipeline` 和 `x_relay`。参见 [BF16 训练配置与验证](docs/hy4-flash-bf16.md)。
 
 ## BF16 快速迭代
 

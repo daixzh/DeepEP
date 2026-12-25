@@ -23,6 +23,19 @@ static void CheckLayout(uint32_t world, uint32_t width, uint32_t rows, uint32_t 
     for (uint32_t weightBytes : {2U, 4U}) {
         const PeerPayloadLayout original(counts.payloadOffset, rows, hidden, 16, weightBytes);
         assert(original.routeIndexOffset == counts.payloadOffset + plane);
+        // Direct dispatch needs no proxy even with a known multi-node topology.
+        // Conversely, a forward-only relay must not allocate the backward dY plane.
+        for (bool replay : {false, true}) {
+            const PeerPayloadLayout selected(counts.payloadOffset, rows, hidden, 16, weightBytes, replay);
+            assert(selected.totalBytes == original.totalBytes + (replay ? plane : 0));
+            for (bool relay : {false, true}) {
+                const Hy4Training::Window reserved(selected.totalBytes, world, relay ? width : 0, plane);
+                const bool enabled = relay && width && width < world;
+                const auto offset = enabled ? AlignUp(selected.totalBytes, kAlignment512) : 0;
+                assert(reserved.relayBase == offset);
+                assert(reserved.totalBytes == (enabled ? offset + world / width * plane : selected.totalBytes));
+            }
+        }
         const PeerPayloadLayout payload(counts.payloadOffset, rows, hidden, 16, weightBytes, true);
         assert(payload.totalBytes == original.totalBytes + plane);
         assert(payload.routeIndexOffset >= counts.payloadOffset + 2 * plane);

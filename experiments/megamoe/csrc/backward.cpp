@@ -122,6 +122,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                                    c10_npu::getCurrentNPUStream());
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16RedispatchX) ||
+                    (sourceReplay && compactReplicaWeights && shared.empty() && !restoreReplicasInKernel),
+                "source replay requires source X and preloaded compact weights");
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) ||
+                    (!restoreReplicasInKernel && shared.empty() && weightLayout.transW),
+                "expert backward pipeline requires canonical weights restored before backward");
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
     tiling.shared = local.args;

@@ -1,99 +1,77 @@
-# HY4-Flash 多规模 EP 的 BF16 融合算子
+# BF16 在线负载均衡训练
 
-HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/DeepEP/commit/ba28c4ac614363f31e194355ed63b5fae12f34a6)，现已适配 [feature/megamoe-flexbal 的 c5acb90](https://github.com/wanhaozhang/DeepEP/commit/c5acb903ce9772ae3e2df433c47628f0e1dd8c93)。优化基于 HY4-Flash 历史最快组 `coal0`。改动范围限于算子库及其 Python 训练接口。
+[BalancedBF16Buffer](../python/deep_ep_experimental/megamoe/balancing.py) 支持独立配置源输入回放、逐专家反向流水和跨节点 X 中转。三个选项可按缓冲区组合使用，EP 组内所有 rank 必须传入一致的配置。需要更换策略时，先完成所有待执行的反向，再按相同顺序销毁并重新创建缓冲区。
 
-## 保留的优化
+## 配置
 
-| 环节 | 实现 |
-|---|---|
-| 专家权重 | 直接读取 Home 权重。副本使用跨层复用的紧凑缓冲，在前向和反向各按映射恢复。跨前反向保留的私有副本权重为 0 对，物理副本槽仍可用。 |
-| 低显存回放 | 每层只快照分发前的源 X，8192 行时每卡 24 MiB。反向给 X 和 dY 分配独立区域，合并跨卡同步。 |
-| 反向流水 | 按专家的 dZ 就绪状态推进 dX，SwiGLU 反向按行均分、每块 14 行。根据实际行数和矩阵分块均衡 dW1、dW2。 |
-| UDMA 传输 | 批量提交读请求，每批最多 32 条。连续行合并传输，分别保证 X 和路由权重的完成顺序。 |
-| 跨机中转 | 只中转 X。每个源 rank 将 X 分段发送至每个远端节点上相同本地序号的固定代理。目的卡在节点内合并连续行请求。dY 维持直传。 |
+下表适用于不融合共享专家的在线比例规划训练。
 
-## 与已有优化的关系
+| 构造参数 | 默认行为 | 开启后的行为 |
+| --- | --- | --- |
+| `redispatch_x` | 关闭 | 保存分发前的 X，反向重新分发。直接读取 Home 权重，前反向按需恢复紧凑副本，使用独立的 X 和 dY 区域 |
+| `expert_backward_pipeline` | 关闭 | 均衡 SwiGLU 反向行数。在有副本梯度映射且满足内核条件时，按专家 dZ 就绪顺序推进 dX，并按实际行数和矩阵分块调度 dW |
+| `x_relay` | 关闭 | 将 X 分段发给各远端节点的代理，再由目的卡在节点内合并连续行读取。仅当反向也重分发 X 时才中转反向 X。dY 保持直传 |
 
-| 已有实现 | HY4 如何复用和扩展 |
-|---|---|
-| [#10](https://github.com/wanhaozhang/DeepEP/pull/10) 的 BF16 通信 | 沿用前向 Combine 模板和 UDMA 批量读接口。通用反向使用 8 条描述符一批，HY4 专用路径使用 32 条和独立的临时缓冲，连续行整段传输。 |
-| #10 的 X 与路由权重联合读取 | 保留 K3 短段配对条件。HY4 同一对端共用完成边界，代理转发 X 时再单独等待原卡权重。代理恰为本卡时走本地读。 |
-| #10 的 K3 SiTU、分段 dY 和 dX 延迟等待 | 保持上游启用条件。HY4 采用 SwiGLU，在每个专家的 dZ 就绪后启动 dX，复用上游的梯度计算和归并实现。 |
-| #10 的 EP128、[#13](https://github.com/wanhaozhang/DeepEP/pull/13) 的 EP16 | 沿用在线比例规划与参数检查。低显存回放与反向流水独立于跨机中转。 |
-| BF16 入口拆分和专家行数扫描 | 在独立的 `mega_moe_bf16_backward.cpp` 中接入回放。dX 和 dW 按物理槽顺序扫描时复用 `NextPhysicalRows`，无需重复从首个专家累加行数。 |
+`redispatch_x` 省略或为 `None` 时沿用已有语义。使用 `fuse_shared_and_redispatch=True` 时，默认重分发共享专家输入，显式传 `False` 可以关闭。该路径仍使用原有共享专家实现，不使用这里的独立 X 和 dY 区域，也不与另两个选项组合。
 
-## 启用条件
+### 构建与约束
 
-使用 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0` 和 `DEEPEP_MEGAMOE_UDMA=ON` 重新编译 Host 和 Device。所有 rank 加载同版 Python 和动态库，在初始化进程前统一设置以下开关。
+按 [MegaMoE 构建说明](../README.md) 构建，使用以下值覆盖示例中的同名选项。所有 rank 使用同一版 Python、Host 和 Device 代码。
 
 ```bash
-export HY4_P0_RELAY=x
+export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0
+export DEEPEP_MEGAMOE_UDMA=ON
 ```
 
-该开关在单机和多机上统一启用回放与反向优化。设为 `off` 或取消设置时，沿用上游的传输、执行权重与反向调度。不要在同一进程中途切换开关。新增字段改变了 tiling 布局，Host 与 Device 必须同时更新。
+开启表中任意选项时，需满足以下条件。
 
-使用自然路由，调用 `BalancedBF16Buffer` 时不传固定 plan 或远端 Home 权重。沿用 `moonep_rank_proportional` 的 EP8、16、32、64、128 支持范围。每卡 Home 专家与副本槽一一对应，每类最多 32 个，全组最多 2048 个物理槽。每次按实际槽数调度 dW。逐专家 dX 要求该次路由有副本并使用 tile 梯度归并。
+- 使用 `planner="moonep_rank_proportional"` 在线规划、BF16 SwiGLU、32 个 AIC 组、`hidden=intermediate_hidden=1536`、`num_topk=16`。
+- 支持 EP8、16、32、64、128。每卡 Home 专家与副本槽数量相等，每类 1 至 32 个，全组物理槽不超过 2048。
+- 使用 `gmm1_save_type="none"`、`gradient_return="tile"`。省略 `udma_stages` 时采用全部五个阶段，显式设置时须为 31。关闭副本权重 UDMA、VMM 和共享专家融合，不传固定计划或远端 Home 权重。
+- 开启回放或逐专家反向流水时，由调用流在反向前恢复副本权重，自动关闭核内恢复。开启回放时不要设置外部 `dispatch_rebuilder`。
+- 中转要求 EP 跨至少两个节点，同节点 rank 连续，`ranks_per_node` 须为正且整除 EP。每个源 rank 在远端节点选择本地序号相同的代理。单机保持 `x_relay=False`。
 
-| EP | 逻辑专家示例 | 每卡 Home + 副本槽 | 每卡额外对称窗口 |
-|---|---:|---:|---:|
-| 8 | 64 | 8 + 8 | 24 MiB |
-| 16 | 512 | 32 + 32 | 72 MiB |
-| 32 | 512 | 16 + 16 | 120 MiB |
-| 64 | 512 | 8 + 8 | 216 MiB |
-| 128 | 512 | 4 + 4 | 408 MiB |
+### 调用示例
 
-表中按每节点 8 个连续 rank、每卡最大 8192 行计算，仅含本地 dY 和代理 X。单机或 `ranks_per_node=0` 时直传 X，省去代理槽和中转同步。多机按实际 `ranks_per_node` 计算节点数，每节点预留一个 X 槽。容量按最大行数预留，调用按实际行数寻址。使用原生 `bf16_buffer_size` 时须与 `BF16Plan` 传入相同的 `ranks_per_node`，Python 接口自动传递。
+以下示例假设每节点 8 个连续 rank、每卡 8 个 Home 专家。由调用方传入已初始化的 EP 组和足以覆盖实际路由的接收容量。
 
-保留 HY4 的形状和硬件条件，要求 32 个 AIC 组、hidden 与 intermediate_hidden 均为 1536、TopK 16、SwiGLU。其余启用条件见下表。
+```python
+from deep_ep_experimental.megamoe import BalancedBF16Buffer
 
-| 参数 | EP64 历史最快组 |
-|---|---|
-| 逻辑专家 / 每卡 Home / 每卡副本槽 / TopK | 512 / 8 / 8 / 16 |
-| 输入行数 / hidden / intermediate_hidden | 8192 / 1536 / 1536 |
-| planner | `moonep_rank_proportional` |
-| gmm1_save_type / gradient_return | `none` / `tile` |
-| num_max_tokens_per_rank / max_recv_tokens | 8192 / 151552 |
-| udma_stages / replica_weight_udma | 31 / False |
-| save_dispatched_x / fuse_shared_and_redispatch | True / False |
-
-## 训练精度
-
-DeepEP 负责 BF16 路由专家计算。FSDPTurbo 独立控制 Attention 线性层的量化。下列片段摘自历史训练配置，省略了无关字段。
-
-```yaml
-distributed:
-  ep_plan:
-    dispatcher: mega_moe
-    mega_moe_precision: bf16
-quantization:
-  quantization_plan:
-    quant_recipe: mxfp8
-    quant_format: E4M3
-    block_size: 32
-    converters: [quantize.linear.mx]
-    quant_gmm: false
-    quant_apply_modules: ["model.language_model.layers.{0-41}"]
-    enable_fsdp_low_precision_all_gather: false
-    extra_args:
-      weight_layout: out_first
-      linear_apply_modules:
-        - model.language_model.layers.{0-41}.self_attn.gate_proj
-        - model.language_model.layers.{0-41}.self_attn.o_proj
+def make_buffer(group, max_recv_tokens):
+    return BalancedBF16Buffer(
+        group, num_experts=group.size() * 8, num_max_tokens_per_rank=8192,
+        num_topk=16, hidden=1536, intermediate_hidden=1536,
+        replica_slots=8, max_recv_tokens=max_recv_tokens, ranks_per_node=8,
+        planner="moonep_rank_proportional", gmm1_save_type="none",
+        redispatch_x=True, expert_backward_pipeline=True, x_relay=group.size() > 8,
+    )
 ```
 
-MXFP8 仅选择第 0 至 41 层自注意力中的两个线性投影。该配置未开启专家 GMM 量化。若要关闭这两处投影的 MXFP8，在训练 YAML 中删除上述 `quantization` 段即可，无需切换或重编算子。关闭后需重新建立性能基线。
+## 通信窗口与激活显存
 
-## 历史性能与验证范围
+每份 BF16 输入按行数 × hidden × 2 字节计算。源输入快照按本次调用的实际行数逐层保存。额外对称窗口按每卡最大行数预留，在同一缓冲区的调用间复用。
 
-原 EP64 实验采用随机初始化、MBS 2、GA 8、序列长度 4096 和上述精度。每组单次运行 7 步，取 rank 0 第 3–4 步均值。融合直传对照为 31.694 秒/步，`coal0` 为 **28.330 秒/步**，耗时下降 **10.62%**。后者全卡间隔采样的最高进程显存为 90.425 GiB，分配重试为 0。两组均已启用逐专家流水、SwiGLU 和 dW 均衡。该降幅反映固定中转、二跳合并和取消私有副本权重保留的组合效果。
+| 回放 | 中转 | 增加的对称窗口 | 每卡 8192 行、hidden 1536、8 节点 |
+| --- | --- | --- | ---: |
+| 关 | 关 | 无 | 0 MiB |
+| 开 | 关 | 一份 dY | 24 MiB |
+| 关 | 开 | 每节点一份 X | 192 MiB |
+| 开 | 开 | 一份 dY 和每节点一份 X | 216 MiB |
 
-以上数据来自精简和合并前的实验版本。合并后仍需在 Ascend 上验证多卡梯度、同步及整网性能。以下 CPU 测试在仓库根目录运行，覆盖路径选择、输入快照、权重复用、代理寻址、中转顺序、合并请求与缓冲布局。C++ 测试需要 POSIX 环境并开启断言。
+数值为窗口布局增量，不含对齐、逐层快照、工作区及其他分配。逐专家反向流水本身不新增对称窗口。直接使用原生接口时，`bf16_buffer_size` 和 `BF16Plan` 的三个开关及 `ranks_per_node` 必须一致，Python 接口会自动传递。
+
+## 验证
+
+### CPU 测试
+
+以下命令从仓库根目录执行，用于检查路径选择、输入保存、权重复用、代理寻址和缓冲布局。C++ 测试需要 POSIX 环境并开启断言。
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/experiments/megamoe/python${PYTHONPATH:+:$PYTHONPATH}"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 tests=experiments/megamoe/tests/bf16
-python -m pytest -q "$tests"/test_{balanced_public_api,balancing_plan,balancing_semantics,large_ep_rank_plan,hy4_replay}.py
+python -m pytest -q "$tests"/test_{balanced_public_api,balancing_plan,balancing_semantics,large_ep_rank_plan,hy4_replay,reference_contract}.py
 
 src=experiments/megamoe/csrc
 out=$(mktemp -d)
@@ -102,3 +80,35 @@ for case in relay layout; do
         "$tests/hy4_${case}_test.cpp" -o "$out/$case" && "$out/$case" || exit 1
 done
 ```
+
+### 设备验收
+
+在已安装匹配 wheel 的独立环境中从仓库根目录运行，避免沿用 CPU 测试的 `PYTHONPATH`。以下示例使用单机 EP8、64 个逻辑专家。请将设备列表和端口改为可用值。
+
+```bash
+tests=experiments/megamoe/tests/bf16
+devices=0,1,2,3,4,5,6,7
+shape=(--seq 512 --hidden 1536 --ffn 1536 --topk 16)
+case_args=("$devices" "${shape[@]}" --api balanced --redispatch-x --expert-backward-pipeline --expert-per-rank 8
+           --save-gmm1-output none --routing-mode imbalanced)
+
+# ATK 精度验收，需要安装 ATK 依赖
+python "$tests/test_mega_moe.py" "${case_args[@]}" --atk --skip performance --atk-ratios 5 1.5 1.5
+
+# 独立性能验收
+python "$tests/test_mega_moe.py" "${case_args[@]}" --skip precision --warmup 2 --loops 10
+
+# 均衡接口对照，覆盖均匀、倾斜和多微步逆序反向
+ASCEND_RT_VISIBLE_DEVICES="$devices" DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29863 \
+  torchrun --standalone --nproc-per-node=8 "$tests/test_balanced_mega_moe.py" \
+  "${shape[@]}" --proportional --home 8 --replica-slots 8 --save none \
+  --expect-schedule 0 --redispatch-x --expert-backward-pipeline --ranks-per-node 8
+```
+
+标准入口用 `--api balanced` 选择在线比例规划。省略三个功能参数即可测量同配置的均衡对照组。用 `--redispatch-x`、`--expert-backward-pipeline`、`--x-relay` 逐项启用，测试跨节点中转时需在多节点上使用 torchrun 和各节点的本地设备列表。默认 `--api functional` 和既有 suite 仍调用普通 BF16 接口。
+
+精度验收检查输出、输入梯度、路由权重梯度、两组专家权重梯度及专家计数。测试在计时窗口外将各卡实际物理槽计数归并到逻辑专家。性能验收沿用前向、反向及完整调用三个 Event 区间。
+
+均衡接口测试启用上述选项后，以保存分发结果的普通 BF16 为对照，核对物理槽计数、数值和多微步逆序反向。不传选项时保留原有外部重分发测试。
+
+两个测试入口均检查实际 autograd 调用的配置。该检查无法证明设备执行了某个内核分支。逐专家调度需要带副本映射的倾斜路由，跨节点中转需在真实多机拓扑上另行验证。

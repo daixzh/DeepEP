@@ -831,8 +831,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
 
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->hy4RelayBase && subBlockIdx_ == 1) {
-            const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
+        if (params_.tilingData->xRelayBase && subBlockIdx_ == 1) {
+            const auto relay = Hy4Relay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
                                                    params_.tilingData->dispatchRanksPerNode);
             Hy4Relay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
             Hy4Relay::Post(relay, io, rankId_, blockIdx_, blockNum_, m_, k_ * 2U);
@@ -879,14 +879,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->hy4RelayBase) {
+        if (params_.tilingData->xRelayBase) {
             // Local X was published by both AIV lanes. No peer may consume
             // the proxy slots until every PUT has retired.
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
             DataSyncBarrier<MemDsbT::DDR>();
             if (subBlockIdx_ == 1) {
-                const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
+                const auto relay = Hy4Relay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
                                                        params_.tilingData->dispatchRanksPerNode);
                 Hy4Relay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
                 Hy4Relay::Drain(relay, io);
@@ -938,7 +938,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     LocalTensor<bfloat16_t> x0{TPosition::VECIN, dispatchBase, copyElements};
     LocalTensor<bfloat16_t> x1{TPosition::VECIN, dispatchBase + copyElements * 2U, copyElements};
     GlobalTensor<bfloat16_t> sourceX, targetX, savedX;
-    const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
+    const auto relay = Hy4Relay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
                                            params_.tilingData->dispatchRanksPerNode);
     const bool via = relay.Remote(source);
     const uint32_t inputPeer = via ? relay.Proxy(source) : source;
@@ -967,11 +967,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, inputOffset);
         const auto qp = ForwardQueue();
         // Native paired reads share one completion and stay within the X request limit.
-        // HY4 batches X separately and drains the weight peer too when X comes from a proxy.
+        // Batched dispatch submits X separately and drains the weight peer too when X comes from a proxy.
         const auto& tiling = *params_.tilingData;
-        const bool hy4 = tiling.hy4Replay != 0;
+        const bool batchReads = via || (tiling.bf16Switches & kMegaMoeBf16RedispatchX);
         const bool paired = waveWeights_ &&
-                            (hy4 ? rows != 0U
+                            (batchReads ? rows != 0U
                                  : Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
                                        (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling)));
         if (paired) {
@@ -979,7 +979,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
                                                        nullptr, rows * sizeof(TopkWeightT), source, qp);
         }
-        if (hy4) {
+        if (batchReads) {
             const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
             auto* work = reinterpret_cast<__ubuf__ uint8_t*>(x0.GetPhyAddr());
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
@@ -1016,7 +1016,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     constexpr uint32_t tileBase=32U*1024U;
     static_assert(MegaMoeReplicaForward::CopyUbBase(1536U)+
         2U*MegaMoeReplicaForward::kCopyElements<=tileBase);
-    if (params_.tilingData->hy4Replay && !params_.workspaceInfo.ptrA &&
+    if ((params_.tilingData->bf16Switches & kMegaMoeBf16RedispatchX) && !params_.workspaceInfo.ptrA &&
         tileBase + 16U*2U*3072U <= MetadataUbBase(worldSize_,expertPerRank_)) {
         int32_t ping=0;
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);

@@ -121,7 +121,12 @@ def parse_args(argv=None):
         help="Default: BF16-rounded for BF16, full precision for FP32; rounded FP32 equals BF16 p.float()",
     )
     parser.add_argument("--expert-per-rank", type=int, default=2)
-    parser.add_argument("--api", choices=("functional",), default="functional", help="Unified in-place BF16 API")
+    parser.add_argument(
+        "--api",
+        choices=("functional", "balanced"),
+        default="functional",
+        help="Use ordinary BF16 or online proportional BF16 training",
+    )
     parser.add_argument(
         "--routed-scaling-factor",
         type=float,
@@ -188,7 +193,12 @@ def parse_args(argv=None):
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--shmem-ip-port", default="tcp://127.0.0.1:29862")
     parser.add_argument("--output", type=Path, default=None, help="New report directory")
+    from replay_checks import add_training_options, require_training_config, training_options
+
+    add_training_options(parser)
     args = parser.parse_args(argv)
+    if any(training_options(args).values()) and args.api != "balanced":
+        parser.error("training options require --api balanced")
     if args.bitwise_bigop and args.skip == "precision":
         parser.error("--bitwise-bigop requires a precision run")
     compare = args.compare_forward or args.compare_backward
@@ -213,6 +223,11 @@ def parse_args(argv=None):
             parser.error("gmm-n must be positive and divisible by 512")
         args.ffn = args.gmm_n // 2
     del args.gmm_n
+    if args.api == "balanced":
+        if args.suite or args.inference or args.compare_forward or args.compare_backward or args.timer:
+            parser.error("balanced supports single BF16 training cases without timer or MC comparison")
+        if args.swiglu_limit < 0:
+            parser.error("balanced requires a nonnegative SwiGLU limit")
     if args.topk_weight_values is None:
         args.topk_weight_values = "bf16-rounded" if args.topk_weight_dtype == "bf16" else "full-precision"
     if args.topk_weight_dtype == "bf16" and args.topk_weight_values != "bf16-rounded":
@@ -270,6 +285,8 @@ def parse_args(argv=None):
         parse_devices(inherited) if inherited else list(range(int(os.environ.get("LOCAL_WORLD_SIZE", "2"))))
     )
     world = int(os.environ.get("WORLD_SIZE", str(len(args.devices))))
+    if args.api == "balanced":
+        require_training_config(parser, args, args.save_gmm1_output, world, len(args.devices))
     if compare and world > 8:
         parser.error("DeepEP MC supports at most 8 ranks")
     if not 2 <= world <= 1024 or not 1 <= args.seq <= 65536 or not 1 <= args.expert_per_rank <= 32:
@@ -994,6 +1011,27 @@ def apply_data_profile(inputs, args, token_start=0):
 
 
 def make_buffer(operator_type, group, args, world):
+    if args.api == "balanced":
+        from deep_ep_experimental.megamoe import BalancedBF16Buffer
+        from replay_checks import training_options
+
+        return BalancedBF16Buffer(
+            group,
+            world * args.expert_per_rank,
+            args.seq,
+            args.topk,
+            args.hidden,
+            args.ffn,
+            replica_slots=args.expert_per_rank,
+            planner="moonep_rank_proportional",
+            gmm1_save_type=args.save_gmm1_output,
+            save_dispatched_x=True,
+            udma_stages=31,
+            **training_options(args),
+            ranks_per_node=len(args.devices),
+            max_recv_tokens=args.seq * args.topk * world,
+            timeout=args.timeout,
+        )
     return operator_type(
         group,
         args.expert_per_rank * world,
@@ -1122,7 +1160,10 @@ def execute_case(local_rank, args, rank, world, op, phase_seconds, execution_mod
             flush=True,
         )
     expected = inputs["all_counts"][rank * args.expert_per_rank : (rank + 1) * args.expert_per_rank]
-    capacity = op.max_recv_tokens if args.inference else math.ceil(max(routing["received_rows_per_rank"]) / 128) * 128
+    # A balanced call receives physical slots, not the logical owner load.
+    capacity = op.max_recv_tokens
+    if not args.inference and args.api != "balanced":
+        capacity = math.ceil(max(routing["received_rows_per_rank"]) / 128) * 128
     raw_baseline = mixed_baseline = truth = None
     trace = {} if args.diagnose_mxfp8 else None
     mode = "none" if args.inference else args.save_gmm1_output
@@ -1196,6 +1237,17 @@ def execute_case(local_rank, args, rank, world, op, phase_seconds, execution_mod
             "bigop_version": BIGOP_REFERENCE_VERSION,
         },
     }
+    if args.api == "balanced":
+        from replay_checks import training_options
+
+        report["balanced_training"] = {
+            **training_options(op),
+            "verified": True,
+            "planner": op.planner,
+            "replicas": not op.last_plan.is_identity,
+            "ranks_per_node": len(args.devices),
+            "counts": "physical_slots_reduced_by_logical_expert",
+        }
     if args.tensor_hashes:
         report["input_sha256"] = {key: tensor_hash(t) for key, t in zip(("x", "ids", "p", "w1", "w2", "dy"), tensors)}
         report["output_sha256"] = {key: tensor_hash(t) for key, t in values.items()}

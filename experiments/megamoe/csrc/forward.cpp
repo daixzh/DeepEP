@@ -258,6 +258,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         at::assert_no_overlap(out, *replicaDescriptor);
     }
 
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16RedispatchX) ||
+                    (!saveDispatchedX && compactReplicaWeights && shared.empty()),
+                "source replay requires compact preloaded weights without a saved dispatch or shared expert");
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
