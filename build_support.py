@@ -97,8 +97,18 @@ class CheckedInstallLib(install_lib):
         # install_lib recursively copies staging, including stale native files
         # that build_py does not know about. Check even with bdist_wheel --skip-build.
         component_enabled = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
+        megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
+        mode = megamoe_build_mode(os.environ, megamoe)
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
+            # Explicit --build-lib paths may override VariantBuild's isolation.
+            identity = root / "deep_ep/_build_info.json"
+            if identity.is_file():
+                staged = json.loads(identity.read_text(encoding="utf-8")).get("megamoe", {})
+                if staged.get("enabled", False) != megamoe or staged.get("build_mode", "full") != mode:
+                    raise RuntimeError(f"Stale MegaMoE wheel staging at {root}. Use a separate --build-lib per mode.")
+            elif any((root / "deep_ep_experimental/megamoe").glob("*.so")):
+                raise RuntimeError(f"MegaMoE wheel staging at {root} lacks _build_info.json")
             # Renamed internal implementations must not survive in a reused
             # wheel staging directory alongside the canonical topology packages.
             for old in ("backends/clos", "backends/pod", "_clos_adapter.py", "_card_adapter.py"):
@@ -176,7 +186,9 @@ def source_fingerprint():
 
 
 def checked_run(argv, **kwargs):
-    subprocess.run([str(arg) for arg in argv], check=True, timeout=1800, **kwargs)
+    # A single FlexBal backward entry can take over 30 min on a cold cache.
+    device_build = "--build" in argv and os.environ.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    subprocess.run([str(arg) for arg in argv], check=True, timeout=7200 if device_build else 1800, **kwargs)
 
 
 def shmem_metadata_mode(root):
@@ -272,6 +284,9 @@ def validate_shmem_sdk(root, expected, *, require_release_patch=False):
 def build_cache_key(configuration):
     """Keep object files across source edits; isolate incompatible toolchains."""
     identity = {key: value for key, value in configuration.items() if key not in {"source_sha256", "source_version"}}
+    # The original full build has no mode field. Keep its existing CMake tree reusable.
+    if identity.get("megamoe", {}).get("build_mode") == "full":
+        identity["megamoe"] = {k: v for k, v in identity["megamoe"].items() if k != "build_mode"}
     identity["source_root"] = str(ROOT.resolve())
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -304,6 +319,16 @@ def find_host_compiler(env):
     raise RuntimeError(f"{prefix}. Set CXX to a C++17 compiler executable. Tried: " + "; ".join(failures))
 
 
+def megamoe_build_mode(env, enabled):
+    mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full")
+    choices = ("full", "train", "w8a8_train", "bf16_train", "flexbal_train", "flexbal_dev")
+    if mode not in choices:
+        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be one of " + ", ".join(choices))
+    if not enabled and mode != "full":
+        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE for training requires DEEPEP_BUILD_MEGAMOE=ON")
+    return mode
+
+
 def build_configuration(environment=None):
     env = os.environ if environment is None else environment
     if platform.system() != "Linux":
@@ -315,12 +340,15 @@ def build_configuration(environment=None):
     if megamoe not in {"ON", "OFF"} or timer not in {"ON", "OFF"}:
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
     megamoe_enabled = megamoe == "ON"
+    build_mode = megamoe_build_mode(env, megamoe_enabled)
+    if build_mode in ("flexbal_train", "flexbal_dev") and not enabled("DEEPEP_MEGAMOE_UDMA", env):
+        raise RuntimeError(f"{build_mode} requires DEEPEP_MEGAMOE_UDMA=ON")
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
-    mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full") if megamoe_enabled else "full"
-    if mode not in ("full", "bf16_train"):
-        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be full or bf16_train")
+    timer_detail = env.get("DEEPEP_MEGAMOE_TIMER_DETAIL", "OFF")
+    if timer_detail not in {"ON", "OFF"} or (timer_detail == "ON" and timer != "ON"):
+        raise RuntimeError("DEEPEP_MEGAMOE_TIMER_DETAIL requires MegaMoE TIMER=ON")
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
@@ -402,9 +430,9 @@ def build_configuration(environment=None):
     result["compiler_path"] = compiler
     result["megamoe"] = {
         "enabled": megamoe_enabled,
-        "build_mode": mode,
+        "build_mode": build_mode,
         "timer": timer == "ON",
-        "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
+        "timer_detail": timer_detail == "ON",
         "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
@@ -422,6 +450,7 @@ def build_configuration(environment=None):
 
         result["CATLASS_ROOT"] = str(catlass.resolve())
         result["megamoe"].update(torch=torch.__version__, torch_npu=torch_npu.__version__, catlass=revision)
+        result["megamoe"]["udma"] = enabled("DEEPEP_MEGAMOE_UDMA", env)
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -486,12 +515,14 @@ def build_configuration(environment=None):
 
 class VariantBuild(ConfiguredBuild):
     def finalize_options(self):
-        # Keep the core, MegaMoE and Timer builds in separate staging directories.
+        # Keep wheel staging separate too. Setuptools can otherwise reuse installed
+        # libraries from a previous variant when switching back to a cached build.
         megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
         timer = os.environ.get("DEEPEP_MEGAMOE_TIMER", "OFF") == "ON"
         variant = "megamoe-timer" if megamoe and timer else ("megamoe" if megamoe else "core")
-        if megamoe and os.environ.get("DEEPEP_MEGAMOE_BUILD_MODE") == "bf16_train":
-            variant += "-bf16-train"
+        mode = megamoe_build_mode(os.environ, megamoe)
+        if mode != "full":
+            variant += "-" + mode
         self.build_base = str(Path(self.build_base) / variant)
         super().finalize_options()
 
@@ -595,14 +626,15 @@ class CMakeBuild(build_ext):
             f"-DASCEND_HOME_PATH={configuration['ASCEND_HOME_PATH']}",
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
-            f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_BUILD_MODE={megamoe.get('build_mode', 'full')}",
-            f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
+            f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '0')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]
+        arguments.append(f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}")
+        arguments.append(f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}")
         if ep_gmm_fused:
             arguments.extend(
                 [

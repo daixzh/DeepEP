@@ -409,7 +409,7 @@ def test_zero_copy_requires_tile_return_and_in_kernel_restore(monkeypatch, gradi
 
     monkeypatch.setattr(balance, "collective_check", check)
     group = StoreGroup(None, 0, 8, prefix="test")
-    with pytest.raises(ValueError, match="requires gradient_return='tile' and in_kernel_backward_restore=True"):
+    with pytest.raises(ValueError, match="SymmetricWeightArena"):
         balance.BalancedBF16Buffer(
             group, 64, 3, 2, 256, 256, replica_slots=8, max_recv_tokens=12,
             zero_copy_home_weights=True, external_vmm_buffers=(object(),),

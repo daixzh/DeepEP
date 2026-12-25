@@ -46,6 +46,19 @@ def _host_boot_id():
         return ""
 
 
+def _physical_device_id(logical_device: int, visible_devices: str) -> int:
+    """Resolve a local ordinal when launchers expose different devices to each rank."""
+    if not visible_devices:
+        return logical_device
+    try:
+        devices = [int(item.strip()) for item in visible_devices.split(",")]
+    except ValueError:
+        return -1
+    if min(devices) < 0 or len(set(devices)) != len(devices) or not 0 <= logical_device < len(devices):
+        return -1
+    return devices[logical_device]
+
+
 def rank_and_world(group, rank=None, world_size=None):
     """Resolve an explicit SHMEM identity or an existing framework group."""
     if group is None:
@@ -72,6 +85,8 @@ class Runtime:
     _megamoe_train = False
     _megamoe_udma_qps = 0
     _megamoe_udma_port_weighted_qps = False
+    _use_caller_stream = False
+    _weight_arena = None
 
     def __init__(
         self,
@@ -86,7 +101,6 @@ class Runtime:
         combine_only=False,
         use_1g_huge_pages=False,
         debug_collectives=False,
-        external_buffers=(),
     ):
         global _OWNERS
         native = require_native("Runtime.__init__")
@@ -145,11 +159,13 @@ class Runtime:
             if factory is None:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
             if self._megamoe_train:
-                ext_list = [tuple(int(x) for x in entry) for entry in external_buffers]
-                factory = partial(factory, bf16=True, external_buffers=ext_list) if ext_list else partial(factory, bf16=True)
-                if self._megamoe_udma_qps:
-                    factory = partial(factory, udma_qps=self._megamoe_udma_qps,
-                                      udma_port_weighted_qps=self._megamoe_udma_port_weighted_qps)
+                factory = partial(factory, bf16=True)
+            if self._megamoe_udma_qps:
+                factory = partial(factory, udma_qps=self._megamoe_udma_qps)
+            if self._megamoe_udma_port_weighted_qps:
+                factory = partial(factory, udma_port_weighted_qps=True)
+            if self._weight_arena is not None:
+                factory = partial(factory, weight_arena=self._weight_arena)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -191,23 +207,26 @@ class Runtime:
                 local_values = [capacity, timeout, digest(address), int(busy)]
                 if megamoe:
                     host_id = _host_boot_id()
+                    visible_devices = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
                     local_values.extend(
                         [
                             digest(host_id) if host_id else 0,
-                            digest(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")),
-                            self.device,
+                            digest(visible_devices),
+                            _physical_device_id(self.device, visible_devices),
                         ]
                     )
+                if megamoe:
+                    local_values.append(self._weight_arena.size if self._weight_arena is not None else 0)
                 local_values.append(
-                    (1 << 15) * instance_id
+                    (1 << 16) * instance_id
                     + int(udma)
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
-                    + (self._megamoe_udma_qps << 7)
-                    + (int(self._megamoe_udma_port_weighted_qps) << 13)
+                    + 64 * int(self._megamoe_udma_qps)
+                    + (1 << 15) * int(self._megamoe_udma_port_weighted_qps)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -228,24 +247,24 @@ class Runtime:
                         "Ranks disagree on MTE/URMA runtime engines, QP configuration, page size or debug_collectives"
                     )
                 if megamoe:
+                    if any(value[-2] != values[0][-2] for value in values):
+                        raise ValueError("Ranks disagree on the symmetric weight arena size")
                     invalid_hosts = [i for i, value in enumerate(values) if value[4] == 0]
                     if invalid_hosts:
                         raise RuntimeError(
                             f"Cannot read a valid Linux /proc/sys/kernel/random/boot_id on group ranks {invalid_hosts}; "
                             "host identity is required before SHMEM initialization"
                         )
-                    hosts = {value[4] for value in values}
-                    for host in hosts:
-                        local = [value for value in values if value[4] == host]
-                        if len({value[5] for value in local}) != 1:
-                            raise ValueError("Ranks on one host must use a common visible-device mapping")
+                    invalid_devices = [i for i, value in enumerate(values) if value[6] < 0]
+                    if invalid_devices:
+                        raise ValueError(f"Invalid visible-device mapping on group ranks {invalid_devices}")
                     devices = {}
                     for peer_rank, value in enumerate(values):
                         key = (value[4], value[6])
                         if key in devices:
                             raise ValueError(
                                 f"Each rank must use a distinct local NPU: group ranks {devices[key]} and "
-                                f"{peer_rank} use local device {value[6]} on the same Linux host"
+                                f"{peer_rank} use physical device {value[6]} on the same Linux host"
                             )
                         devices[key] = peer_rank
             uid = []
@@ -266,7 +285,7 @@ class Runtime:
             self.notify_lock = threading.RLock()
             self.notify_failed = False
             self.notify_inflight = None
-            self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            self.stream = npu.current_stream(self.device) if self._use_caller_stream else npu.Stream(device=self.device)
             self.native = (
                 native.create_combine_runtime(
                     rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages, uid

@@ -39,12 +39,26 @@ def _extension():
 class _MegaRuntime(Runtime):
     _megamoe = True
 
-    def __init__(self, group, capacity, timeout=120, *, bf16=False, bf16_training=False,
-                 udma_qps=0, debug_collectives=False, **kwargs):
+    def __init__(
+        self,
+        group,
+        capacity,
+        timeout=120,
+        *,
+        bf16=False,
+        bf16_training=False,
+        w8a8_training=False,
+        udma_qps=0,
+        weight_arena=None,
+        debug_collectives=False,
+        **kwargs,
+    ):
+        self._megamoe_train = bf16 or w8a8_training
+        self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
-        self._megamoe_udma_port_weighted_qps = bf16_training and udma_qps > 0
-        self._megamoe = not bf16
-        self._megamoe_train = bf16
+        self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
+        self._use_caller_stream = bf16 or w8a8_training
+        self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
     def use_bf16_caller_stream(self):
@@ -162,6 +176,8 @@ class SymmBuffer:
             if udma_stages is None:
                 udma_stages = getattr(_extension(), "bf16_default_udma_stages", 0) if bf16_training else 0
             integer("udma_stages", udma_stages, 0, 31)
+            if _external_buffers:
+                raise ValueError("Legacy external VMM buffers were replaced by SymmetricWeightArena")
             if udma_stages:
                 if not bf16_training:
                     raise ValueError("UDMA stage mask requires BF16 training")
@@ -170,7 +186,7 @@ class SymmBuffer:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
                 token_qps = int(get_qps())
                 udma_qps = token_qps
-                if _reserve_replica_weight_qps and not _external_buffers and udma_stages & 1:
+                if _reserve_replica_weight_qps and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
@@ -255,7 +271,6 @@ class SymmBuffer:
             bf16_training=bf16 and need_grad,
             udma_qps=udma_qps,
             debug_collectives=debug_collectives,
-            external_buffers=_external_buffers,
         )
         if bf16:
             self._runtime.barrier()

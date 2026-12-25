@@ -59,35 +59,13 @@ def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
 
 
 def vmm_granularity() -> int:
-    """Return CANN VMM minimum allocation granularity in bytes."""
-    return int(require_native("VMM zero-copy weights").vmm_granularity())
+    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
 
 def allocate_vmm_weight(shape, device):
-    """Allocate a CANN VMM physical block and wrap it as a zero-copy BF16 NPU tensor.
-
-    Returns ``(vmm_buffer, tensor)``. Callers must keep ``vmm_buffer`` alive
-    until AFTER ``BalancedBF16Buffer.destroy()`` (SHMEM finalize) and then call
-    ``vmm_buffer.close()``.
-    """
-    import torch
-
-    native = require_native("VMM zero-copy weights")
-    ext = api._extension()
-    numel = 1
-    for dim in shape:
-        numel *= int(dim)
-    nbytes = numel * 2  # BF16
-    gran = int(native.vmm_granularity())
-    if nbytes == 0 or nbytes % gran != 0:
-        raise ValueError(
-            f"VMM zero-copy BF16 weight shape {tuple(shape)} ({nbytes} bytes) must be a multiple of "
-            f"CANN VMM granularity ({gran} bytes)"
-        )
-    vmm_buf = native.VmmBuffer(nbytes)
-    like = torch.empty((0,), dtype=torch.bfloat16, device=device)
-    tensor = ext.vmm_bf16_tensor(vmm_buf.address, [int(d) for d in shape], like)
-    return vmm_buf, tensor
+    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
 
 def _gather(group, value, stage):
@@ -215,14 +193,10 @@ class BalancedBF16Buffer:
                 raise TypeError("replica_weight_udma must be bool")
             if type(zero_copy_home_weights) is not bool:
                 raise TypeError("zero_copy_home_weights must be bool")
-            if zero_copy_home_weights and (gradient_return != "tile" or not in_kernel_backward_restore):
+            if zero_copy_home_weights or external_vmm_buffers:
                 raise ValueError(
-                    "zero_copy_home_weights=True requires gradient_return='tile' and in_kernel_backward_restore=True"
+                    "Legacy zero_copy_home_weights / external_vmm_buffers were replaced by SymmetricWeightArena"
                 )
-            if zero_copy_home_weights and not external_vmm_buffers:
-                raise ValueError("zero_copy_home_weights=True requires non-empty external_vmm_buffers")
-            if external_vmm_buffers and not zero_copy_home_weights:
-                raise ValueError("external_vmm_buffers requires zero_copy_home_weights=True")
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -270,14 +244,12 @@ class BalancedBF16Buffer:
         )
         if planner in RANK_PLANNERS:
             extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
-        ext_descs = tuple((buf.address, buf.size, buf.handle) for buf in external_vmm_buffers)
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
             max_recv_tokens=max_recv_tokens, ranks_per_node=ranks_per_node, timeout=timeout,
             save_dispatched_x=save_dispatched_x and not (fuse_shared_and_redispatch and redispatch_x),
             _extra_symmetric_bytes=int(extra),
-            _external_buffers=ext_descs,
             udma_stages=udma_stages,
             _reserve_replica_weight_qps=replica_weight_udma and replica_slots > 0,
         )
@@ -440,19 +412,8 @@ class BalancedBF16Buffer:
         return self
 
     def build_peer_home_weights(self, w1_index: int, w2_index: int):
-        """Build a read-only [2, kMaxWorld] int64 device table of peer SHMEM addresses for one layer."""
-        import torch
-
-        if not self.zero_copy_home_weights:
-            raise RuntimeError("build_peer_home_weights requires zero_copy_home_weights=True")
-        native = require_native("VMM zero-copy weights")
-        max_world = int(getattr(api._extension(), "max_balance_ep_ranks", 8))
-        table = torch.zeros((2, max_world), dtype=torch.int64)
-        for row, index in ((0, w1_index), (1, w2_index)):
-            peers = native.megamoe_external_peer_addresses(self._buffer._runtime.native, int(index))
-            for peer, addr in enumerate(peers):
-                table[row, peer] = int(addr)
-        return table.to(device=self._buffer._device)
+        """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
+        raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
     def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
         """Return the single reusable replica/execution weight buffer shared across layers."""
