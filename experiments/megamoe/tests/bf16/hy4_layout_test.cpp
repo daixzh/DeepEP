@@ -1,15 +1,18 @@
 // Verify that peer payloads, local dY and remote relay slots do not overlap.
 #include "common/mega_moe_hy4_relay.hpp"
+#include "common/mega_moe_hy4_training.hpp"
+#include <array>
+#include <random>
 #include "common/mega_moe_workspace_backward.hpp"
 #include <cassert>
 #include <iostream>
 
 using namespace MegaMoeBF16Impl;
 
-int main()
+static void CheckLayout(uint32_t world, uint32_t width, uint32_t rows, uint32_t experts)
 {
-    constexpr uint32_t world = 64, width = 8, hidden = 1536, rows = 8192, experts = 16;
-    constexpr uint64_t plane = uint64_t(rows) * hidden * 2;
+    constexpr uint32_t hidden = 1536;
+    const uint64_t plane = uint64_t(rows) * hidden * 2;
     static_assert(UseWholeRowTopkGrad(kSaveNone, hidden));
     static_assert(UseRecomputeDhpRowReady(kSaveNone, hidden));
     static_assert(!UseGmForBackwardDataGrad(kSaveNone));
@@ -23,18 +26,61 @@ int main()
         const PeerPayloadLayout payload(counts.payloadOffset, rows, hidden, 16, weightBytes, true);
         assert(payload.totalBytes == original.totalBytes + plane);
         assert(payload.routeIndexOffset >= counts.payloadOffset + 2 * plane);
-        const auto base = AlignUp(payload.totalBytes, kAlignment512);
+        const Hy4Training::Window window(payload.totalBytes, world, width, plane);
+        const bool cross = width && width < world;
+        const auto base = window.relayBase;
+        assert(base == (cross ? AlignUp(payload.totalBytes, kAlignment512) : 0));
+        assert(window.totalBytes == (cross ? base + world / width * plane : payload.totalBytes));
+        if (rows == 8192 && width == 8) {
+            assert(window.totalBytes - original.totalBytes == (world == 8 ? 1 : 1 + world / width) * (24ULL << 20));
+        }
         for (uint32_t dst = 0; dst < world; ++dst) {
             const auto layout = Hy4Relay::MakeLayout(base, dst, world, width);
             for (uint32_t src = 0; src < world; ++src) {
-                assert(layout.Remote(src) == (src / width != dst / width));
+                assert(layout.Remote(src) == (cross && src / width != dst / width));
                 if (!layout.Remote(src)) continue;
                 assert(layout.Proxy(src) == dst / width * width + src % width);
                 const uint64_t offset = layout.Offset(src, plane);
-                assert(offset >= payload.totalBytes && offset + plane <= base + world / width * plane);
+                assert(offset >= payload.totalBytes && offset + plane <= window.totalBytes);
                 assert(offset == base + src / width * plane);
             }
         }
     }
-    std::cout << "EP64 peer layout: 8192 source/destination checks passed\n";
+}
+
+static void CheckDw()
+{
+    std::mt19937 rng(314);
+    for (uint32_t slots = 2; slots <= kMaxLocalExperts; slots += 2) {
+        for (uint32_t sample = 0; sample < 32; ++sample) {
+            std::array<uint32_t, kMaxLocalExperts + 1> cost{}, starts{};
+            for (uint32_t i = 0; i < slots; ++i) cost[i] = sample ? rng() % 257U : 0;
+            const auto original = cost;
+            starts.fill(0xffffffffU);
+            cost[slots] = 0xffffffffU;
+            Hy4Training::PlanDw(slots, cost.data(), starts.data());
+            for (uint32_t i = 0; i < slots; ++i) {
+                assert(cost[i] == 0);
+                if (!original[i]) {
+                    assert(starts[i] == 0xffffffffU);
+                    continue;
+                }
+                const auto dw1 = starts[i] & 255U, dw2 = starts[i] >> 8U;
+                assert(dw1 < 32U && dw1 % 8U == 0U);
+                assert(dw2 < 32U && dw2 % 4U == 0U);
+            }
+            assert(cost[slots] == 0xffffffffU && starts[slots] == 0xffffffffU);
+        }
+    }
+}
+
+int main()
+{
+    for (uint32_t world : {8U, 16U, 32U, 64U, 128U})
+        for (uint32_t width : {0U, 4U, 8U, world})
+            for (uint32_t rows : {1U, 4096U, 8191U, 8192U, 65536U})
+                for (uint32_t slots : {8U, 16U, 32U, 64U})
+                    if (world * slots <= kMaxTotalExperts) CheckLayout(world, width, rows, slots);
+    CheckDw();
+    std::cout << "EP8/16/32/64/128 peer layouts and 1024 dW schedules passed\n";
 }

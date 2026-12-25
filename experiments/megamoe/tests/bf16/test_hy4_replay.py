@@ -10,26 +10,41 @@ from deep_ep_experimental.megamoe._balanced_autograd import BalancedBF16Function
 from deep_ep_experimental.megamoe.balancing import _BalancedCall, _hy4_replay_enabled
 
 
-def test_replay_is_limited_to_the_hy4_training_contract():
-    buffer = SimpleNamespace(save_dispatched_x=True, _udma_stages=31, _replica_weight_udma=False, ranks_per_node=8)
-    owner = SimpleNamespace(
+def _owner(world=8, homes=8, width=8):
+    buffer = SimpleNamespace(save_dispatched_x=True, _udma_stages=31, _replica_weight_udma=False,
+                             ranks_per_node=width)
+    return SimpleNamespace(
         _buffer=buffer, _hy4_relay=True, planner="moonep_rank_proportional",
-        world_size=64, forward_schedule=0, home_experts=8, replica_slots=8,
+        world_size=world, forward_schedule=0, home_experts=homes, replica_slots=homes,
         hidden=1536, intermediate_hidden=1536, num_topk=16, gradient_return="tile",
-        gmm1_save_type="none", fuse_shared_and_redispatch=False,
+        gmm1_save_type="none", fuse_shared_and_redispatch=False, num_max_tokens_per_rank=8192,
     )
-    assert _hy4_replay_enabled(owner, 8192, True, None)
-    for size in (8, 16, 32, 128):
-        assert not _hy4_replay_enabled(SimpleNamespace(**{**vars(owner), "world_size": size}), 8192, True, None)
+
+
+@pytest.mark.parametrize("world,homes,width", [
+    (8, 8, 8), (8, 32, 8), (16, 32, 8), (32, 16, 4), (64, 8, 8), (128, 4, 8), (128, 8, 0),
+])
+def test_hy4_replay_is_independent_of_relay_topology(world, homes, width):
+    owner = _owner(world, homes, width)
+    for rows in (1, 4096, 8191, 8192):
+        assert _hy4_replay_enabled(owner, rows, True, None)
+
+
+def test_replay_is_limited_to_the_hy4_training_contract():
+    owner = _owner()
+    buffer = owner._buffer
+    assert not _hy4_replay_enabled(_owner(8, 64), 8192, True, None)
+    assert not _hy4_replay_enabled(_owner(128, 16), 8192, True, None)
     assert not _hy4_replay_enabled(SimpleNamespace(**vars(owner), _k3_situ=True), 8192, True, None)
-    assert not _hy4_replay_enabled(owner, 4096, True, None)
+    for rows in (0, 8193):
+        assert not _hy4_replay_enabled(owner, rows, True, None)
     assert not _hy4_replay_enabled(owner, 8192, False, None)
     assert not _hy4_replay_enabled(owner, 8192, True, object())
     for obj, changes in (
-        (owner, dict(_hy4_relay=False, planner="tile", world_size=8, forward_schedule=1,
+        (owner, dict(_hy4_relay=False, planner="tile", world_size=4, forward_schedule=1,
                      home_experts=4, replica_slots=4, hidden=3584, intermediate_hidden=3072, num_topk=8,
                      gmm1_save_type="bf16", gradient_return="staged", fuse_shared_and_redispatch=True)),
-        (buffer, dict(ranks_per_node=4, save_dispatched_x=False, _udma_stages=0, _replica_weight_udma=True)),
+        (buffer, dict(save_dispatched_x=False, _udma_stages=0, _replica_weight_udma=True)),
     ):
         for key, value in changes.items():
             original = getattr(obj, key)

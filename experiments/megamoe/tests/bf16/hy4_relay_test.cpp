@@ -8,24 +8,27 @@
 #include <vector>
 
 namespace {
-constexpr uint32_t kRanks = 64, kWidth = 8, kWorkers = 32, kRows = 8192, kRowBytes = 3072;
-constexpr uint64_t kPlane = uint64_t(kRows) * kRowBytes, kBase = 512;
+constexpr uint32_t kWorkers = 32, kRowBytes = 3072;
+constexpr uint64_t kBase = 512;
 
 struct IO {
-    uint32_t sender, worker;
-    std::array<int, kRanks> pending{};
+    uint32_t sender, worker, ranks, width, rows;
+    std::array<int, 128> pending{};
     uint32_t sends = 0;
     void SendSpan(uint32_t peer, uint64_t to, uint64_t from, uint32_t bytes)
     {
-        assert(peer < kRanks && peer / kWidth != sender / kWidth && peer % kWidth == sender % kWidth);
-        assert(!pending[peer] && bytes == kPlane / kWorkers && from == worker * bytes);
-        assert(to == kBase + sender / kWidth * kPlane + from);
+        assert(peer < ranks && peer / width != sender / width && peer % width == sender % width);
+        const auto begin = worker * rows / kWorkers;
+        const auto end = (worker + 1) * rows / kWorkers;
+        assert(!pending[peer] && bytes && bytes == (end - begin) * kRowBytes && from == begin * kRowBytes);
+        assert(to == kBase + uint64_t(sender / width) * rows * kRowBytes + from);
         pending[peer] = 1;
         ++sends;
     }
     void Finish(uint32_t peer)
     {
-        assert(peer < kRanks && pending[peer] == 1);
+        const bool active = worker * rows / kWorkers != (worker + 1) * rows / kWorkers;
+        assert(peer < ranks && pending[peer] == int(active));
         pending[peer] = 0;
     }
 };
@@ -34,14 +37,23 @@ struct IO {
 int main()
 {
     assert(!Hy4Relay::MakeLayout(0, 0, 1, 0).Remote(1));
-    for (uint32_t s = 0; s < kRanks; ++s) {
-        auto layout = Hy4Relay::MakeLayout(kBase, s, kRanks, kWidth);
-        for (uint32_t lane = 0; lane < kWorkers; ++lane) {
-            IO io{s, lane};
-            Hy4Relay::Post(layout, io, s, lane, kWorkers, kRows, kRowBytes);
-            assert(io.sends == kRanks / kWidth - 1);
-            Hy4Relay::Drain(layout, io);
-            for (int q : io.pending) assert(!q);
+    uint32_t schedules = 0;
+    for (uint32_t ranks : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t width : {4U, 8U}) {
+            for (uint32_t rows : {1U, 8191U, 8192U}) {
+                for (uint32_t s = 0; s < ranks; ++s) {
+                    auto layout = Hy4Relay::MakeLayout(kBase, s, ranks, width);
+                    for (uint32_t lane = 0; lane < kWorkers; ++lane) {
+                        IO io{s, lane, ranks, width, rows};
+                        Hy4Relay::Post(layout, io, s, lane, kWorkers, rows, kRowBytes);
+                        const bool active = lane * rows / kWorkers != (lane + 1) * rows / kWorkers;
+                        assert(io.sends == (active ? ranks / width - 1 : 0));
+                        Hy4Relay::Drain(layout, io);
+                        for (int q : io.pending) assert(!q);
+                        ++schedules;
+                    }
+                }
+            }
         }
     }
     std::mt19937 rng(20261224);
@@ -63,5 +75,5 @@ int main()
             });
         assert(covered == ids.size() && queued == 0);
     }
-    std::cout << "EP64 fixed proxy: 2048 worker schedules and 1100 gather cases passed\n";
+    std::cout << schedules << " worker schedules and 1100 gather cases passed\n";
 }

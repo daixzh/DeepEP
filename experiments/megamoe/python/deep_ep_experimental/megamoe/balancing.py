@@ -47,11 +47,14 @@ def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
     """Schedule 0 with preloaded replicas, matching the native Hy4Pipe shape."""
     b = owner._buffer
     return (
-        online_rank and getattr(owner, "_hy4_relay", False) and b.ranks_per_node == 8
+        online_rank and getattr(owner, "_hy4_relay", False)
         and not getattr(owner, "_k3_situ", False)
         and owner.planner == "moonep_rank_proportional" and owner.forward_schedule == 0
-        and owner.world_size == 64 and owner.home_experts == owner.replica_slots == 8
-        and bs == 8192 and owner.hidden == owner.intermediate_hidden == 1536 and owner.num_topk == 16
+        and owner.world_size in _PROPORTIONAL_EP_SIZES
+        and 0 < owner.home_experts == owner.replica_slots <= 32
+        and owner.world_size * (owner.home_experts + owner.replica_slots) <= 2048
+        and 0 < bs <= owner.num_max_tokens_per_rank
+        and owner.hidden == owner.intermediate_hidden == 1536 and owner.num_topk == 16
         and owner.gmm1_save_type == "none" and owner.gradient_return == "tile"
         and not owner.fuse_shared_and_redispatch and peer_home_weights is None
         and b.save_dispatched_x and b._udma_stages == 31 and not b._replica_weight_udma

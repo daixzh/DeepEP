@@ -81,7 +81,7 @@ PYBIND11_MODULE(_C, module)
         .def("close", &BalancePlan::close);
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
-               py::arg("max_recv"), py::arg("need_grad") = true);
+               py::arg("max_recv"), py::arg("need_grad") = true, py::arg("ranks_per_node") = 0);
     using deepep::megamoe::bf16::BackwardResult;
     using deepep::megamoe::bf16::BF16Plan;
     using deepep::megamoe::bf16::ForwardResult;

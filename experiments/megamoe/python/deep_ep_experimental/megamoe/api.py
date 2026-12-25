@@ -211,6 +211,7 @@ class SymmBuffer:
                     num_experts // size,
                     max_recv_tokens,
                     need_grad,
+                    **({"ranks_per_node": ranks_per_node} if ranks_per_node else {}),
                 )
             )
         else:

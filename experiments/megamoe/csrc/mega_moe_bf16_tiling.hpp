@@ -72,8 +72,9 @@ struct MegaMoeBf16TilingData {
     uint64_t replaySourceX{0};
     uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
     uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
+    uint32_t hy4Replay{0};     // Compact weights, source replay and separate dY, including single-node EP.
     MegaMoeImpl::SharedBF16Args shared{};
-    // Nonzero only for the compact schedule-0 HY4 training graph.
+    // Nonzero only when a remote node needs an X proxy.
     uint64_t hy4RelayBase{0};
 };
 #endif

@@ -19,6 +19,7 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_hy4_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 
@@ -149,29 +150,25 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     tiling.compactTokenCountExchange = UseCompactTokenCountExchange(world_size, expert_per_rank);
     const auto workspaceBytes = optiling::CalcWorkspaceSize(tiling);
     const CompactTokenCountExchangeLayout counts(world_size, expert_per_rank, tiling.compactTokenCountExchange != 0);
-    // buffer_size() runs before the transport and save mode are known.
-    // Reserve both the local dY plane and the remote X slots for eligible
-    // buffers only. BindHomeWeights disables their use on ordinary calls.
+    // buffer_size() uses the maximum token count before the save mode and QPs
+    // are known. A single node only needs the extra dY plane, never proxy slots.
 #ifdef DEEPEP_MEGAMOE_UDMA
     const char* relay = std::getenv("HY4_P0_RELAY");
-    const bool reserveRelay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
-                              world_size == 64 && expert_per_rank == 16 && m >= 8192 &&
-                              k == 1536 && f == 1536 && topk == 16;
+    const bool reserveReplay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
+                               DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 && k == 1536 && f == 1536 && topk == 16;
 #else
-    constexpr bool reserveRelay = false;
+    constexpr bool reserveReplay = false;
 #endif
-    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveRelay);
+    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveReplay);
     uint64_t peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
-    tiling.hy4RelayBase = 0;
-    if (reserveRelay) {
-        constexpr uint32_t ranksPerNode = 8;
-        const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
-        peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
-        if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
-            tiling.dispatchRanksPerNode == ranksPerNode &&
-            tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
-            TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
-            tiling.hy4RelayBase = base;
+    if (reserveReplay) {
+        const Hy4Training::Window window(peerBytes, world_size, tiling.dispatchRanksPerNode, m * k * kBf16Bytes);
+        peerBytes = window.totalBytes;
+        if (!tiling.kimiSiTU && tiling.forwardSchedule == 0 && tiling.udmaStages == 31 &&
+            tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
+            TORCH_CHECK(aic_num == 32, "HY4 BF16 training requires 32 AIC groups");
+            tiling.hy4Replay = 1;
+            tiling.hy4RelayBase = window.relayBase;
         }
     }
     return {workspaceBytes + optiling::CalcBf16EarlyTopkWeightWorkspaceSize(tiling), peerBytes};
@@ -367,9 +364,12 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
 }
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
-                    int64_t local_experts, int64_t max_recv, bool need_grad)
+                    int64_t local_experts, int64_t max_recv, bool need_grad, int64_t ranks_per_node)
 {
+    TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
+                "BF16 buffer ranks_per_node must divide EP");
     MegaMoeBf16TilingData tiling{};
+    tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
     const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
                                      0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, GetPlatformInfo());

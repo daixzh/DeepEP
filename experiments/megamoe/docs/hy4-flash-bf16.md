@@ -1,13 +1,13 @@
-# HY4-Flash 64 卡 BF16 融合算子
+# HY4-Flash 多规模 EP 的 BF16 融合算子
 
-HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/DeepEP/commit/ba28c4ac614363f31e194355ed63b5fae12f34a6)，现已适配 [feature/megamoe-flexbal 的 ae340693](https://github.com/wanhaozhang/DeepEP/commit/ae340693cb1487889b4b1eff71c512ba2e1d1198)。新增路径对应 HY4-Flash 历史最快组 `coal0`。改动范围限于算子库及其 Python 训练接口。
+HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/DeepEP/commit/ba28c4ac614363f31e194355ed63b5fae12f34a6)，现已适配 [feature/megamoe-flexbal 的 c5acb90](https://github.com/wanhaozhang/DeepEP/commit/c5acb903ce9772ae3e2df433c47628f0e1dd8c93)。优化基于 HY4-Flash 历史最快组 `coal0`。改动范围限于算子库及其 Python 训练接口。
 
 ## 保留的优化
 
 | 环节 | 实现 |
 |---|---|
 | 专家权重 | 直接读取 Home 权重。副本使用跨层复用的紧凑缓冲，在前向和反向各按映射恢复。跨前反向保留的私有副本权重为 0 对，物理副本槽仍可用。 |
-| 低显存回放 | 每层只快照分发前的源 X，每卡 24 MiB。反向给 X 和 dY 分配独立区域，合并跨卡同步。 |
+| 低显存回放 | 每层只快照分发前的源 X，8192 行时每卡 24 MiB。反向给 X 和 dY 分配独立区域，合并跨卡同步。 |
 | 反向流水 | 按专家的 dZ 就绪状态推进 dX，SwiGLU 反向按行均分、每块 14 行。根据实际行数和矩阵分块均衡 dW1、dW2。 |
 | UDMA 传输 | 批量提交读请求，每批最多 32 条。连续行合并传输，分别保证 X 和路由权重的完成顺序。 |
 | 跨机中转 | 只中转 X。每个源 rank 将 X 分段发送至每个远端节点上相同本地序号的固定代理。目的卡在节点内合并连续行请求。dY 维持直传。 |
@@ -19,7 +19,7 @@ HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/
 | [#10](https://github.com/wanhaozhang/DeepEP/pull/10) 的 BF16 通信 | 沿用前向 Combine 模板和 UDMA 批量读接口。通用反向使用 8 条描述符一批，HY4 专用路径使用 32 条和独立的临时缓冲，连续行整段传输。 |
 | #10 的 X 与路由权重联合读取 | 保留 K3 短段配对条件。HY4 同一对端共用完成边界，代理转发 X 时再单独等待原卡权重。代理恰为本卡时走本地读。 |
 | #10 的 K3 SiTU、分段 dY 和 dX 延迟等待 | 保持上游启用条件。HY4 采用 SwiGLU，在每个专家的 dZ 就绪后启动 dX，复用上游的梯度计算和归并实现。 |
-| #10 的 EP128、[#13](https://github.com/wanhaozhang/DeepEP/pull/13) 的 EP16 | 沿用在线比例规划与参数检查。HY4 中转只在匹配的 EP64 训练调用上启用。 |
+| #10 的 EP128、[#13](https://github.com/wanhaozhang/DeepEP/pull/13) 的 EP16 | 沿用在线比例规划与参数检查。低显存回放与反向流水独立于跨机中转。 |
 | BF16 入口拆分和专家行数扫描 | 在独立的 `mega_moe_bf16_backward.cpp` 中接入回放。dX 和 dW 按物理槽顺序扫描时复用 `NextPhysicalRows`，无需重复从首个专家累加行数。 |
 
 ## 启用条件
@@ -30,11 +30,23 @@ HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/
 export HY4_P0_RELAY=x
 ```
 
-这是唯一新增的运行时开关。设为 `off` 或取消设置时，沿用上游的传输、执行权重与反向调度。不要在同一进程中途切换开关。新增字段改变了 tiling 布局，Host 与 Device 必须同时更新。
+该开关在单机和多机上统一启用回放与反向优化。设为 `off` 或取消设置时，沿用上游的传输、执行权重与反向调度。不要在同一进程中途切换开关。新增字段改变了 tiling 布局，Host 与 Device 必须同时更新。
 
-目标拓扑为 EP64，每节点 8 个连续 rank，32 个 AIC 组。每卡在对称窗口为中转 X 预留 192 MiB，为本地 dY 另留 24 MiB。使用自然路由，调用 `BalancedBF16Buffer` 时不传固定 plan 或远端 Home 权重。
+使用自然路由，调用 `BalancedBF16Buffer` 时不传固定 plan 或远端 Home 权重。沿用 `moonep_rank_proportional` 的 EP8、16、32、64、128 支持范围。每卡 Home 专家与副本槽一一对应，每类最多 32 个，全组最多 2048 个物理槽。每次按实际槽数调度 dW。逐专家 dX 要求该次路由有副本并使用 tile 梯度归并。
 
-| 参数 | 历史最快组 |
+| EP | 逻辑专家示例 | 每卡 Home + 副本槽 | 每卡额外对称窗口 |
+|---|---:|---:|---:|
+| 8 | 64 | 8 + 8 | 24 MiB |
+| 16 | 512 | 32 + 32 | 72 MiB |
+| 32 | 512 | 16 + 16 | 120 MiB |
+| 64 | 512 | 8 + 8 | 216 MiB |
+| 128 | 512 | 4 + 4 | 408 MiB |
+
+表中按每节点 8 个连续 rank、每卡最大 8192 行计算，仅含本地 dY 和代理 X。单机或 `ranks_per_node=0` 时直传 X，省去代理槽和中转同步。多机按实际 `ranks_per_node` 计算节点数，每节点预留一个 X 槽。容量按最大行数预留，调用按实际行数寻址。使用原生 `bf16_buffer_size` 时须与 `BF16Plan` 传入相同的 `ranks_per_node`，Python 接口自动传递。
+
+保留 HY4 的形状和硬件条件，要求 32 个 AIC 组、hidden 与 intermediate_hidden 均为 1536、TopK 16、SwiGLU。其余启用条件见下表。
+
+| 参数 | EP64 历史最快组 |
 |---|---|
 | 逻辑专家 / 每卡 Home / 每卡副本槽 / TopK | 512 / 8 / 8 / 16 |
 | 输入行数 / hidden / intermediate_hidden | 8192 / 1536 / 1536 |
@@ -73,7 +85,7 @@ MXFP8 仅选择第 0 至 41 层自注意力中的两个线性投影。该配置�
 
 ## 历史性能与验证范围
 
-原实验采用随机初始化、MBS 2、GA 8、序列长度 4096 和上述精度。每组单次运行 7 步，取 rank 0 第 3–4 步均值。融合直传对照为 31.694 秒/步，`coal0` 为 **28.330 秒/步**，耗时下降 **10.62%**。后者全卡间隔采样的最高进程显存为 90.425 GiB，分配重试为 0。两组均已启用逐专家流水、SwiGLU 和 dW 均衡。该降幅反映固定中转、二跳合并和取消私有副本权重保留的组合效果。
+原 EP64 实验采用随机初始化、MBS 2、GA 8、序列长度 4096 和上述精度。每组单次运行 7 步，取 rank 0 第 3–4 步均值。融合直传对照为 31.694 秒/步，`coal0` 为 **28.330 秒/步**，耗时下降 **10.62%**。后者全卡间隔采样的最高进程显存为 90.425 GiB，分配重试为 0。两组均已启用逐专家流水、SwiGLU 和 dW 均衡。该降幅反映固定中转、二跳合并和取消私有副本权重保留的组合效果。
 
 以上数据来自精简和合并前的实验版本。合并后仍需在 Ascend 上验证多卡梯度、同步及整网性能。以下 CPU 测试在仓库根目录运行，覆盖路径选择、输入快照、权重复用、代理寻址、中转顺序、合并请求与缓冲布局。C++ 测试需要 POSIX 环境并开启断言。
 

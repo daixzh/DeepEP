@@ -12,13 +12,14 @@ inline void BindHomeWeights(MegaMoeBf16TilingData& tiling, const std::vector<tor
                             const torch::Tensor& w1, const torch::Tensor& w2, bool compactReplicaWeights = false)
 {
     if (weights.empty()) {
+        tiling.hy4Replay = 0;
         tiling.hy4RelayBase = 0;
         TORCH_CHECK(!compactReplicaWeights, "compact replica weights require home_weights");
         return;
     }
     // Schedule 0 has no replica descriptor. Its compact buffer has already
     // been restored on the caller stream before this launch.
-    const bool compactReplay = compactReplicaWeights && tiling.hy4RelayBase != 0 && w1.size(0) == 8;
+    const bool compactReplay = compactReplicaWeights && tiling.hy4Replay != 0;
     TORCH_CHECK(weights.size() == 2 && tiling.transW && (tiling.forwardSchedule == 1 || compactReplay),
                 "direct homes require the wave schedule or the HY4 compact preloaded layout");
     for (const auto& tensor : weights) CheckTensor(tensor, 3, "home weight");

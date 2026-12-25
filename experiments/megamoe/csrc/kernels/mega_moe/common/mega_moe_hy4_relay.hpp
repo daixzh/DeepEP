@@ -45,6 +45,7 @@ HY4_RELAY_INLINE void Post(const Layout& layout, IO& io, uint32_t rank, uint32_t
 {
     const uint32_t begin = uint64_t(worker) * rows / workers;
     const uint32_t end = uint64_t(worker + 1U) * rows / workers;
+    if (begin == end) return;
     const uint64_t from = uint64_t(begin) * rowBytes;
     const uint64_t to = layout.Offset(rank, uint64_t(rows) * rowBytes) + from;
     for (uint32_t i = 0; i + 1U < layout.hosts; ++i) {

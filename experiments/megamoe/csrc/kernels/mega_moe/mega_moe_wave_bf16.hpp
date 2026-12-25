@@ -969,7 +969,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         // Native paired reads share one completion and stay within the X request limit.
         // HY4 batches X separately and drains the weight peer too when X comes from a proxy.
         const auto& tiling = *params_.tilingData;
-        const bool hy4 = tiling.hy4RelayBase != 0;
+        const bool hy4 = tiling.hy4Replay != 0;
         const bool paired = waveWeights_ &&
                             (hy4 ? rows != 0U
                                  : Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
@@ -1016,7 +1016,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     constexpr uint32_t tileBase=32U*1024U;
     static_assert(MegaMoeReplicaForward::CopyUbBase(1536U)+
         2U*MegaMoeReplicaForward::kCopyElements<=tileBase);
-    if (params_.tilingData->hy4RelayBase && !params_.workspaceInfo.ptrA &&
+    if (params_.tilingData->hy4Replay && !params_.workspaceInfo.ptrA &&
         tileBase + 16U*2U*3072U <= MetadataUbBase(worldSize_,expertPerRank_)) {
         int32_t ping=0;
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);

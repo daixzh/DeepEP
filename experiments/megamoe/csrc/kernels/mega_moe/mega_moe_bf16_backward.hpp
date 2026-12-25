@@ -54,6 +54,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_hy4_relay.hpp"
+#include "common/mega_moe_hy4_training.hpp"
 #include "stage/mega_moe_combine_send.hpp"
 #include "stage/mega_moe_route_bf16.hpp"
 #include "stage/mega_moe_topk_weight_gather.hpp"
@@ -109,16 +110,15 @@ public:
     // and is cleared by the existing backward workspace zero_ on this stream.
     __aicore__ inline bool Hy4Pipe() const
     {
-        return m_ == 8192U && k_ == 1536U && n_ == 3072U && topK_ == 16U &&
-               params_.tilingData->hy4RelayBase != 0 && expertPerRank_ == 16U &&
+        return params_.tilingData->hy4Replay != 0 &&
                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone &&
                params_.tilingData->replaySourceX != 0ULL && params_.tilingData->shared.w1 == 0ULL &&
                params_.tilingData->restoreReplicasInKernel == 0U;
     }
-    // Only the EP64 compact training graph uses per-expert dX and balanced dW.
+    // The dW panel distribution depends on the AIC count, not the EP group size.
     __aicore__ inline bool UseExpertDx() const
     {
-        return Hy4Pipe() && blockNum_ == 32U && gradients_.home == 8U &&
+        return Hy4Pipe() && blockNum_ == 32U && gradients_.home > 0U &&
                gradients_.map != nullptr && !dynamicReplicaSchedule_ && !usePerExpertBorrow_ &&
                !staggeredReplicaSchedule_ && params_.peerRowsGroups == 0U &&
                params_.tilingData->udmaStages == 31U && params_.tilingData->transW &&
@@ -619,39 +619,18 @@ private:
     uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     uint32_t borrowedDw2PerExpert_[64] = {};
-    uint32_t dwStarts_[16] = {};
+    uint32_t dwStarts_[MegaMoeBF16Impl::kMaxLocalExperts] = {};
     bool balancedDw_ = false;
-    // With full-K ownership an expert contributes two uniform dW1 tiles
-    // and one dW2 tile to each core. Only 8 and 4 extra tiles need planning.
-    // All AICs derive the same plan from immutable packed lengths. No atomics.
+    // All AICs derive the same plan from immutable packed lengths.
     __aicore__ inline void PlanDw()
     {
-        uint32_t cost[16] = {}, loads[8] = {}, second[8] = {};
+        uint32_t cost[MegaMoeBF16Impl::kMaxLocalExperts] = {};
         int64_t rowCursor = 0;
-        for (uint32_t e = 0; e < 16; ++e) {
+        for (uint32_t e = 0; e < expertPerRank_; ++e) {
             const int64_t rows = NextPhysicalRows(e, rowCursor);
             cost[e] = rows > 0 ? static_cast<uint32_t>((rows + 255) / 256) : 0U;
         }
-        for (uint32_t round = 0; round < 16; ++round) {
-            uint32_t e = 0;
-            for (uint32_t s = 1; s < 16; ++s) if (cost[s] > cost[e]) e = s;
-            if (!cost[e]) break;
-            uint32_t g = 0;
-            for (uint32_t j = 2; j < 8; j += 2) {
-                const uint32_t a = loads[j] > loads[j+1] ? loads[j] : loads[j+1];
-                const uint32_t b = loads[g] > loads[g+1] ? loads[g] : loads[g+1];
-                if (a < b || (a == b && loads[j]+loads[j+1] < loads[g]+loads[g+1])) g = j;
-            }
-            loads[g] += cost[e];
-            loads[g+1] += cost[e];
-            uint32_t h = 0;
-            for (uint32_t j = 1; j < 8; ++j)
-                if (loads[j] < loads[h] || (loads[j] == loads[h] && second[j] < second[h])) h = j;
-            loads[h] += cost[e];
-            second[h] += cost[e];
-            dwStarts_[e] = (g * 4U) | ((h * 4U) << 8U);
-            cost[e] = 0;
-        }
+        Hy4Training::PlanDw(expertPerRank_, cost, dwStarts_);
         balancedDw_ = true;
     }
     int32_t epilogueDw1Expert_ = -1;
@@ -2238,7 +2217,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
 #ifdef DEEPEP_MEGAMOE_UDMA
     const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
                                            params_.tilingData->dispatchRanksPerNode);
-    if (Hy4Pipe() && subBlockIdx_ == 0) {
+    if (Hy4Pipe() && relay.base && subBlockIdx_ == 0) {
         const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
                                                  params_.tilingData->dispatchRanksPerNode, blockNum_);
         Hy4Relay::DeviceIO io{peer.ptrBase, reinterpret_cast<GM_ADDR>(params_.tilingData->replaySourceX), qp};
@@ -2270,7 +2249,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
 #ifdef DEEPEP_MEGAMOE_UDMA
-    if (Hy4Pipe()) {
+    if (Hy4Pipe() && relay.base) {
         DataSyncBarrier<MemDsbT::DDR>();
 
         // The existing entry barrier protects the tail of the symmetric
