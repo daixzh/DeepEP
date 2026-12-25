@@ -969,11 +969,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         // Native paired reads share one completion and stay within the X request limit.
         // Batched dispatch submits X separately and drains the weight peer too when X comes from a proxy.
         const auto& tiling = *params_.tilingData;
-        const bool batchReads = via || (tiling.bf16Switches & kMegaMoeBf16RedispatchX);
-        const bool paired = waveWeights_ &&
-            (batchReads ? rows != 0U
-                        : Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
-                              (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling)));
+        // Keep indexed X reads batched during replay, even for short fragments.
+        // Native pairing is reserved for the transport modes that select it.
+        const bool nativePair = Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
+                                (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling));
+        const bool batchReads = via || (!nativePair && (tiling.bf16Switches & kMegaMoeBf16RedispatchX));
+        const bool paired = waveWeights_ && (batchReads ? rows != 0U : nativePair);
         if (paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights,
@@ -983,9 +984,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
             const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
             auto* work = reinterpret_cast<__ubuf__ uint8_t*>(x0.GetPhyAddr());
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-                Hy4Relay::ReadBatch<Bf16Route::kIndexBatch>(
-                    dst, src, first, count, rows, rowBytes, inputPeer, qp, work, via, paired,
+                Hy4Relay::GetBatch(dst + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp, work, via,
                     [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+                if ((first + count) % 256U == 0U || first + count == rows) aclshmemx_udma_qp_quiet(inputPeer, qp);
             });
         } else {
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {

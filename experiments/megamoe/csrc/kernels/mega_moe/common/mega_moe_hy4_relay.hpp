@@ -141,7 +141,7 @@ HY4_RELAY_INLINE void GetBatch(GM_ADDR dst, GM_ADDR src, uint32_t count, uint32_
     }
 }
 
-// Shared by forward dispatch and backward source replay. The direct short
+// Backward source replay and dY dispatch. The direct short
 // path uses the upstream GET and completion. Proxy weights drain separately.
 template<uint32_t IndexBatch, class Token>
 HY4_RELAY_INLINE void ReadBatch(GM_ADDR dst, GM_ADDR src, uint32_t first, uint32_t count, uint32_t rows,
