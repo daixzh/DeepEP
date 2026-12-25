@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 #include <acl/acl.h>
@@ -148,8 +149,31 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     tiling.compactTokenCountExchange = UseCompactTokenCountExchange(world_size, expert_per_rank);
     const auto workspaceBytes = optiling::CalcWorkspaceSize(tiling);
     const CompactTokenCountExchangeLayout counts(world_size, expert_per_rank, tiling.compactTokenCountExchange != 0);
-    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type));
-    const auto peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
+    // buffer_size() runs before the transport and save mode are known.
+    // Reserve both the local dY plane and the remote X slots for eligible
+    // buffers only. BindHomeWeights disables their use on ordinary calls.
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const char* relay = std::getenv("HY4_P0_RELAY");
+    const bool reserveRelay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
+                              world_size == 64 && expert_per_rank == 16 && m >= 8192 &&
+                              k == 1536 && f == 1536 && topk == 16;
+#else
+    constexpr bool reserveRelay = false;
+#endif
+    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveRelay);
+    uint64_t peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
+    tiling.hy4RelayBase = 0;
+    if (reserveRelay) {
+        constexpr uint32_t ranksPerNode = 8;
+        const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
+        peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
+        if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
+            tiling.dispatchRanksPerNode == ranksPerNode &&
+            tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
+            TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
+            tiling.hy4RelayBase = base;
+        }
+    }
     return {workspaceBytes + optiling::CalcBf16EarlyTopkWeightWorkspaceSize(tiling), peerBytes};
 }
 

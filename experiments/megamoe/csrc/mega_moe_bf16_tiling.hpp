@@ -73,5 +73,7 @@ struct MegaMoeBf16TilingData {
     uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
     uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
     MegaMoeImpl::SharedBF16Args shared{};
+    // Nonzero only for the compact schedule-0 HY4 training graph.
+    uint64_t hy4RelayBase{0};
 };
 #endif

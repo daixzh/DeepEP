@@ -116,8 +116,8 @@ struct PeerPayloadLayout {
     uint64_t routeIndexOffset, weightOffset, returnOffset, topkGradOffset, totalBytes;
 
     MEGA_MOE_BF16_HOST_DEVICE constexpr PeerPayloadLayout(uint64_t base, uint64_t m, uint64_t h, uint64_t topK,
-                                                          uint64_t weightBytes)
-        : routeIndexOffset(base + m * h * kBf16Bytes),
+                                                          uint64_t weightBytes, bool separateDy = false)
+        : routeIndexOffset(base + m * h * kBf16Bytes * (separateDy ? 2ULL : 1ULL)),
           weightOffset(routeIndexOffset + AlignUp(m * topK * kInt32Bytes, kAlignment512)),
           returnOffset(weightOffset + AlignUp(m * topK * weightBytes, kAlignment512)),
           topkGradOffset(returnOffset + m * topK * h * kBf16Bytes),
