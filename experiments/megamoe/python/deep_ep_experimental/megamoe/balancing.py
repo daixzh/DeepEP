@@ -390,7 +390,7 @@ class BalancedBF16Buffer:
         if defer_status:
             options["integrated_admission"] = True
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
-                                proportional, signature, probabilities, **options)
+                                proportional, signature=signature, probabilities=probabilities, **options)
         return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
 
     def make_plan(self, bs=None):

@@ -59,25 +59,38 @@ enum RankMark {
 };
 constexpr int kRankTimerInts = 2 * kRankBlocks * kRankMarkCount;
 
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr int RankExpertStride(int world, int home)
+{
+    return (world * home + 7) / 8 * 8;
+}
+
 struct RankWindow {
     uint32_t counters, counts, admission, bytes;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
-    constexpr RankWindow(uint32_t ranks, uint32_t home)
-        : counters(ranks * 64), counts(counters + kRankBlocks * 64),
-          admission(Align(counts + ranks * home * sizeof(int32_t), 64)), bytes(admission + 64) {}
+    constexpr RankWindow(uint32_t world, uint32_t home)
+        : counters(world * 64),
+          counts(counters + kRankBlocks * 64),
+          admission(Align(counts + RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home) *
+                                       sizeof(int32_t), 64)),
+          bytes(admission + 64) {}
 };
 // The prior eight-peer ABI reserved a histogram for the maximum home count.
-constexpr uint32_t kRankWindowBytes = RankWindow(8, kMaxHomeExperts).bytes;
+constexpr uint32_t kRankWindowBytes = RankWindow(kMoonEpWorld, kMaxHomeExperts).bytes;
 struct RankWorkspace {
     int sources, prefix, balance, transfers, alloc, boundaries, slots, coreCounts, status, size;
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
-    constexpr explicit RankWorkspace(int e, int ranks = 8)
-        : sources(0), prefix(ranks*e), balance(prefix+e), transfers(balance+ranks),
-          alloc(transfers+ranks*ranks), boundaries(alloc+ranks*e), slots(boundaries+ranks*e),
-          coreCounts(slots+ranks*e), status(coreCounts+56*(e+8)), size(status+ranks) {}
+    constexpr explicit RankWorkspace(int experts, int world = 8)
+        : sources(0), prefix(world * experts), balance(prefix + experts),
+          transfers(Align(balance + world, 8)), alloc(Align(transfers + world * world, 8)),
+          boundaries(alloc + world * experts), slots(boundaries + world * experts),
+          coreCounts(slots + world * experts), status(coreCounts + 56 * (experts + 8)),
+          size(status + world) {}
 };
 } // namespace MegaMoeBalance

@@ -36,6 +36,32 @@ def _extension():
     return extension
 
 
+def build_mode() -> str:
+    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, flexbal_train or flexbal_dev)."""
+    # Wheels predating selective builds always shipped all three capabilities.
+    return getattr(_extension(), "build_mode", "full")
+
+
+def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
+    mode = build_mode()
+    if mode == "full":
+        return
+    if bf16_training:
+        if mode in ("train", "bf16_train"):
+            return
+        feature = "BF16 training"
+    elif w8a8_training:
+        if mode in ("train", "w8a8_train", "flexbal_train", "flexbal_dev"):
+            return
+        feature = "W8A8 training"
+    else:
+        feature = "inference (need_grad=False)"
+    raise RuntimeError(
+        f"MegaMoE wheel built with DEEPEP_MEGAMOE_BUILD_MODE={mode} does not include {feature}. "
+        "Install a compatible wheel or rebuild with DEEPEP_MEGAMOE_BUILD_MODE=full."
+    )
+
+
 class _MegaRuntime(Runtime):
     _megamoe = True
 
@@ -61,14 +87,25 @@ class _MegaRuntime(Runtime):
         self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
-    def use_bf16_caller_stream(self):
+    def use_caller_stream(self):
         # The buffer lock orders submissions on the host. Order the shared SHMEM window
-        # on the device as well when successive BF16 calls use different streams.
+        # on the device as well when successive calls use different streams.
         caller = npu_api().current_stream(self.device)
         if caller != self.stream:
             caller.wait_stream(self.stream)
             self.stream = caller
         return caller
+
+    use_bf16_caller_stream = use_caller_stream
+
+
+def _default_flexbal_max_recv_tokens(max_tokens: int, topk: int, world_size: int, home_experts: int) -> int:
+    avg_rows = max_tokens * topk
+    # Align with moonep_rank's 1.15x home-bypass threshold and 256-row HomeRowBudget.
+    min_rows = max((avg_rows * 115 + 99) // 100, avg_rows + 256)
+    aligned = (min_rows + 255) // 256 * 256
+    worst_rows = max_tokens * world_size * min(topk, 2 * home_experts)
+    return min(aligned, worst_rows)
 
 
 def _pair(value, name):
@@ -215,6 +252,8 @@ class SymmBuffer:
         collective_check(group, "configuration", error, config)
         ext = _extension()
         if bf16:
+            if need_grad:
+                _check_build_mode(True, False)
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(

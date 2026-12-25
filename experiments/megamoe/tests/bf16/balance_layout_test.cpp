@@ -31,7 +31,7 @@ void Check(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home, uint32_
         assert(counter % 64 == 0 && counter + sizeof(uint32_t) <= layout.controlBytes);
     }
     const MegaMoeBalance::RankWindow rankWindow(world, home);
-    const MegaMoeBalance::RankWorkspace work(world * home, world);
+    const MegaMoeBalance::RankWorkspace work(MegaMoeBalance::RankExpertStride(world, home), world);
     assert(rankWindow.counters == world * 64 && rankWindow.counts == rankWindow.counters + 32 * 64);
     assert(rankWindow.admission >= rankWindow.counts + world * home * 4);
     assert(rankWindow.admission % 64 == 0 && rankWindow.bytes == rankWindow.admission + 64);
@@ -129,7 +129,8 @@ int main()
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 10);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);
     static_assert(!MegaMoeBalance::SupportsWorldSize(0) && !MegaMoeBalance::SupportsWorldSize(1) &&
-                  !MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(256));
+                  MegaMoeBalance::SupportsWorldSize(12) && !MegaMoeBalance::SupportsWorldSize(129) &&
+                  !MegaMoeBalance::SupportsWorldSize(256));
     static_assert(MegaMoeBalance::SupportsWorldSize(128) && MegaMoeBalance::SupportsRankPlanner(128));
     static_assert(MegaMoeBalance::SupportsRankPlanner(16));
     static_assert(!MegaMoeBalance::SupportsRankPlanner(4) && !MegaMoeBalance::SupportsRankPlanner(256));

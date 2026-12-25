@@ -25,6 +25,8 @@ __aicore__ inline void CrossRankBarrier(GM_ADDR const* regions, uint64_t counter
         WriteGmByPassDCache(remote, next);
         trace(1);
     }
+    // Every lane publishes to all its peers before waiting. A wait on an
+    // earlier peer cannot withhold a signal for a later one on the same lane.
     for (uint32_t peer = lane; peer < world; peer += workers) {
         while (!EpochReached(ReadGmByPassDCache(arrivals + peer * kReadyLineInts), next)) {
         }
