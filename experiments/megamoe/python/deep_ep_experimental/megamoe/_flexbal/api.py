@@ -247,9 +247,7 @@ class SymmBuffer(_BaseBuffer):
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if not flexbal and num_shared_experts > 1:
-                if not w8a8_training:
-                    raise ValueError("W8A8 inference accepts one local BF16 shared MLP")
+            if not flexbal and w8a8_training and num_shared_experts > 1:
                 raise ValueError("Use w8a8_train, train or full for Native with multiple shared experts")
             if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
                 raise ValueError("flexbal_owner_push requires FlexBal")
@@ -796,7 +794,8 @@ class SymmBuffer(_BaseBuffer):
                 self.group.size(),
                 self.num_max_tokens_per_rank,
                 self.mma_type == "fp8xfp4",
-                self.num_shared_experts,
+                # The W8 launch folds all local experts into one physical FFN.
+                int(self.num_shared_experts > 0) if self.mma_type == "fp8xfp8" else self.num_shared_experts,
                 self.ranks_per_node,
                 ext.ffts_config(),
                 address,

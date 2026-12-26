@@ -172,7 +172,7 @@ PYBIND11_MODULE(DEEPEP_MEGAMOE_PY_MODULE, module)
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{},
-             py::arg("udma_stages") = 0)
+             py::arg("udma_stages") = 0, py::arg("shared_x") = py::none(), py::arg("shared_out") = py::none())
 #endif
         .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),

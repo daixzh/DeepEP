@@ -62,7 +62,8 @@ public:
         c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
-        const std::vector<torch::Tensor>& shared_mx = {}, uint32_t udma_stages = 0);
+        const std::vector<torch::Tensor>& shared_mx = {}, uint32_t udma_stages = 0,
+        c10::optional<torch::Tensor> shared_x = c10::nullopt, c10::optional<torch::Tensor> shared_out = c10::nullopt);
 
     // Optimized replay is exclusive to the core W4A8 plan.
     bool optimized_available() const { return false; }

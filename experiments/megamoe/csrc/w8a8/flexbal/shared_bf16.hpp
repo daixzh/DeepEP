@@ -112,7 +112,12 @@ struct SharedBF16Launch {
         args.limit = limit;
         args.recompute = recompute;
         args.useRoutedQuantizedInput = useRoutedQuantizedX || useRoutedQuantizedDy;
-        args.x = input(0, {m, h}, "shared X");
+        // Explicit MX input is consumed through mxX only. Never treat its bytes as BF16 X.
+        if (!backward && mx && !useRoutedQuantizedX && tensors[0].scalar_type() == at::kFloat8_e4m3fn) {
+            TORCH_CHECK(tensors[0].is_same(tensors[base]), "Expected the supplied MXFP8 shared X operand");
+        } else {
+            args.x = input(0, {m, h}, "shared X");
+        }
         // The weight slots carry shape metadata in MXFP8 mode. The GEMMs consume the MX pairs below.
         if (!mx) {
             args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");

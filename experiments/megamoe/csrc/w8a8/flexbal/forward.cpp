@@ -53,7 +53,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> timer, c10::optional<torch::Tensor> shared_weight1,
     c10::optional<torch::Tensor> shared_weight2, c10::optional<torch::Tensor> shared_weight_scales1,
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
-    c10::optional<double> activation_clamp, const std::vector<torch::Tensor>& shared_mx, uint32_t udma_stages)
+    c10::optional<double> activation_clamp, const std::vector<torch::Tensor>& shared_mx, uint32_t udma_stages,
+    c10::optional<torch::Tensor> shared_x, c10::optional<torch::Tensor> shared_out)
 {
     TORCH_CHECK(!activation_clamp.has_value() || (std::isfinite(*activation_clamp) && *activation_clamp > 0.0 &&
                                                   *activation_clamp <= std::numeric_limits<float>::max()),
@@ -113,6 +114,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 
     const bool has_shared = shared_weight1.has_value();
     TORCH_CHECK(shared_weight2.has_value() == has_shared, "Supply both shared weights or neither");
+    TORCH_CHECK(shared_x.has_value() == shared_out.has_value() && (!shared_x || has_shared),
+                "Separate output requires shared X, Y and weights");
     TORCH_CHECK(shared_mx.empty() || (has_shared && (shared_mx.size() == 4 || shared_mx.size() == 6)),
                 "Expected MXFP8 shared weights and optional quantized shared X");
     torch::Tensor y = out.has_value() ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
@@ -124,12 +127,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     std::vector<torch::Tensor> shared;
     if (has_shared) {
-        TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "W8A8 shared projection requires original BF16 X");
+        const auto& sx = shared_x ? *shared_x : x;
         CheckTensor(*shared_weight2, 3, "shared_l2_weights");
-        shared = {x, *shared_weight1, *shared_weight2, torch::empty({2, bs, shared_weight2->size(2)}, x.options())};
+        shared = {sx, *shared_weight1, *shared_weight2, torch::empty({2, bs, shared_weight2->size(2)}, y.options())};
         shared.insert(shared.end(), shared_mx.begin(), shared_mx.end());
+        if (shared_out) shared.push_back(*shared_out);
     }
-    SharedBF16Launch local(shared, x, 0, StreamAllocations{}, false, false, platform_.block_dim);
+    // All shared scratch and outputs are BF16 even for prequantized routed input.
+    SharedBF16Launch local(shared, y, 0, StreamAllocations{}, false, false, platform_.block_dim);
     auto launch_tiling = tiling_;
     launch_tiling.udmaStages = udma_stages;
     launch_tiling.w8a8RowMajorWeight = row_major_weight;

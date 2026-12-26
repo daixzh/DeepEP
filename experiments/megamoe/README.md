@@ -12,9 +12,9 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
+| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 每卡 0～8 个，BF16 或 MXFP8 |
 | W8A8 FlexBal 训练 | `"fp8xfp8"`、`need_grad=True`、`flexbal=True` | `fp8_fp4_mega_moe` | 融合 MXFP8 共享专家 |
-| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe`、`mega_moe` | 训练支持一个 BF16 共享专家 |
+| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe`、`mega_moe` | 每卡 0～8 个 BF16 共享专家 |
 
 本分支新增 BF16 训练负载均衡入口 `BalancedBF16Buffer` / `balanced_bf16_mega_moe`。
 它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
@@ -79,20 +79,20 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ## 1. 输入、输出与公开接口
 
-下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
+下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个原位接口默认写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。分离输出见下文。
 
 ### 量化推理接口（W4A8、W8A8）
 
 ```python
-# 公开调用签名；原位写入 y，返回 None。
+# 常用参数，默认原位写入 y。
 def fp8_fp4_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     recipe=(1, 1, 32), activation="swiglu",
     activation_clamp=None, fast_math=True,
-    *, x=None, timer=None,
-) -> None: ...
+    *, x=None, timer=None, shared_x=None, shared_out=None,
+): ...
 ```
 
 | 参数/输入 | 类型、形状与用途 |
@@ -103,7 +103,7 @@ def fp8_fp4_mega_moe(
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。共享专家的两对权重，必须同时传入，数量与 buffer 的 S 一致；默认不使用 |
+| `shared_l1_weights / shared_l2_weights` | 两份共享权重须同时提供，数量与 S 一致。W4A8 使用 FP4 权重对，W8A8 见下文 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
@@ -144,7 +144,24 @@ buffer = SymmBuffer(
 
 量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
-#### 共享专家策略
+#### BF16 与 W8A8 融合共享推理
+
+使用 `full` 构建，设置 `need_grad=False` 与 `num_shared_experts=S`。S 为 0 时省略共享权重。S 为 1～8 时，每个共享专家使用相同的 Hs 和 Fs，两者可以独立于路由 H 和 I。权重形状为 `[S,2*Fs,Hs]` 与 `[S,Hs,Fs]`，也支持两者最后两维同时转置。W1 在每个专家内部按 Gate、Up 排列。多专家在提交前折叠为一个宽度为 `S*Fs` 的 FFN，所有 Gate 在前，所有 Up 在后。W2 沿输入维拼接。共享与路由计算在同一设备核中执行。
+
+- **同 H** 默认把共享结果加到路由结果。显式传入 `shared_x` 或 `shared_out` 会改为分离输出。**异 H** 必须传入 `shared_x[B,Hs]`。分离模式下两个入口都返回 `(y, shared_output)`，省略 `shared_out` 时自动分配 BF16 输出。输出不得与输入或彼此重叠。
+- BF16 使用 BF16 权重和输入，Hs 和 `S*Fs` 按 64 对齐。负载均衡训练 buffer 可以在 `torch.no_grad()` 下执行，保留其训练侧路由权重语义。
+- W8A8 要求 Hs、Fs 各按 64 对齐。`shared_precision="bf16"` 使用 BF16 权重和 BF16 共享输入。`"mxfp8"` 支持 BF16 权重自动量化，也可传入两个预量化的 `(E4M3, E8M0)` 权重对。尺度按逻辑 `[S,N,K/64,2]` 或 `[S,N,K/32]` 排列，数据转置时尺度仍按逻辑顺序提供。折叠仅重排量化字节和尺度，不重新量化权重。
+- W8A8 路由输入可显式传 BF16 或 `(E4M3[B,H], E8M0[B,H/32])`。MXFP8 共享输入也接受对应 Hs 的二元组。需要 BF16 共享计算且路由输入已量化时，请另外传 BF16 `shared_x`。使用位置参数入口且启用共享专家时，须显式提供 `x` 或 `shared_x`。传入 BF16 共享权重选择 MXFP8 时，量化准备带来额外开销。
+
+```python
+# buffer 已配置 S=2，sw1 和 sw2 是两个共享专家的 BF16 权重。
+y, shared_output = mega_moe(
+    x, ids, p, w1, w2, buffer, shared_l1_weights=sw1, shared_l2_weights=sw2,
+    shared_x=x_shared,
+)
+```
+
+#### W4A8 共享专家策略
 
 W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按本次实际 B 选择小 BS 或 Prefill 策略，容量 `num_max_tokens_per_rank` 不参与判断。
 
@@ -174,21 +191,21 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
 ### BF16 接口
 
-推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。推理以及仅含路由专家的训练使用 `num_shared_experts=0`，两个共享权重参数留空。
+推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。仅含路由专家的推理和训练使用 `num_shared_experts=0`，两个共享权重参数留空。
 
-融合训练配置 `num_shared_experts=1`、`need_grad=True`、`shared_gmm1_save_type="bf16"`。共享权重分别为连续 BF16 张量 `[1,2F_shared,H]` 和 `[1,H,F_shared]`，共享宽度为 64 的倍数。使用 `redispatch_x=True` 时，反向从保留的源 X 和路由状态在核内重派发。单共享专家下 `save_dispatched_x=False` 也会启用这条路径。选择保存已派发的 X 时使用 `save_dispatched_x=True, redispatch_x=False`。不融合时，原有的 `dispatch_rebuilder` 用法仍然有效。
+单共享专家融合训练配置 `num_shared_experts=1`、`need_grad=True`、`shared_gmm1_save_type="bf16"`。共享权重分别为连续 BF16 张量 `[1,2F_shared,H]` 和 `[1,H,F_shared]`，共享宽度为 64 的倍数。使用 `redispatch_x=True` 时，反向从保留的源 X 和路由状态在核内重派发。单共享专家下 `save_dispatched_x=False` 也会启用这条路径。选择保存已派发的 X 时使用 `save_dispatched_x=True, redispatch_x=False`。不融合时，原有的 `dispatch_rebuilder` 用法仍然有效。
 
 显式输入接口 `y, counts = mega_moe(x, ids, p, w1, w2, buffer, shared_l1_weights=sw1, shared_l2_weights=sw2)` 保持缓冲区输入不变。两种接口均可传入 `weight_grad_out=(dw1, dw2)`，融合训练还支持 `(dw1, dw2, dsw1, dsw2)`。这些张量须与对应权重的形状、设备和 BF16 类型一致，连续、无重叠且不要求梯度。反向覆盖指定输出，相应权重不再通过 autograd 累加梯度。
 
 ```python
-# 公开调用签名；原位写入 y，返回 None。
+# 常用参数，默认原位写入 y。
 def bf16_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     activation="swiglu", activation_clamp=None, fast_math=True,
-    *, weight_grad_out=None,
-) -> None: ...
+    *, weight_grad_out=None, shared_x=None, shared_out=None,
+): ...
 ```
 
 | 参数 | 类型、形状与用途 |
@@ -312,8 +329,8 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 ```json
 {
-  "hosts": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"],
-  "master": "192.0.2.1"
+  "hosts": ["<node-1>", "<node-2>", "<node-3>", "<node-4>"],
+  "master": "<node-1>"
 }
 ```
 

@@ -235,12 +235,9 @@ class SymmBuffer:
                 raise ValueError("redispatch_x requires BF16 training")
             if shared_gmm1_save_type != "bf16":
                 raise ValueError("shared_gmm1_save_type must be bf16")
-            if bf16 and num_shared_experts:
-                if not need_grad:
-                    raise ValueError("Fused BF16 requires need_grad=True")
-                if not save_dispatched_x:
-                    redispatch_x = True
-            elif mma_type != "fp8xfp4" and num_shared_experts:
+            if bf16 and need_grad and num_shared_experts and not save_dispatched_x:
+                redispatch_x = True
+            elif mma_type not in ("fp8xfp4", "bf16xbf16") and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if num_experts % size or num_experts // size > (64 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {64 if bf16 else 128} local experts")
@@ -798,7 +795,7 @@ def mega_moe(
             weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
             shared_x=shared_x, shared_out=shared_out,
         )
-    if any(v is not None for v in (shared_x, shared_out, weight_grad_dtype, weight_grad_out)):
+    if weight_grad_dtype is not None or weight_grad_out is not None:
         raise ValueError("Training arguments require W8A8 training")
     return _run(
         x,
@@ -812,6 +809,8 @@ def mega_moe(
         out=out,
         timer=timer,
         activation_clamp=activation_clamp,
+        shared_x=shared_x,
+        shared_out=shared_out,
     )
 
 
@@ -829,6 +828,8 @@ def _run(
     timer=None,
     cumulative_stats=None,
     activation_clamp=None,
+    shared_x=None,
+    shared_out=None,
 ):
     import torch
 
@@ -848,16 +849,6 @@ def _run(
     shared = (None, None, None, None)
     if (shared_l1_weights is None) != (shared_l2_weights is None):
         raise ValueError("Supply both shared weight pairs, or neither")
-    if shared_l1_weights is not None and w8:
-        if data.dtype != torch.bfloat16 or scales is not None:
-            raise ValueError("Pass original BF16 x for the BF16 shared expert")
-        if not isinstance(shared_l1_weights, torch.Tensor) or not isinstance(shared_l2_weights, torch.Tensor):
-            raise TypeError("W8A8 shared weights are BF16 tensors")
-        shared = (shared_l1_weights, shared_l2_weights, None, None)
-    elif shared_l1_weights is not None:
-        sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
-        sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
-        shared = (sw1, sw2, ss1, ss2)
     b = sym_buffer
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
         raise ValueError("x must be nonempty [BS,H] within the buffer capacity")
@@ -868,8 +859,23 @@ def _run(
         _routed_weight_layout(w1, w2, (expected[0], b.hidden, b.intermediate_hidden))
     if (not w8 and tuple(w1.shape[:2]) != expected) or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
-    if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
-        raise ValueError("Shared expert count does not match the buffer configuration")
+    planes = mx_input = separate_io = ()
+    if w8 and shared_l1_weights is not None:
+        from ._shared_inference import prepare
+
+        shared, planes, mx_input, separate_io = prepare(
+            b, data, scales, shared_l1_weights, shared_l2_weights, shared_x, shared_out,
+            (out, cumulative_stats, data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer),
+        )
+    else:
+        if shared_x is not None or shared_out is not None:
+            raise ValueError("Separate outputs require W8A8 shared weights")
+        if shared_l1_weights is not None:
+            sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
+            sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
+            shared = (sw1, sw2, ss1, ss2)
+        if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
+            raise ValueError("Shared expert count does not match the buffer configuration")
     expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
@@ -933,8 +939,13 @@ def _run(
                 if shared[0] is not None and b.shared_precision == "mxfp8":
                     from ._flexbal._w8a8 import _shared_operand
 
-                    shared_mx = (*_shared_operand(shared[0]), *_shared_operand(shared[1]))
-                native_args = (False, activation_clamp, shared_mx, b._udma_stages)
+                    # Only a routed BF16 input is quantized by the inline dispatch stage.
+                    if separate_io and not mx_input:
+                        mx_input = _shared_operand(separate_io[0])
+                    if not planes:
+                        planes = (*_shared_operand(shared[0]), *_shared_operand(shared[1]))
+                    shared_mx = (*mx_input, *planes)
+                native_args = (False, activation_clamp, shared_mx, b._udma_stages, *separate_io)
             else:
                 b._prepare(data.shape[0])
             result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args)
@@ -946,6 +957,10 @@ def _run(
         caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)
+        if separate_io:
+            # A supplied output may have been allocated on a third stream.
+            separate_io[1].record_stream(caller)
+            return result[0], separate_io[1]
         return result
 
 
@@ -1010,10 +1025,12 @@ def fp8_fp4_mega_moe(
     shared_x=None,
     shared_out=None,
 ) -> None:
-    """Write BF16 y in place, return None; accumulate stats if supplied.
+    """Write BF16 y in place and accumulate stats if supplied.
+
+    Separate W8A8 outputs return (y, shared_out). Otherwise return None.
 
     Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
-    x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
+    x can be BF16 [BS,H] or an explicit W8A8 (E4M3, E8M0) pair;
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
     """
@@ -1027,7 +1044,7 @@ def fp8_fp4_mega_moe(
             weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
         )
     if any(value is not None for value in (
-        shared_x, shared_out, prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
+        prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
     )):
         raise ValueError("Training arguments require W8A8 training")
     if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
@@ -1040,9 +1057,14 @@ def fp8_fp4_mega_moe(
     if y.ndim != 2 or y.dtype != torch.bfloat16:
         raise ValueError("y must be BF16 [BS,H]")
     bs = y.shape[0]
-    if x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
+    if x is None and sym_buffer.mma_type == "fp8xfp8" and shared_l1_weights is not None and shared_x is None:
+        raise ValueError("Pass original BF16 x or an explicit MXFP8 input for shared experts")
+    if isinstance(x, tuple) and sym_buffer.mma_type == "fp8xfp8":
+        if tuple(_pair(x, "x")[0].shape) != (bs, sym_buffer.hidden):
+            raise ValueError("Expected MXFP8 x [BS,H]")
+    elif x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
-    _run(
+    result = _run(
         (sym_buffer.x[:bs], sym_buffer.x_sf[:bs]) if x is None else x,
         sym_buffer.topk_idx[:bs],
         sym_buffer.topk_weights[:bs],
@@ -1054,7 +1076,11 @@ def fp8_fp4_mega_moe(
         out=y,
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
+        shared_x=shared_x,
+        shared_out=shared_out,
     )
+    if shared_x is not None or shared_out is not None:
+        return result
 
 
 def bf16_mega_moe(
