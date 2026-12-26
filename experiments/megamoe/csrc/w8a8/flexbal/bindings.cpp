@@ -131,6 +131,11 @@ PYBIND11_MODULE(DEEPEP_MEGAMOE_PY_MODULE, module)
     module.def("buffer_size", &deepep::megamoe_flexbal::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false);
 #endif
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+    module.def("buffer_size", &deepep::megamoe_flexbal::buffer_size,
+               py::arg("world"), py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
+               py::arg("require_optimized") = false);
+#endif
     module.def("w8a8_training_buffer_size", &deepep::megamoe_flexbal::w8a8_training_buffer_size, py::arg("ep"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
                py::arg("save_dispatched_x") = true);
