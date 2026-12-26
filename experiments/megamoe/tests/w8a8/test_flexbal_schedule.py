@@ -13,7 +13,7 @@ CSRC = HERE.parents[1] / "csrc"
 FLEX = CSRC / "w8a8" / "flexbal"
 
 
-def _run_device_fixture(tmp_path, fixture, *, product=False):
+def _run_device_fixture(tmp_path, fixture, w8a8_includes, *, product=False):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
@@ -21,12 +21,8 @@ def _run_device_fixture(tmp_path, fixture, *, product=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     # Mirror the FlexBal target and its quoted includes without a device build.
-    common = Path("kernels/mega_moe/common")
-    shutil.copytree(FLEX / common, tmp_path / common)
-    for name in ("mega_moe_transport.hpp", "mega_moe_flexbal_training.hpp", "mega_moe_balance_layout.hpp"):
-        shutil.copyfile(CSRC / common / name, tmp_path / common / name)
     command.append("-DDEEPEP_MEGAMOE_W8A8_FLEXBAL=1")
-    command.extend(["-iquote", str(HERE.parents[3]), "-I" + str(tmp_path), "-I" + str(FLEX)])
+    command.extend(["-iquote", str(HERE.parents[3]), "-I" + str(tmp_path), *[f"-I{d}" for d in w8a8_includes["flexbal"]]])
     if product:
         command.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     # Zig c++ -O2 sets NDEBUG. Host fixtures require assertions.
@@ -35,12 +31,12 @@ def _run_device_fixture(tmp_path, fixture, *, product=False):
     subprocess.run([str(exe)], check=True, timeout=45)
 
 
-def test_backward_dy_pipe(tmp_path):
-    _run_device_fixture(tmp_path, "dy_pipe")
+def test_backward_dy_pipe(tmp_path, w8a8_includes):
+    _run_device_fixture(tmp_path, "dy_pipe", w8a8_includes)
 
 
 @pytest.mark.parametrize("product", [False, True])
-def test_replica_dy_dispatch(tmp_path, product):
+def test_replica_dy_dispatch(tmp_path, w8a8_includes, product):
     """Run the actual W2/dY scheduler with host event and publication checks."""
     stage = FLEX / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
     source = stage.read_text(encoding="utf-8")
@@ -55,4 +51,4 @@ def test_replica_dy_dispatch(tmp_path, product):
     last_call = source.index("DispatchTiles(0U, a.experts, 0U);", dispatch)
     finish = source.index("}", last_call) + 1
     (tmp_path / "dispatch_passes.inc").write_text(source[start:end] + "\n" + source[dispatch:finish], encoding="utf-8")
-    _run_device_fixture(tmp_path, "replica_dy", product=product)
+    _run_device_fixture(tmp_path, "replica_dy", w8a8_includes, product=product)

@@ -101,7 +101,7 @@ print("backward", _C.flexbal_backward_transport_flags())
 这些值只用于核对。出现差异先查实际 wheel、环境覆盖、保存布局、权重注册和重算设置，避免强填掩码掩盖错误。
 
 - [前向](../csrc/w8a8/flexbal/forward.cpp)可在非零 clamp 下使用完整流水。BF16 保存不需要 MXFP8 批量量化，故前向标志少了 `kFlexSaveBatch`（512）。不可强开该位。
-- [反向](../csrc/w8a8/flexbal/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp)判断已保存 Gate/Up、外置共享 dY、Xᵀ、dYᵀ 及 scale、非转置 dW 等实际条件。满足时复用 Xᵀ 条带、dW1 提前计算、整行 dX 发送和共享 dX 合并累加。共享量化的耗时仍计入完整 Event。
+- [反向](../csrc/w8a8/common/kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp)判断已保存 Gate/Up、外置共享 dY、Xᵀ、dYᵀ 及 scale、非转置 dW 等实际条件。满足时复用 Xᵀ 条带、dW1 提前计算、整行 dX 发送和共享 dX 合并累加。共享量化的耗时仍计入完整 Event。
 - [传输策略](../csrc/w8a8/flexbal/flexbal_train_policy.hpp)启用 dP 交接与重叠，FP32 dW 按块累加、复用归主列表，保持 BF16 专用 SUM 关闭。`c3934e0f` 当时没有启用副本 dW GET，当前默认允许用备用 QP 异步归主。其他布局可能选用混合 W1ᵀ 预取和备用 QP 归主，不能要求所有 EP 使用相同标志。
 
 ## 4. 复现 EP32 P50-corr

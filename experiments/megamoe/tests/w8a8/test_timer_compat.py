@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 from deep_ep_experimental.megamoe.timer.bf16 import protocol as p
 from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 from deep_ep_experimental.megamoe.timer.bf16.trace_parser import decode
@@ -20,7 +22,7 @@ KERNELS = Path(__file__).resolve().parents[2] / "csrc/w8a8"
 
 @pytest.mark.parametrize("abi", ["native", "flexbal"])
 def test_device_timer_enums(abi):
-    header = (KERNELS / abi / "kernels/mega_moe/timer/ascend_timer.hpp").read_text(encoding="utf-8")
+    header = read_source(KERNELS / abi / "kernels/mega_moe/timer/ascend_timer.hpp")
     for kind, expected in (("FixedTiming", p.W8A8_FIXED_NAMES),
                            ("DynamicTimingType", p.dynamic_names(36 if abi == "native" else 46))):
         body = re.search(r"enum " + kind + r"\s*\{(.*?)\};", header, re.S)[1]

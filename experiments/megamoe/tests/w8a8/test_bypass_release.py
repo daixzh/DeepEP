@@ -2,6 +2,9 @@ from pathlib import Path
 import re
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
+
 ROOT = Path(__file__).resolve().parents[2] / "csrc"
 BF16 = ROOT / "kernels/mega_moe"
 FLEX = ROOT / "w8a8/flexbal/kernels/mega_moe"
@@ -22,7 +25,7 @@ NATIVE = ROOT / "w8a8/native/kernels/mega_moe"
     (NATIVE, "stage/mega_moe_w8a8_schedule_backward.hpp", "dst, int32_t(pendingSequence)"),
 ])
 def test_cross_core_bypass_release_fences(root, path, target):
-    text = (root / path).read_text(encoding="utf-8")
+    text = read_source(root / path)
     start = text.index("WriteGmByPassDCache(" + target)
     end = text.index(";", start) + 1
     fence = r"DataSyncBarrier<(?:AscendC::)?MemDsbT::ALL>\(\);"

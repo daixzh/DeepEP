@@ -7,6 +7,8 @@ import subprocess
 
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 
 HERE = Path(__file__).resolve().parent
 CSRC = HERE.parents[1] / "csrc"
@@ -19,7 +21,7 @@ def test_count_tags_use_physical_input_epoch():
         assert f"ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, {lane})" in send
     for variant in ("flexbal", "native"):
         kernels = CSRC / "w8a8" / variant / "kernels/mega_moe"
-        dispatch = (kernels / "stage/mega_moe_token_dispatch.hpp").read_text(encoding="utf-8")
+        dispatch = read_source(kernels / "stage/mega_moe_token_dispatch.hpp")
         assert "ForwardCountTag<false>(params.peermemInfo.rankSyncInWorldPtr, 0U)" in dispatch
 
 
@@ -37,7 +39,7 @@ def test_forward_rank_sync(tmp_path, variant):
         assert "#define DEEPEP_MEGAMOE_W8A8_TRAINING 1" in entry
         command.append("-DDEEPEP_MEGAMOE_W8A8_TRAINING=1")
 
-    source = (kernels / "common/mega_moe_utils.hpp").read_text(encoding="utf-8")
+    source = read_source(kernels / "common/mega_moe_utils.hpp")
     wait = source.index("__aicore__ inline void GmSignalWaitBarrier(")
     start = source.index("__aicore__ inline void Bf16CrossRankSyncInWorldSize(")
     end = source.index("template <AscendC::HardEvent event, int32_t eventId>", start)

@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 from deep_ep_experimental.megamoe._flexbal.balancing_plan import (
     _proportional_source_quota,
     plan_from_quota,
@@ -143,7 +145,7 @@ def test_cross_core_bypass_release_fences():
         ),
     ]
     for path, anchor, needles, min_count in checks:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = read_source(path).splitlines()
         hits = [i for i, line in enumerate(lines) if anchor in line]
         assert len(hits) == 1, f"{path.name}: expected 1 anchor match for {anchor!r}, got {len(hits)}"
         window = "\n".join(lines[max(0, hits[0] - 8) : min(len(lines), hits[0] + 6)])
@@ -167,7 +169,7 @@ def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
 
 
 def _check_flag_acquires(root):
-    utils = (root / "common" / "mega_moe_utils.hpp").read_text(encoding="utf-8")
+    utils = read_source(root / "common" / "mega_moe_utils.hpp")
     for fn in ("WaitUntilGmFlagIsNonZero", "WaitUntilGmFlagEquals", "WaitUntilGmFlagAtLeast"):
         idx = utils.index(f"void {fn}(")
         body = utils[idx : utils.index("\n}", idx)]
@@ -220,7 +222,7 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
     wave = (flex / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "DataSyncBarrier<MemDsbT::ALL>();\n                        RunSharedMxDown(true);" in wave
 
-    gmm1 = (flex / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    gmm1 = read_source(flex / "stage" / "mega_moe_gmm1_activation.hpp")
     assert (
         "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
         "                        prefetchedGroup = mLoc / config.tileM;"
@@ -232,7 +234,7 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
         "                return;\n            }"
     ) in gmm1
 
-    gmm2 = (flex / "stage" / "mega_moe_gmm2_combine.hpp").read_text(encoding="utf-8")
+    gmm2 = read_source(flex / "stage" / "mega_moe_gmm2_combine.hpp")
     assert (
         "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
         "                        prefetchedGroup = group;"
@@ -255,7 +257,7 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
     assert f"if (nextReady) {_ACQUIRE}" in db
 
     native = csrc / "w8a8" / "native" / "kernels" / "mega_moe"
-    ngmm1 = (native / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    ngmm1 = read_source(native / "stage" / "mega_moe_gmm1_activation.hpp")
     assert (
         "if (headReady) {\n                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
         "                    lastWaveWaited = group;"
@@ -383,7 +385,7 @@ def test_shared_down_and_input_handshake_acquire_before_load():
     assert _body(tokens, fast) == f"{_ACQUIRE} groupReady = true;"
     assert tokens.index(fast) < tokens.index("DataCopy(sharedBuf, sharedGm[")
     assert "WaitUntilGmFlagAtLeast(context.sharedDownReady" in _body(tokens, "if (!sharedIssued)")
-    utils = (_STAGE.parent / "common/mega_moe_utils.hpp").read_text(encoding="utf-8")
+    utils = read_source(_STAGE.parent / "common/mega_moe_utils.hpp")
     sync = _body(utils, "template <bool Aiv1Only>")
     arrival = "SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);"
     assert sync.count(arrival) == 2 and sync.endswith(f"{arrival} {_ACQUIRE}")

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 
 CSRC = Path(__file__).resolve().parents[2] / "csrc"
 BF16 = CSRC / "kernels" / "mega_moe"
@@ -31,12 +33,12 @@ def test_counter_and_fix_publication_order():
         (BF16 / "mega_moe_bf16_backward.hpp", "AtomicAdd(doReleased,"),
         (BF16 / "epilogue/block_epilogue_swiglu_bf16.hpp", "AscendC::AtomicAdd(groupFlagListGmAddr_"),
     ):
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = read_source(path).splitlines()
         index, = (i for i, line in enumerate(lines) if anchor in line)
         for offset in (-1, 1):
             assert "MemDsbT::ALL>" in lines[index + offset], (path, anchor, offset)
     for path in (NATIVE / "common/mega_moe_types.hpp", BF16 / "common/mega_moe_fix_carry.hpp"):
-        text = path.read_text(encoding="utf-8")
+        text = read_source(path)
         start = text.index("AscendC::WaitFlag<AscendC::HardEvent::FIX_S>")
         batch = text[start : text.index("count = 0;", start)]
         assert batch.index("MemDsbT::ALL>") < batch.index("if (tag)") < batch.rindex("MemDsbT::ALL>")

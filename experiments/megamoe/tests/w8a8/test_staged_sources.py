@@ -5,6 +5,8 @@ import re
 
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 
 CSRC = Path(__file__).resolve().parents[2] / "csrc"
 
@@ -19,10 +21,14 @@ def test_w8a8_include_trees(w8a8_includes, variant):
             assert any(root == layer or layer in root.parents for layer in layers[:2])
     for header, expected in (
         ("context_upload.hpp", CSRC),
+        ("kernels/mega_moe/mega_moe_wave_a8w8.hpp", layers[0]),
+        ("kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp", layers[0]),
+        ("kernels/mega_moe/stage/mega_moe_token_dispatch.hpp", layers[1]),
+        ("kernels/mega_moe/stage/mega_moe_w8a8_dispatch_backward.hpp", layers[1]),
         ("kernels/mega_moe/common/mega_moe_balance_layout.hpp", CSRC),
         ("kernels/mega_moe/common/mega_moe_workspace.hpp", layers[1]),
-        ("kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp", layers[0]),
-        ("kernels/common/mega_moe_peer_rows.hpp", layers[0]),
+        ("kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp", layers[1]),
+        ("kernels/common/mega_moe_peer_rows.hpp", layers[1]),
     ):
         assert next(d / header for d in roots if (d / header).is_file()) == expected / header
 
@@ -54,10 +60,7 @@ def test_no_cross_abi_shadowing(w8a8_includes, variant):
         if source in visited:
             continue
         visited.add(source)
-        text = source.read_text(encoding="utf-8")
-        if variant == "flexbal":
-            # Ignore BF16-only include blocks in the shared planner/host.
-            text = re.sub(r"^#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL\n(?:#include [^\n]+\n)+#endif$", "", text, flags=re.M)
+        text = read_source(source, variant=variant)
         for delimiter, name in re.findall(r'^\s*#\s*include\s*(["<])([^">]+)', text, re.M):
             paths = [source.parent, *roots] if delimiter == '"' else roots
             match = next(((d / name).resolve() for d in paths if (d / name).is_file()), None)

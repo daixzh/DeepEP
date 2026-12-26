@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 import unittest
 
+if __name__ == "__main__" and not __package__:
+    from _sources import read_source
+else:
+    from experiments.megamoe.tests.w8a8._sources import read_source
+
 
 CSRC = Path(__file__).resolve().parents[2] / "csrc"
 KERNEL = Path("kernels/mega_moe")
@@ -18,13 +23,13 @@ SHARED_MX = CSRC / "w8a8/common/shared_bf16_mx.hpp"
 
 
 def code(path):
-    source = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+    source = re.sub(r"//[^\n]*", "", read_source(path))
     return re.sub(r"\s+", "", source)
 
 
 def math_ops(path, function):
     """Compare vector arithmetic, excluding memory accesses and scheduling."""
-    source = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+    source = re.sub(r"//[^\n]*", "", read_source(path))
     body = re.search(r"\bvoid\s+" + function + r"\(.*?\n    }", source, re.S)[0]
     return re.findall(r"Reg::((?:Div|Mul|Cast)[^;]*);", re.sub(r"\s+", "", body))
 

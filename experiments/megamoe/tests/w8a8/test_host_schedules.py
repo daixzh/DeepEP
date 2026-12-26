@@ -7,6 +7,8 @@ import subprocess
 
 import pytest
 
+from experiments.megamoe.tests.w8a8._sources import read_source
+
 
 HERE = Path(__file__).resolve().parent
 MEGAMOE = HERE.parents[1]
@@ -90,8 +92,8 @@ def test_forward_save_batch(tmp_path, run_fixture):
     # Compile the real save path including the legacy fallback. Stub only
     # the hardware vector ops and AscendC DMA/event primitives on the host.
     device = FLEX / "kernels/mega_moe"
-    encoder = (device / "epilogue/block_saved_gate_up_mxfp8.hpp").read_text(encoding="utf-8")
-    stage = (device / "stage/mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    encoder = read_source(device / "epilogue/block_saved_gate_up_mxfp8.hpp")
+    stage = read_source(device / "stage/mega_moe_gmm1_activation.hpp")
     head = encoder[encoder.index("namespace MegaMoeBF16Impl"):encoder.index("    __aicore__ inline void ComputeClipMasks")]
     store = encoder[encoder.index("    __aicore__ inline void Store("):encoder.index("    __aicore__ inline void Quantize(")]
     entry = stage[stage.index("__aicore__ inline bool SaveCanonicalGateUp("):]
