@@ -131,6 +131,7 @@ class SymmBuffer(_BaseBuffer):
     With fused MXFP8 shared and redispatch, shared_weight_quant="2d" selects
     32x32 block scales for the BF16 shared weights supplied to the operator.
     W8A8 training defaults to eight ranks per node. Pass the actual count for other layouts.
+    The legacy backward_dispatch_qp_weights keyword is accepted and ignored. SHMEM assigns the physical QPs.
     """
 
     _training_api = sys.modules[__name__]
@@ -199,8 +200,6 @@ class SymmBuffer(_BaseBuffer):
                 ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
-        qp_weights = ()
-        auto_qps = 0
         if gmm1_save_type is None:
             gmm1_save_type = "bf16"
         error = None
@@ -336,10 +335,9 @@ class SymmBuffer(_BaseBuffer):
                         or placement_cost is not None or flexbal_planner != "device"):
                     raise ValueError("flexbal_dev requires proportional device FlexBal with fused shared replay")
                 if (shared_precision != "mxfp8" or shared_weight_quant != "2d" or gmm1_save_type == "none"
-                        or shared_gmm1_save_type != "bf16" or dispatch_bf16 or udma_stages != 31
-                        or backward_dispatch_qp_weights is not None):
+                        or shared_gmm1_save_type != "bf16" or dispatch_bf16 or udma_stages != 31):
                     raise ValueError("flexbal_dev requires 2D MXFP8, BF16 or MXFP8 routed and BF16 shared Gate/Up, "
-                                     "and all five UDMA stages without QP overrides")
+                                     "and all five UDMA stages")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
@@ -360,23 +358,6 @@ class SymmBuffer(_BaseBuffer):
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
-            qp_weight_path = (w8a8_training and udma_stages & (1 << 3) and
-                              gmm1_save_type != "none" and not dispatch_bf16)
-            if isinstance(backward_dispatch_qp_weights, str) and backward_dispatch_qp_weights == "auto":
-                if qp_weight_path and 0 < ranks_per_node < size:
-                    qp_count = _extension().training_udma_qps()
-                    auto_qps = qp_count if size > qp_count else 0
-            elif backward_dispatch_qp_weights is not None:
-                if not qp_weight_path:
-                    raise ValueError("QP weights require saved Gate/Up and UDMA dY Dispatch with MXFP8 transport")
-                if not 0 < ranks_per_node < size:
-                    raise ValueError("QP weights require a multi-node EP group with explicit ranks_per_node")
-                qp_count = _extension().training_udma_qps()
-                qp_weights = tuple(backward_dispatch_qp_weights)
-                if size <= qp_count or len(qp_weights) != qp_count:
-                    raise ValueError("QP weights require one weight per local QP and more EP ranks than QPs")
-                for weight in qp_weights:
-                    integer("backward_dispatch_qp_weights entry", weight, 1, 255)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -408,7 +389,6 @@ class SymmBuffer(_BaseBuffer):
             config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
                        flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
                        fuse_shared_and_redispatch, placement_cost)
-        # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
         if bf16:
@@ -497,7 +477,6 @@ class SymmBuffer(_BaseBuffer):
             self._sequence = self._gradient_epoch = 0
             self._balance_offset = balance_offset - forward_bytes
         self._udma_stages = udma_stages
-        self._backward_dispatch_qp_weights = qp_weights
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self._w8a8_training = w8a8_training
@@ -526,11 +505,6 @@ class SymmBuffer(_BaseBuffer):
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
-        route_log = None
-        if auto_qps:
-            from .._dispatch_qp_routes import DispatchQpRouteLog
-
-            route_log = DispatchQpRouteLog()
         udma_qps = ext.training_udma_qps() if udma_stages else 0
         if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
             # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
@@ -550,8 +524,6 @@ class SymmBuffer(_BaseBuffer):
         if self._symmetric_weight_arena is not None:
             arena = self._symmetric_weight_arena
             self._symmetric_weight_range = arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size
-        if route_log is not None:
-            self._backward_dispatch_qp_weights = route_log.weights(self._runtime.rank, size, ranks_per_node, auto_qps)
         if flexbal:
             address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             try:
@@ -882,9 +854,6 @@ class SymmBuffer(_BaseBuffer):
             plan = None
             error = None
             try:
-                topology = {}
-                if self._backward_dispatch_qp_weights:
-                    topology["dispatch_qp_weights"] = self._backward_dispatch_qp_weights
                 plan = ext.W8A8BackwardPlan(
                     address + self._w8a8_forward_bytes,
                     runtime.native.capacity - self._w8a8_forward_bytes,
@@ -897,7 +866,6 @@ class SymmBuffer(_BaseBuffer):
                     value,
                     ext.ffts_config(),
                     self.ranks_per_node,
-                    **topology,
                 )
             except (TypeError, ValueError, RuntimeError) as failure:
                 error = str(failure)

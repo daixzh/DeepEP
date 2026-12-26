@@ -14,7 +14,7 @@
 namespace {
 using U = uint32_t;
 struct Params {
-    U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8, dispatchQpPlan = 0;
+    U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8;
     U udmaStages = 1;
     bool balanceMap = true, flexbalFastPath = true;
 };
@@ -55,13 +55,9 @@ struct FusedTrain {
     U Rows(U e) const { return rows.at(e); }
     U Begin(U e) const { U n = 0; for (U i = 0; i < e; ++i) n += Rows(i); return n; }
     U Total() const { return Begin(a.experts); }
-    U SourceRow(U e, U peer) const { return Rows(e) * peer / a.world; }
-    U BackwardUdmaQueue() const { return lane; }
     U I32(U ptr, uint64_t i) const {
-        if (!ptr) return 0;
-        if (i < 32) return (i + 7) % 32;
-        const U n = i - 32;
-        return n + n / 3;  // One extra weight on every third lane.
+        assert(ptr == a.maps && i < Total());
+        return ptr ? (a.rank + 1) % a.world : a.rank;
     }
     void PrepareWavePlans() { assert(++plans == 1); }
     void ReplayBeforeDispatch() { assert(false); }
@@ -85,7 +81,8 @@ struct FusedTrain {
         prefix += (m + 255) / 256;
         return {m, a.ffn, GetBlockNum(), m / 3, preceding};
     }
-    void DispatchDy(U e, U first, U count, U&, bool) {
+    void DispatchDy(U e, U first, U count, U&, bool remote) {
+        assert(remote == bool(a.maps));
         assert(credits == 3 && count && first + count <= Rows(e));
         for (U i = 0; i < count; ++i) assert(++covered.at(Begin(e) + first + i) == 1);
     }
@@ -114,9 +111,9 @@ struct FusedTrain {
 void Run(U world, U ffn, std::vector<U> guests, bool pair)
 {
     const U home = 256 / world;
-    for (U weighted : {0U, 1U}) {
+    for (U remote : {0U, 1U}) {
         FusedTrain op{{world, 2 * home, ffn}};
-        op.a.dispatchQpPlan = weighted;
+        op.a.maps = remote;
         op.rows.resize(2 * home);
         for (U e = 0; e < home; ++e) op.rows[e] = e % 3 ? 257U : 0U;
         std::copy(guests.begin(), guests.end(), op.rows.begin() + home);

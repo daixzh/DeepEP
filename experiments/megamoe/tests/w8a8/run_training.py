@@ -56,11 +56,6 @@ def arguments():
         "backward-combine",
     ):
         parser.add_argument("--" + stage, choices=("mte", "udma"))
-    parser.add_argument(
-        "--backward-dispatch-qp-weights",
-        type=lambda value: value if value == "auto" else tuple(map(int, value.split(","))),
-        help="auto from this rank's SHMEM route log, or comma-separated weights in physical QP order",
-    )
     parser.add_argument("--shared-expert", choices=("off", "fused", "separate"), default="off")
     parser.add_argument("--shared-precision", choices=("mxfp8", "bf16"), default="mxfp8")
     parser.add_argument("--shared-backward", choices=("fused", "framework"), default="framework")
@@ -355,7 +350,6 @@ def main():
             backward_redispatch=args.backward_redispatch,
             backward_dispatch=args.backward_dispatch,
             backward_combine=args.backward_combine,
-            backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
         )
         _w8a8 = w8a8_module(op)
         if shared_blocks is not None:

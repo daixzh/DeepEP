@@ -109,6 +109,7 @@ class SymmBuffer(_BaseBuffer):
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable forwards retain independent states for their backwards.
     W8A8 training defaults to eight ranks per node. Pass the actual count for other layouts.
+    The legacy backward_dispatch_qp_weights keyword is accepted and ignored. SHMEM assigns the physical QPs.
     """
 
     _training_api = sys.modules[__name__]
@@ -170,8 +171,6 @@ class SymmBuffer(_BaseBuffer):
             ranks_per_node = 8 if bf16_training or w8a8_training else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = 0
-        qp_weights = ()
-        auto_qps = 0
         if gmm1_save_type is None:
             gmm1_save_type = "bf16"
         error = None
@@ -264,23 +263,6 @@ class SymmBuffer(_BaseBuffer):
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
-            qp_weight_path = (w8a8_training and udma_stages & (1 << 3) and
-                              gmm1_save_type != "none" and not dispatch_bf16)
-            if isinstance(backward_dispatch_qp_weights, str) and backward_dispatch_qp_weights == "auto":
-                if qp_weight_path and 0 < ranks_per_node < size:
-                    qp_count = _extension().training_udma_qps()
-                    auto_qps = qp_count if size > qp_count else 0
-            elif backward_dispatch_qp_weights is not None:
-                if not qp_weight_path:
-                    raise ValueError("QP weights require saved Gate/Up and UDMA dY Dispatch with MXFP8 transport")
-                if not 0 < ranks_per_node < size:
-                    raise ValueError("QP weights require a multi-node EP group with explicit ranks_per_node")
-                qp_count = _extension().training_udma_qps()
-                qp_weights = tuple(backward_dispatch_qp_weights)
-                if size <= qp_count or len(qp_weights) != qp_count:
-                    raise ValueError("QP weights require one weight per local QP and more EP ranks than QPs")
-                for weight in qp_weights:
-                    integer("backward_dispatch_qp_weights entry", weight, 1, 255)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -307,7 +289,6 @@ class SymmBuffer(_BaseBuffer):
             route_weight_before_quant,
             variable_token_counts,
         )
-        # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
         if bf16:
@@ -360,7 +341,6 @@ class SymmBuffer(_BaseBuffer):
         self.shared_forward = None
         self.dispatch_bf16 = dispatch_bf16
         self._udma_stages = udma_stages
-        self._backward_dispatch_qp_weights = qp_weights
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -378,11 +358,6 @@ class SymmBuffer(_BaseBuffer):
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
-        route_log = None
-        if auto_qps:
-            from .._dispatch_qp_routes import DispatchQpRouteLog
-
-            route_log = DispatchQpRouteLog()
         self._runtime = _MegaRuntime(
             group,
             capacity,
@@ -393,8 +368,6 @@ class SymmBuffer(_BaseBuffer):
             udma_qps=ext.training_udma_qps() if udma_stages else 0,
             debug_collectives=debug_collectives,
         )
-        if route_log is not None:
-            self._backward_dispatch_qp_weights = route_log.weights(self._runtime.rank, size, ranks_per_node, auto_qps)
         if bf16:
             self._runtime.barrier()
 
@@ -516,9 +489,6 @@ class SymmBuffer(_BaseBuffer):
             plan = None
             error = None
             try:
-                topology = {}
-                if self._backward_dispatch_qp_weights:
-                    topology["dispatch_qp_weights"] = self._backward_dispatch_qp_weights
                 plan = ext.W8A8BackwardPlan(
                     address + self._w8a8_forward_bytes,
                     runtime.native.capacity - self._w8a8_forward_bytes,
@@ -531,7 +501,6 @@ class SymmBuffer(_BaseBuffer):
                     value,
                     ext.ffts_config(),
                     self.ranks_per_node,
-                    **topology,
                 )
             except (TypeError, ValueError, RuntimeError) as failure:
                 error = str(failure)

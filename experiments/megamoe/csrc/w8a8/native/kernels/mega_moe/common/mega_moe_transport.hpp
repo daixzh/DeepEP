@@ -64,7 +64,7 @@ bool IsSmallLocalW8A8Group(uint32_t world, uint32_t ranksPerNode)
 }
 
 // Permute logical GET work only. The physical worker still owns its QP, quiet
-// and completion flags. A custom QP plan already defines the lane assignment.
+// and completion flags.
 template <class T>
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
@@ -72,7 +72,7 @@ __aicore__
 #endif
 uint32_t W8A8GetSourceWorker(const T& a, uint32_t worker, uint32_t workers, Stage stage)
 {
-    if (!UseW8A8UdmaSchedule(a.udmaStages) || !(a.udmaStages & stage) || a.dispatchQpPlan ||
+    if (!UseW8A8UdmaSchedule(a.udmaStages) || !(a.udmaStages & stage) ||
         !a.ranksPerNode || a.world <= a.ranksPerNode || (a.ranksPerNode | a.world | workers) % 8U ||
         worker >= workers)
         return worker;

@@ -236,9 +236,9 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
     const uint32_t parts = (workers + a.world - 1U) / a.world;
     const uint32_t rows = Rows(expert);
 #ifdef DEEPEP_MEGAMOE_UDMA
-    // Only complete teams can lend lanes. Keep self copies, custom QP plans and
-    // the unsaved/recompute path on their original source ownership.
-    const bool lend = HasSavedGateUp(a.saveMode) && !a.dispatchQpPlan &&
+    // Only complete teams can lend lanes. Keep self copies and the
+    // unsaved/recompute path on their original source ownership.
+    const bool lend = HasSavedGateUp(a.saveMode) &&
                       MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
                       (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch :
                                           MegaMoeTransport::BackwardRedispatch)) &&
@@ -346,10 +346,6 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     SyncFunc<HardEvent::MTE3_MTE2>();
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const auto qpPlan = a.dispatchQpPlan;
-    const uint32_t lane = qpPlan ? uint32_t(I32(qpPlan, BackwardUdmaQueue())) : worker;
-#endif
     uint32_t precedingTiles = 0;
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
@@ -378,35 +374,9 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                 transfer(row, first, band.count, remote);
             };
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (qpPlan) {
-                const uint32_t nodeFirst = a.rank / a.ranksPerNode * a.ranksPerNode;
-                const uint32_t localBegin = SourceRow(e, nodeFirst);
-                const uint32_t localEnd = SourceRow(e, nodeFirst + a.ranksPerNode);
-                plan.ForEach<true>(lane, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) __aicore__ {
-                    const uint32_t teamFirst = lane - member;
-                    const uint32_t prefix = uint32_t(I32(qpPlan, workers + teamFirst));
-                    const uint32_t before = uint32_t(I32(qpPlan, workers + lane)) - prefix;
-                    const uint32_t after = uint32_t(I32(qpPlan, workers + lane + 1U)) - prefix;
-                    const uint32_t total = uint32_t(I32(qpPlan, workers + teamFirst + owners)) - prefix;
-                    const auto transferRemote = [&](uint32_t first, uint32_t count) __aicore__ {
-                        const uint32_t from = count * before / total;
-                        const uint32_t to = count * after / total;
-                        if (to > from) transfer(row, first + from, to - from, true);
-                    };
-                    const uint32_t end = row + rows;
-                    if (localBegin == localEnd || end <= localBegin || row >= localEnd) {
-                        transferRemote(row, rows);
-                        return;
-                    }
-                    const uint32_t localFirst = row > localBegin ? row : localBegin;
-                    const uint32_t localLast = end < localEnd ? end : localEnd;
-                    transferRemote(row, localFirst - row);
-                    transferBand(row, localFirst, localLast - localFirst, member, owners);
-                    transferRemote(localLast, end - localLast);
-                });
-            } else if (a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
-                       (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
-                       MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
+            if (a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
+                (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
+                MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
                 // Keep the physical QP and ready counter. DispatchDy splits
                 // mixed-source windows into peer runs before issuing GETs.
                 plan.ForEachDyStripe(base, firstTask, workers, [&](uint32_t row, uint32_t first, uint32_t count) __aicore__ {
