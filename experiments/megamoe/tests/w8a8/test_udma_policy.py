@@ -1,19 +1,15 @@
 """Exercise training transport and scheduling policies without an NPU or a PyTorch installation."""
 
 import os
-from pathlib import Path
-import shutil
 import subprocess
 
 import pytest
 
+from experiments.megamoe.tests.w8a8._compile import compile_harness
+
 
 @pytest.mark.parametrize("udma,product", [(False, False), (True, False), (True, True)])
-def test_training_udma_policy(tmp_path, udma, product):
-    compiler = shutil.which("g++") or shutil.which("clang++")
-    zig = os.environ.get("ZIG_EXE")
-    if not compiler and not zig and os.name != "nt":
-        pytest.skip("C++17 compiler is required")
+def test_training_udma_policy(tmp_path, staged, udma, product):
     # Substitute just the exception macro. The policy and device-side predicates are real headers.
     check = tmp_path / "c10/util/Exception.h"
     check.parent.mkdir(parents=True)
@@ -21,15 +17,13 @@ def test_training_udma_policy(tmp_path, udma, product):
         "#include <stdexcept>\n"
         "#define TORCH_CHECK(ok, msg, ...) do { if (!(ok)) throw std::runtime_error(msg); } while (false)\n"
     )
-    source = tmp_path / "policy.cpp"
-    source.write_text(
-        r'''
+    source = r'''
 #if defined(_MSC_VER) && !defined(__clang__)
 #define __attribute__(x)
 #endif
 #include "w8a8_udma_policy.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
-#include "csrc/kernels/common/mega_moe_peer_rows.hpp"
+#include "kernels/common/mega_moe_peer_rows.hpp"
 #include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
@@ -44,7 +38,6 @@ def test_training_udma_policy(tmp_path, udma, product):
 
 struct Backward {
     uint32_t udmaStages, world = 32, ranksPerNode = 8;
-    uint64_t dispatchQpPlan = 0;
 };
 
 // Exercise the actual replay and dY team iterators on an expert with holes,
@@ -707,7 +700,6 @@ int main(int argc, char** argv) {
     }
     if (std::string_view(argv[1]) == "paired") {
         using namespace deepep::megamoe_flexbal;
-        const int frontload = std::stoi(argv[4]);
         auto toggle = [](const char* key, int enabled) {
 #ifdef _WIN32
             const int rc = _putenv_s(key, enabled ? "1" : "0");
@@ -716,26 +708,40 @@ int main(int argc, char** argv) {
 #endif
             assert(rc == 0);
         };
-        for (int pair = 0; pair < 4; ++pair) {
-            const int burst = pair & 1, early = pair >> 1;
-            toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8", burst);
-            toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", early);
-            check_forward_quiet(std::stoi(argv[2]), frontload, std::stoi(argv[5]), std::stoi(argv[6]),
-                                std::stoi(argv[7]), argc > 8 ? std::stoi(argv[8]) : 0,
-                                argc > 9 ? std::stoi(argv[9]) : 0, argc > 10 ? std::stoi(argv[10]) : 0,
-                                argc > 11 ? std::stoi(argv[11]) : 0, argc > 12 ? std::stoi(argv[12]) : 0,
-                                argc > 13 ? std::stoi(argv[13]) : 0, kW8A8Default == 31U ? burst : 0,
-                                kW8A8Default == 31U && argc > 8 && std::stoi(argv[8]) ? early : 0);
+        // Sweep all forward masks crossed with disabled and both maximal legal
+        // backward masks in one process, exercising back-to-back launches.
+        constexpr bool active = kW8A8Default == 31U;
+        constexpr int all = (1 << 17) - 1;
+        assert(argc == 2 + 11 + 17);
+        for (int state = 0; state < (1 << 11); ++state) {
+            int flags[11] = {};
+            for (int i = 0; i < 11; ++i) {
+                const int value = (state >> i) & 1;
+                toggle(argv[2 + i], value);
+                flags[i] = active ? value : 0;
+            }
+            for (int backward : {0, all ^ 1024, all ^ 16}) {
+                for (int i = 0; i < 17; ++i)
+                    toggle(argv[13 + i], (backward >> i) & 1);
+                for (int pair = 0; pair < 4; ++pair) {
+                    const int burst = pair & 1, early = pair >> 1;
+                    toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8", burst);
+                    toggle("DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY", early);
+                    check_forward_quiet(flags[0], flags[1], flags[5] ? 0 : flags[2], flags[3],
+                                        flags[4], flags[5], flags[6], flags[7], flags[8], flags[9],
+                                        flags[10], active ? burst : 0, flags[5] ? early : 0);
+                }
+                check_backward_transport(active ? backward : 0);
+                const bool enabled = kW8A8Default == 31U;
+                const uint32_t bwd = FlexLaunch(31U, true, true, true);
+                assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
+                assert(flexForwardMask == (enabled ? 31U : 0U));
+                assert(flexBackwardMask == (enabled ? 15U : 0U));
+                for (Stage stage : {BackwardDispatch, BackwardRedispatch})
+                    assert(W8A8MxRowBytes(bwd, stage, 3584U, false) == (enabled ? 3712U : 0U));
+                checkRows(Backward{bwd});
+            }
         }
-        check_backward_transport(std::stoi(argv[3]));
-        const bool enabled = kW8A8Default == 31U;
-        const uint32_t bwd = FlexLaunch(31U, true, true, true);
-        assert(!(bwd & (kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFoldCutoff | kFlexFixCarry | kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 | kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly)));
-        assert(flexForwardMask == (enabled ? 31U : 0U));
-        assert(flexBackwardMask == (enabled ? 15U : 0U));
-        for (Stage stage : {BackwardDispatch, BackwardRedispatch})
-            assert(W8A8MxRowBytes(bwd, stage, 3584U, false) == (enabled ? 3712U : 0U));
-        checkRows(Backward{bwd});
         return 0;
     }
     checkTrainingQps();
@@ -805,7 +811,7 @@ int main(int argc, char** argv) {
                         assert(mapped / parts == ((task / parts) ^ (swap ? 4U : 0U)));
                     }
                     for (Backward b : {Backward{stages, 8}, Backward{stages, 24}, Backward{stages, 32, 4},
-                                       Backward{stages, 32, 8, 1}, Backward{stages, 34}})
+                                       Backward{stages, 32, 0}, Backward{stages, 34}})
                         assert(W8A8GetSourceWorker(b, w, 32, stage) == w);
                 }
                 assert(seen == 0xffffffffU);
@@ -838,9 +844,8 @@ int main(int argc, char** argv) {
                 assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
                 assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 13527U);
                 const auto ep64 = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 32, 4, false);
-                const auto ep64Launch = FlexLaunch(mask, false, true, true, false, ep64);
-                assert((ep64Launch & kFlexPeerCut) && (ep64Launch & kFlexGmm2Lag2));
-                assert(flexForwardTransportFlags == 13783U);
+                // EP64 scans both 32-peer halves. EP128 keeps the generic cursor.
+                assert(FlexLaunch(mask, false, true, true, false, ep64) == (reduced | kFlexPeerCut));
                 const auto shortBatch = FlexForwardCapabilities(64, 12, 511, 6, 7168, 2304, 32, 4, false);
                 assert(!(FlexLaunch(mask, false, true, true, false, shortBatch) & kFlexGmm2Lag2));
                 const auto noFold = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 24, 4, false);
@@ -897,36 +902,10 @@ int main(int argc, char** argv) {
     }
 }
 '''
-    )
-    # FlexBal and BF16 have identically named balance headers. Mirror
-    # W8A8.cmake's common and provider roots for quoted includes.
-    root = Path(__file__).resolve().parents[2] / "csrc"
-    csrc = tmp_path / "csrc"
-    for layer in ("common", "flexbal"):
-        shutil.copytree(root / "w8a8" / layer, csrc, dirs_exist_ok=True)
-    common = Path("kernels/mega_moe/common")
-    for filename in ("mega_moe_transport.hpp", "mega_moe_forward_transport.hpp",
-                     "mega_moe_flexbal_training.hpp", "mega_moe_replay_peer_range.hpp"):
-        shutil.copyfile(root / common / filename, csrc / common / filename)
-    output = tmp_path / ("policy.exe" if os.name == "nt" else "policy")
-    flags = ["-DDEEPEP_MEGAMOE_UDMA"] if udma else []
+    defines = ["DEEPEP_MEGAMOE_UDMA"] if udma else []
     if product:
-        flags.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    if compiler or zig:
-        driver = [compiler] if compiler else [zig, "c++"]
-        cmd = [*driver, "-std=c++17", "-UNDEBUG", *flags, f"-I{tmp_path}", f"-I{csrc}", "-iquote", str(root.parents[2]),
-               str(source), "-o", str(output)]
-    else:
-        scripts = sorted(Path(os.environ["ProgramFiles"]).glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/vcvars64.bat"))
-        if not scripts and not shutil.which("cl"):
-            pytest.skip("C++17 compiler is required")
-        init = "" if shutil.which("cl") else f'call "{scripts[-1]}" >nul || exit /b 1\n'
-        (tmp_path / "build.cmd").write_text(
-            init + f'cl /nologo /std:c++17 /utf-8 /O2 /EHsc {" ".join(flags)} /I. /I"{csrc}" '
-            f'/I"{root.parents[2]}" policy.cpp /Fe:policy.exe\n'
-        )
-        cmd = ["cmd.exe", "/d", "/c", "build.cmd"]
-    subprocess.run(cmd, cwd=tmp_path, check=True, timeout=90)
+        defines.append("DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
+    output = compile_harness(tmp_path, "policy", source, staged, defines)
     tuning = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
@@ -956,22 +935,11 @@ int main(int argc, char** argv) {
     # Pair every forward state with all backward bits off and both maximal
     # legal masks. Each pair runs forward then backward in the same process.
     subprocess.run([str(output), "turns", "0"], env=clean, check=True, timeout=10)
-    all_bits = (1 << len(bits)) - 1
-    for state in range(2048):
-        defer, frontload, cutoff, carry, batch, final, guest, cut, save, lag2, split = (
-            (state >> bit) & 1 for bit in range(11))
-        env = {**clean, prefix + "FWD_DEFER_QUIET": str(defer), prefix + "FWD_FRONTLOAD": str(frontload),
-               prefix + "FWD_FOLD_CUTOFF": str(cutoff), prefix + "FWD_FIX_CARRY": str(carry),
-               prefix + "FWD_META_BATCH": str(batch), prefix + "FWD_FINAL_PACKED": str(final),
-               prefix + "FWD_GUEST_PREFIX": str(guest), prefix + "FWD_PEER_CUT": str(cut),
-               prefix + "FWD_SAVE_BATCH": str(save), prefix + "FWD_GMM2_LAG2": str(lag2),
-               prefix + "FWD_ROUTE_SPLIT": str(split)}
-        for flags in (0, all_bits ^ 1024, all_bits ^ 16):
-            env.update({prefix + name: str((flags >> i) & 1) for i, name in enumerate(bits)})
-            args = (defer, flags, frontload, 0 if final else cutoff, carry, batch, final, guest, cut, save,
-                    lag2, split)
-            subprocess.run([str(output), "paired", *(str(v if udma else 0) for v in args)],
-                           env=env, check=True, timeout=10)
+    forward = ("FWD_DEFER_QUIET", "FWD_FRONTLOAD", "FWD_FOLD_CUTOFF", "FWD_FIX_CARRY", "FWD_META_BATCH",
+               "FWD_FINAL_PACKED", "FWD_GUEST_PREFIX", "FWD_PEER_CUT", "FWD_SAVE_BATCH", "FWD_GMM2_LAG2",
+               "FWD_ROUTE_SPLIT")
+    subprocess.run([str(output), "paired", *(prefix + name for name in (*forward, *bits))],
+                   env=clean, check=True, timeout=180)
     env = {**clean, prefix + "FWD_SHARED_EARLY": "bad"}
     subprocess.run([str(output), "quiet", "-1" if udma else "0"], env=env, check=True, timeout=10)
     env = {**clean, prefix + "FWD_BURST8": "bad"}

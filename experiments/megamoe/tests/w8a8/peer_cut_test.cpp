@@ -59,15 +59,14 @@ void CheckCuts(const Counts& counts, const PeerRowLimits& limits, uint32_t rows)
     const auto fast = ForwardPeerCut<Peers>(counts, limits, rows);
     assert(reference.rounds == fast.rounds && reference.extraPeers == fast.extraPeers);
 }
-}  // namespace
 
 template <uint32_t Peers>
-void CheckPeers()
+void CheckTransfers()
 {
     constexpr auto mode = kFlexDirectRows | kFlexPeerCut;
     const PeerRowLimits sparse{2048, 0, 2048};
     assert(UseForwardPeerCut(mode, Peers, 8, sparse, 0, 1536));
-    assert(!UseForwardPeerCut(mode, Peers, 8, {128U * Peers, 128, 128}, 0, 1536));
+    assert(!UseForwardPeerCut(mode, Peers, 8, {Peers * 128U, 128, 128}, 0, 1536));
     assert(!UseForwardPeerCut(mode, 16, 8, sparse, 0, 1536));
     assert(!UseForwardPeerCut(mode, Peers, 4, sparse, 0, 1536));
     assert(!UseForwardPeerCut(kFlexDirectRows, Peers, 8, sparse, 0, 1536));
@@ -80,10 +79,10 @@ void CheckPeers()
             Counts counts{};
             counts.expertRankBegin = slot ? Peers : 0U;
             uint32_t offset = slot ? 7851U : 0U;
-            if (slot) counts.prefix.values[Peers - 1U] = offset;
+            if (slot) counts.prefix.values[Peers - 1] = offset;
             for (uint32_t j = 0; j < Peers; ++j) {
                 uint32_t n = rng() % 350U;
-                if (epoch % 4 == 0) n = j == Peers - 19U ? 32767 : 0;
+                if (epoch % 4 == 0) n = j == 13 ? 32767 : 0;
                 if (epoch % 4 == 1) n = j % 3 ? 0 : j * 3;
                 if (epoch % 4 == 2) n = 97;
                 if (!epoch) n = 0;
@@ -111,9 +110,10 @@ void CheckPeers()
         }
     }
 }
+}  // namespace
 
 int main()
 {
-    CheckPeers<32>();
-    CheckPeers<64>();
+    CheckTransfers<32>();
+    CheckTransfers<64>();
 }

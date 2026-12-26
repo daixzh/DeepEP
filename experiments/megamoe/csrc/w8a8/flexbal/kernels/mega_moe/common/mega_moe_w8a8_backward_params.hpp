@@ -109,7 +109,7 @@ struct TrainParams {
     uint32_t dgradSlotBase;  // First physical expert represented in the dgrad execution planes.
     uint16_t fp32WeightGrad;
     uint16_t rowMajorRecomputeWeight;
-    uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
+    uint64_t reserved;  // Keep the training launch ABI unchanged.
     uint64_t ownerDwScratch;  // Two 128x256 FP32 partials per participating owner lane.
 };
 static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),

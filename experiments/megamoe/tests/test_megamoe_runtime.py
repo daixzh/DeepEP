@@ -3,6 +3,7 @@
 
 """MegaMoE bootstrap checks with mocked native and collective backends."""
 
+from ipaddress import IPv4Address
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +37,7 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
     monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", "explicit")
-    monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
+    monkeypatch.setattr(_runtime, "endpoint", lambda: f"tcp://{IPv4Address(0x7F000001)}:19091")
     monkeypatch.setattr(_runtime, "_OWNERS", set())
     monkeypatch.setattr(_runtime, "_host_boot_id", lambda: "test-host")
     visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
@@ -162,8 +163,6 @@ def test_physical_device_id(logical_device, visible_devices, expected):
     ],
 )
 def test_megamoe_group_bootstrap(monkeypatch, backend, rank, bootstrap, options):
-    from ipaddress import IPv4Address
-
     endpoint = f"tcp://{IPv4Address(0x7F000001)}:19091"
     if bootstrap == "endpoint":
         monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", endpoint)
@@ -265,3 +264,61 @@ def test_bootstrap_rejects_missing_groupless_or_malformed_explicit_endpoint(monk
         monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", "invalid")
     with pytest.raises(ValueError, match="DEEPEP_SHMEM_ENDPOINT"):
         _MegaRuntime(group, 2 << 20, bf16=True)
+
+
+@pytest.mark.parametrize("flexbal", [False, True])
+@pytest.mark.parametrize("legacy", ["auto", (3, 1) * 16])
+def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, flexbal, legacy):
+    """A multi-node group larger than the token QP pool used to open the route log."""
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe import SymmBuffer
+    from deep_ep_experimental.megamoe._flexbal import api as balanced
+    from deep_ep_experimental.megamoe._native import api as native
+
+    api = balanced if flexbal else native
+    world = 64
+    group = SimpleNamespace(size=lambda: world)
+    plans = []
+
+    def runtime(group, capacity, timeout, *, udma_qps, **options):
+        assert udma_qps == (56 if flexbal else 32)
+        session = SimpleNamespace(native=SimpleNamespace(capacity=capacity), world_size=world, rank=0, closed=False)
+        session.barrier = lambda: None
+        session.close = lambda: setattr(session, "closed", True)
+        return session
+
+    def check(group, stage, error, *rest):
+        assert not error, (stage, error)
+
+    ext = SimpleNamespace(
+        training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5,
+        w8a8_training_buffer_size=lambda *args: 4096, w8a8_backward_buffer_size=lambda *args: 4096,
+        bf16_balance_buffer_size=lambda *args: 4096, rank_planner_window_size=lambda *args: 4096,
+        BalancePlan=lambda *args: SimpleNamespace(enable_rank_planner=lambda: None, close=lambda: None),
+        W8A8BackwardPlan=lambda *args: plans.append(args) or object(), ffts_config=lambda: 0,
+    )
+    core = SimpleNamespace(
+        megamoe_workspace_address=lambda handle: 4096,
+        _SymmetricWeightArena=lambda size, device: SimpleNamespace(
+            size=size, local_address=lambda *args: 0, symmetric_address=lambda *args: 0
+        ),
+    )
+    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(api, "_MegaRuntime", runtime)
+    monkeypatch.setattr(api, "collective_check", check)
+    monkeypatch.setattr(api, "require_native", lambda name: core)
+    monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
+    monkeypatch.setattr(api.SymmBuffer, "allocate_inputs", lambda self: None)
+    monkeypatch.setattr(torch, "device", lambda name: SimpleNamespace(index=0))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda device: None), raising=False)
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    buffer = SymmBuffer(
+        group, 256, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True, flexbal=flexbal,
+        ranks_per_node=8, backward_dispatch_qp_weights=legacy,
+    )
+    try:
+        buffer._prepare_w8a8_backward(None)
+        assert len(plans) == 1 and len(plans[0]) == 11 and plans[0][-1] == 8
+    finally:
+        buffer.destroy()

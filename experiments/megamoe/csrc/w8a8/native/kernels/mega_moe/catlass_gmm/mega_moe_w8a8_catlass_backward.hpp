@@ -293,7 +293,8 @@ public:
 };
 struct VectorNoGemm {
     __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
-    __aicore__ inline void PrefetchNext(const Gemm::Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
+    template <class Params>
+    __aicore__ inline void PrefetchNext(const Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output, class Params>
     __aicore__ inline void Run(const Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,

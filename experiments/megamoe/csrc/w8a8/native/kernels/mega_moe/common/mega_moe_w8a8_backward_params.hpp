@@ -34,7 +34,7 @@ struct TrainParams {
     uint32_t transposeWeightGrad;
     uint16_t fp32WeightGrad;
     uint16_t rowMajorRecomputeWeight;
-    uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
+    uint64_t reserved;  // Keep the training launch ABI unchanged.
 };
 static_assert(sizeof(TrainParams) == 504 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
