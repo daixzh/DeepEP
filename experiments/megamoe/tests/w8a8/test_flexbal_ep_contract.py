@@ -394,6 +394,37 @@ def test_shared_down_and_input_handshake_acquire_before_load():
     assert _ACQUIRE not in _body(utils, "void SyncTopkValidIndexSendCores(").split("for (uint32_t peer")[1]
 
 
+def test_native_acquires_at_producer_readiness():
+    """Standalone Native checks each producer before caching its ready state."""
+    stage = _W8A8 / "native" / "kernels" / "mega_moe" / "stage"
+    code = (stage / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    acquire = "AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();"
+    borrow = _body(code, "FusedTrain::CanBorrowDw2(")
+    assert f"return false; {acquire} dw2Producers_ =" in borrow
+    wait = _body(_body(code, "FusedTrain::WaitDw2InputsWithDw1("), "const auto waitProducers =")
+    assert wait.endswith("} " + acquire)
+    ready = _body(code, "FusedTrain::CanRunReadyDw1Tile(")
+    assert f"return false; {acquire}" in _body(ready, "if (DzStripes())")
+    for flag in ("dw1GradReady_", "dw1XReady_"):
+        assert f"return false; {acquire} {flag} =" in ready
+    dw1 = _body(code, "FusedTrain::RunReadyDw1Tile(")
+    assert _body(dw1, "if (DzStripes())").endswith(f"if (nextReady) {acquire}")
+    assert dw1.index("DzStripeReady(") < dw1.index("if (nextReady)") < dw1.index("cubeGemm->PrefetchNext(")
+
+    # Native always waits for dY. It has no PrepareDExpert(e, true) shortcut
+    # or borrowed shared GEMM. Check the actual wait paths leading to both.
+    dy = _body(code, "FusedTrain::PrepareDExpert(")
+    assert dy.index("WaitWorkers(DISPATCH_EXPERT_DONE") < dy.index("RequantizeToken(")
+    assert dy.index("WaitFlagValue(DISPATCH_ROW_READY") < dy.index("RequantizeToken(")
+    for name in ("WaitFlagValue", "WaitWorkers", "WaitReplayRows"):
+        assert _body(code, f"FusedTrain::{name}(").endswith(acquire)
+    quant = (stage / "mega_moe_w8a8_requantize_backward.hpp").read_text(encoding="utf-8")
+    x = _body(quant, "FusedTrain::RequantizeToken(")
+    assert x.index("if (waitReplay &&") < x.index("WaitReplayRows(") < x.index("DataCopyPad(")
+    shared = _body(code, "FusedTrain::ComputeStreamedSharedGradients(")
+    assert shared.index("WaitWorkers(SHARED_VECTOR") < shared.index("BackwardGradientsWithGemm<true>")
+
+
 def test_p2_host_and_diagnostic_guards() -> None:
     """Verify diagnostic stageActivation guard, 32B planner alignment checks, and late generation increments."""
     csrc = Path(__file__).resolve().parents[2] / "csrc"
