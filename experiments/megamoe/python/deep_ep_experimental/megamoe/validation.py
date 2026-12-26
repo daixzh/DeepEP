@@ -42,7 +42,11 @@ def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=Fals
 
 
 def collective_check(group, stage, error, signature=None):
-    if isinstance(group, StoreGroup):
+    return _collective_check(group, stage, error, signature, StoreGroup)
+
+
+def _collective_check(group, stage, error, signature, store_type):
+    if isinstance(group, store_type):
         peers = group.all_gather((error, signature), f"check:{stage}")
     else:
         import torch.distributed as dist
@@ -97,6 +101,12 @@ def validate_flexbal_outputs(inputs, y, stats, *, collect_ranges):
     return ranges
 
 
+def _storage_range(value):
+    storage = value.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
 def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared, *, input_ranges=()):
     import torch
 
@@ -106,11 +116,10 @@ def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared,
         len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
     ):
         raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
+    # Inputs occupy their entire storage. Disjoint dW views may share a slab.
     ranges = list(input_ranges)
     for value in inputs:
-        storage = value.untyped_storage()
-        start = storage.data_ptr()
-        ranges.append((start, start + storage.nbytes()))
+        ranges.append(_storage_range(value))
     for grad, weight in zip(destinations, weights):
         if (
             not isinstance(grad, torch.Tensor)

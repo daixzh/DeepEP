@@ -10,7 +10,7 @@
 #include "common/moonep_owner_cost.hpp"
 #include "common/moonep_placement_v4.hpp"
 #include "common/moonep_rank_layout.hpp"
-#include "common/moonep_small_replicas.hpp"
+#include "kernels/mega_moe/common/moonep_small_replicas.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mc2_common/mc2_moe_context.hpp"
 #include "catlass/arch/arch.hpp"

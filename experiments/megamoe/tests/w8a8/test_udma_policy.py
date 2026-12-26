@@ -9,7 +9,7 @@ from experiments.megamoe.tests.w8a8._compile import compile_harness
 
 
 @pytest.mark.parametrize("udma,product", [(False, False), (True, False), (True, True)])
-def test_training_udma_policy(tmp_path, staged, udma, product):
+def test_training_udma_policy(tmp_path, w8a8_includes, udma, product):
     # Substitute just the exception macro. The policy and device-side predicates are real headers.
     check = tmp_path / "c10/util/Exception.h"
     check.parent.mkdir(parents=True)
@@ -905,7 +905,7 @@ int main(int argc, char** argv) {
     defines = ["DEEPEP_MEGAMOE_UDMA"] if udma else []
     if product:
         defines.append("DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    output = compile_harness(tmp_path, "policy", source, staged, defines)
+    output = compile_harness(tmp_path, "policy", source, w8a8_includes["flexbal"], [*defines, "DEEPEP_MEGAMOE_W8A8_FLEXBAL=1"])
     tuning = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"

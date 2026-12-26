@@ -1,0 +1,136 @@
+// Copyright (c) 2026, Lu Lu
+// Modified by SimpleBright_Man 2026
+
+#pragma once
+
+#include <torch/extension.h>
+#include "plan.hpp"
+#include "shmem.h"
+#include "kernels/mega_moe/common/ascend_timer_v2.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+#include "balance.hpp"
+#endif
+
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+namespace deepep::megamoe_flexbal {
+#else
+namespace deepep::megamoe_native {
+#endif
+
+namespace py = pybind11;
+
+inline void RegisterW8A8Plans(py::module_& module)
+{
+    module.attr("api_protocol") = 16;
+    module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
+    module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
+    module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
+    module.attr("bf16_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
+    module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
+    module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
+    module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
+    module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
+#ifdef DEEPEP_MEGAMOE_UDMA
+    module.def("training_udma_qps", [] { return GetPlatformInfo().aic; });
+#endif
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+    module.def("buffer_size", &buffer_size,
+               py::arg("world"), py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
+               py::arg("require_optimized") = false);
+#endif
+    module.def("w8a8_training_buffer_size", &w8a8_training_buffer_size, py::arg("ep"),
+               py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
+               py::arg("save_dispatched_x") = true);
+    py::class_<StreamAllocations>(module, "_StreamAllocations", py::module_local())
+        .def(py::init<>())
+        .def("remember", [](StreamAllocations& owner, const std::vector<torch::Tensor>& tensors) {
+            for (const auto& tensor : tensors) owner.RememberAllocation(tensor);
+        });
+    py::class_<W8A8ForwardState>(module, "W8A8ForwardState", py::module_local())
+        .def_readonly("counts", &W8A8ForwardState::counts)
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+        .def_readonly("offsets", &W8A8ForwardState::offsets)
+#endif
+        .def_readonly("dispatch", &W8A8ForwardState::dispatch)
+        .def_readonly("scales", &W8A8ForwardState::scales)
+        .def_readonly("routes", &W8A8ForwardState::routes)
+        .def_readonly("gate_up", &W8A8ForwardState::gate_up)
+        .def_readonly("timer", &W8A8ForwardState::timer);
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+    module.def("_inference_max_recv_tokens", &InferenceMaxRecvTokens);
+#endif
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    module.def("quantize_shared_w8a8_2d", &QuantizeSharedW8A8);
+#endif
+    py::class_<Plan>(module, "Plan", py::module_local())
+        .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
+                      uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t>(),
+             py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
+             py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
+             py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
+             py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
+             py::arg("workspace_hint") = py::none(), py::arg("w8a8_training") = false, py::arg("max_recv_tokens") = 0)
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+        .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
+             py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
+             py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
+             py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
+             py::arg("activation_clamp") = py::none(), py::arg("shared_mx") = std::vector<torch::Tensor>{},
+             py::arg("udma_stages") = 0, py::arg("shared_x") = py::none(), py::arg("shared_out") = py::none())
+#endif
+        .def("training_forward", &Plan::training_forward, py::arg("x"), py::arg("ids"), py::arg("p"), py::arg("w1"),
+             py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
+             py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
+             py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
+             py::arg("replica") = c10::nullopt,
+             py::arg("home") = std::vector<torch::Tensor>{}, py::arg("planner") = nullptr,
+             py::arg("planner_inputs") = std::vector<torch::Tensor>{},
+             py::arg("proportional") = false, py::arg("fixed_owner") = false)
+#else
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default)
+#endif
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+        // The public inference buffer retires replay on a BS switch or graph capture.
+        // W8A8 always dispatches, so the state is permanently disabled.
+        .def("enable_compute_replay", [](Plan&) { TORCH_CHECK(false, "Compute replay requires W4A8"); })
+        .def("disable_compute_replay", [](Plan&) {})
+        .def_property_readonly("compute_replay_enabled", [](const Plan&) { return false; })
+        .def_property_readonly("optimized_available", &Plan::optimized_available)
+#endif
+        .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
+        .def_property_readonly("workspace_tensor", &Plan::workspace_tensor);
+    module.def("w8a8_backward_buffer_size", &w8a8_backward_buffer_size, py::arg("world"),
+               py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"), py::arg("replay") = false);
+    py::class_<W8A8BackwardPlan>(module, "W8A8BackwardPlan", py::module_local())
+        .def(py::init<uintptr_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const torch::Tensor&,
+                      uint64_t, int64_t>(),
+             py::arg("address"), py::arg("bytes"), py::arg("max_tokens"), py::arg("hidden"), py::arg("ffn"),
+             py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("like"), py::arg("ffts"),
+             py::arg("ranks_per_node") = 0)
+        .def("backward", &W8A8BackwardPlan::backward, py::arg("dy"), py::arg("packed_p"), py::arg("dispatch"),
+             py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
+             py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},
+             py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
+             py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
+             py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
+             py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
+             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false,
+#endif
+             py::arg("token_pitch_rows") = 0);
+    module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
+    module.attr("timer_numel") = AscendTimer::TOTAL_BUFFER_SIZE;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    module.attr("timer_enabled") = true;
+#else
+    module.attr("timer_enabled") = false;
+#endif
+}
+
+}  // namespace

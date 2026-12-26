@@ -7,7 +7,7 @@
 #include <vector>
 #include <torch/extension.h>
 
-#include "host_utils.hpp"
+#include <host_utils.hpp>
 #include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 
 // Each extension owns its plan type and the matching device launch ABI.

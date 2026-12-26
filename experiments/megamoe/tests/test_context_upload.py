@@ -21,6 +21,9 @@ CSRC = Path(__file__).resolve().parents[1] / "csrc"
 )
 def test_plan_uses_ordered_context_upload(source):
     code = (CSRC / source).read_text(encoding="utf-8")
+    if source.startswith("w8a8/"):
+        assert '#include "w8a8_plan_setup.hpp"' in code
+        code += (CSRC / "w8a8/common/w8a8_plan_setup.hpp").read_text(encoding="utf-8")
     assert '#include "context_upload.hpp"' in code
     assert "UploadContext(" in code
     assert not re.search(r"\baclrtMemcpy\s*\([^;]*\bACL_MEMCPY_HOST_TO_DEVICE\b", code)
@@ -34,12 +37,6 @@ def test_context_upload_uses_owned_pinned_storage():
     assert "device.copy_(cpu, /*non_blocking=*/true)" in code
     assert "aclrtMemcpy" not in code
     assert "aclrtSynchronize" not in code
-
-
-def test_w8a8_stages_upload_header_for_both_variants():
-    cmake = (CSRC.parent / "cmake/W8A8.cmake").read_text(encoding="utf-8")
-    common = cmake.split("set(megamoe_sources", 1)[1].split(")", 1)[0]
-    assert "context_upload.hpp" in common.split()
 
 
 def test_shared_bf16_context_validates_identity_and_orders_foreign_streams():

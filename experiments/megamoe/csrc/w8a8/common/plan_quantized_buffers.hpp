@@ -9,7 +9,12 @@
 #include "host_utils.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 
-namespace deepep::megamoe_native::quantized_buffers {
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+namespace deepep::megamoe_flexbal {
+#else
+namespace deepep::megamoe_native {
+#endif
+namespace quantized_buffers {
 namespace {
 
 template <typename Config, typename Tiling>
@@ -138,4 +143,5 @@ void SetUnpermuteConfigs(Tiling& t, uint32_t ub)
 }
 
 }  // namespace
-}  // namespace deepep::megamoe_native::quantized_buffers
+}  // namespace quantized_buffers
+}  // namespace

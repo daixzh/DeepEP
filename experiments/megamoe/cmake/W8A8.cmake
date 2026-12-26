@@ -1,104 +1,26 @@
-# Preserve the include layout inside each ABI. Only explicitly listed
-# sources may cross the boundary between the core and a training variant.
-function(megamoe_stage_w8a8_sources variant src)
-    set(core_headers kernels/common/mega_moe_wave_math.hpp)
-    set(megamoe_sources
-        check.hpp
-        context_upload.hpp
-        shared_bf16_launch.hpp
-        kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp
-        kernels/mega_moe/catlass_gmm/resource.hpp
-        kernels/mega_moe/common/ascend_timer_v2.hpp
-        kernels/mega_moe/common/ascend_timer_v2_device.hpp
-        kernels/mega_moe/common/mega_moe_bf16_peer_row_view.hpp
-        kernels/mega_moe/common/mega_moe_bf16_wave_completion.hpp
-        kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp
-        kernels/mega_moe/common/mega_moe_block_scheduler.hpp
-        kernels/mega_moe/common/mega_moe_constants.hpp
-        kernels/mega_moe/common/mega_moe_exception_dump_policy.hpp
-        kernels/mega_moe/common/mega_moe_forward_combine_peers.hpp
-        kernels/mega_moe/common/mega_moe_forward_epoch.hpp
-        kernels/mega_moe/common/mega_moe_replay_peer_range.hpp
-        kernels/mega_moe/common/mega_moe_shared_policy.hpp
-        kernels/mega_moe/common/mega_moe_weight_swizzle.hpp
-        kernels/mega_moe/epilogue/activation/activation_common.hpp
-        kernels/mega_moe/epilogue/activation/situglu_activation.hpp
-        kernels/mega_moe/epilogue/activation/swiglu_math.hpp
-        kernels/mega_moe/epilogue/activation/swigluoai_activation.hpp
-        kernels/mega_moe/epilogue/block_epilogue_ub_layout.hpp
-        kernels/mega_moe/epilogue/quant/mxfp4_quant.hpp
-        kernels/mega_moe/epilogue/quant/mxfp8_quant.hpp
-        kernels/mega_moe/epilogue/topk_grad_reduce.hpp
-        kernels/mega_moe/mc2_common/mc2_exception_dump.hpp
-        kernels/mega_moe/mc2_common/mc2_kernel_utils.hpp
-        kernels/mega_moe/mc2_common/mc2_moe_context.hpp
-        kernels/mega_moe/stage/mega_moe_combine_send.hpp
-        kernels/mega_moe/stage/mega_moe_count_arrival.hpp
-        kernels/mega_moe/stage/mega_moe_send_mask.hpp
-        kernels/mega_moe/stage/mega_moe_shared_expert_input.hpp
-        kernels/mega_moe/stage/mega_moe_workspace_reset.hpp)
-    if(variant STREQUAL "native")
-        list(APPEND megamoe_sources
-            kernels/mega_moe/epilogue/activation/swiglu_activation.hpp)
-    elseif(variant STREQUAL "flexbal")
-        list(APPEND core_headers kernels/common/timer/ascend_timer_device.hpp)
-        list(APPEND megamoe_sources
-            balance.cpp
-            balance.hpp
-            kernels/mega_moe/mega_moe_balance.cpp
-            kernels/mega_moe/moonep_rank.cpp
-            kernels/mega_moe/common/mega_moe_balance_layout.hpp
-            kernels/mega_moe/common/moonep_rank_layout.hpp
-            kernels/mega_moe/common/moonep_rank_prefix.hpp
-            kernels/mega_moe/common/mega_moe_dispatch_meta_batch.hpp
-            kernels/mega_moe/common/mega_moe_flexbal_training.hpp
-            kernels/mega_moe/common/mega_moe_forward_burst.hpp
-            kernels/mega_moe/common/mega_moe_forward_gmm2.hpp
-            kernels/mega_moe/common/mega_moe_forward_transport.hpp
-            kernels/mega_moe/common/mega_moe_gmm_utils.hpp
-            kernels/mega_moe/common/mega_moe_peer_slots.hpp
-            kernels/mega_moe/common/mega_moe_route_experts.hpp
-            kernels/mega_moe/common/mega_moe_shared_bf16_job_rotation.hpp
-            kernels/mega_moe/common/mega_moe_stage_mx.hpp
-            kernels/mega_moe/common/mega_moe_transport.hpp
-            kernels/mega_moe/common/moonep_cost_placement.hpp
-            kernels/mega_moe/common/moonep_owner_cost.hpp
-            kernels/mega_moe/common/moonep_placement.hpp
-            kernels/mega_moe/common/moonep_placement_v4.hpp
-            kernels/mega_moe/common/moonep_rank_barrier.hpp
-            kernels/mega_moe/stage/mega_moe_route_compact.hpp)
-    else()
+# Both compiler passes and the host tests use this exact include order.
+# A quoted include searches the including file's directory before -I. Shared
+# files therefore use root-qualified paths for variant-specific dependencies.
+function(megamoe_w8a8_include_dirs variant out)
+    if(NOT variant MATCHES "^(native|flexbal)$")
         message(FATAL_ERROR "Unknown W8A8 training variant: ${variant}")
     endif()
-
-    foreach(file IN LISTS core_headers)
-        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../csrc/${file}" "${src}/${file}" COPYONLY)
+    set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc")
+    set(dirs)
+    foreach(layer IN ITEMS "${src}/w8a8/${variant}" "${src}/w8a8/common" "${src}")
+        set(kernels "${layer}/kernels/mega_moe")
+        list(APPEND dirs "${layer}" "${kernels}" "${kernels}/common"
+            "${kernels}/catlass_gmm" "${kernels}/epilogue" "${kernels}/epilogue/activation" "${kernels}/stage")
     endforeach()
-    foreach(file IN LISTS megamoe_sources)
-        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/${file}" "${src}/${file}" COPYONLY)
-    endforeach()
-    set(staged ${core_headers} ${megamoe_sources})
-    foreach(layer IN ITEMS common ${variant})
-        set(input "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/w8a8/${layer}")
-        file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${input}" "${input}/*.cpp" "${input}/*.hpp" "${input}/*.h")
-        foreach(file IN LISTS files)
-            if(file IN_LIST staged)
-                message(FATAL_ERROR "W8A8 ${variant}: multiple sources for ${file}")
-            endif()
-            configure_file("${input}/${file}" "${src}/${file}" COPYONLY)
-        endforeach()
-        list(APPEND staged ${files})
-    endforeach()
+    set(${out} "${dirs}" PARENT_SCOPE)
 endfunction()
 
-# Compile the two training ABIs independently. Relative includes in common
-# headers must resolve against the selected variant, never the BF16 tree.
+# Keep separate objects, symbol prefixes and extension names for the two ABIs.
 function(megamoe_w8a8_variant variant)
     set(root "${CMAKE_CURRENT_BINARY_DIR}/w8a8/${variant}")
-    set(src "${root}/csrc")
-    set(kernels "${src}/kernels/mega_moe")
-    megamoe_stage_w8a8_sources("${variant}" "${src}")
-
+    set(core "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+    set(src "${core}/w8a8/${variant}")
+    megamoe_w8a8_include_dirs("${variant}" includes)
     set(entries mega_moe_w8a8_forward mega_moe_w8a8_backward)
     set(host "${src}/bindings.cpp" "${src}/forward.cpp" "${src}/backward.cpp" "${src}/plan_quantized.cpp")
     set(w8_inference 0)
@@ -117,7 +39,7 @@ function(megamoe_w8a8_variant variant)
             list(APPEND entries mega_moe_balance)
         endif()
         list(APPEND entries moonep_rank)
-        list(APPEND host "${src}/balance.cpp")
+        list(APPEND host "${core}/balance.cpp")
         list(APPEND symbols mega_moe_moonep_placement moonep_placement_do mega_moe_moonep_rank
             moonep_rank_budget_do mega_moe_stage_mx_replica stage_mx_replica_do)
     endif()
@@ -129,7 +51,6 @@ function(megamoe_w8a8_variant variant)
     foreach(symbol IN LISTS symbols)
         list(APPEND definitions "${symbol}=${variant}_${symbol}")
     endforeach()
-    set(includes "${root}" "${src}" "${kernels}" "${kernels}/common")
     set(flags -DDEEPEP_MEGAMOE_TRAIN_ONLY=1)
     foreach(definition IN LISTS definitions)
         list(APPEND flags "-D${definition}")
@@ -140,7 +61,11 @@ function(megamoe_w8a8_variant variant)
     set(objects)
     foreach(entry IN LISTS entries)
         set(object "${root}/${entry}.o")
-        set(source "${kernels}/${entry}.cpp")
+        if(entry MATCHES "^(mega_moe_balance|moonep_rank)$")
+            set(source "${core}/kernels/mega_moe/${entry}.cpp")
+        else()
+            set(source "${src}/kernels/mega_moe/${entry}.cpp")
+        endif()
         set(entry_flags ${flags})
         if(entry STREQUAL "mega_moe_w8a8_inference")
             list(REMOVE_ITEM entry_flags -DDEEPEP_MEGAMOE_TRAIN_ONLY=1)

@@ -51,5 +51,5 @@ int main()
     }
 }
 ''')
-    subprocess.run([compiler, "-std=c++17", "-O2", f"-I{root}", str(source), "-o", str(binary)], check=True, timeout=90)
+    subprocess.run([compiler, "-std=c++17", "-O2", f"-I{root}", f"-I{root}/experiments/megamoe/csrc", str(source), "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)

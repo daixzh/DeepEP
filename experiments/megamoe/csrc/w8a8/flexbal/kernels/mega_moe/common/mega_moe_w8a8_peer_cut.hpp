@@ -1,6 +1,6 @@
 // Copyright (c) 2026, FlexBal contributors
 #pragma once
-#include "csrc/kernels/common/mega_moe_peer_rows.hpp"
+#include "kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_transport.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

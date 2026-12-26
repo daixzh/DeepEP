@@ -65,6 +65,7 @@ set(quantized_include_dirs
     "${ASCEND_DEEPEP_MEGA_MOE_COMMON_INCLUDE_DIR}/tensor_api"
     "${ASCEND_DEEPEP_MEGA_MOE_COMMON_INCLUDE_DIR}/tensor_api/include")
 set(bf16_include_dirs "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/csrc"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/common"
@@ -129,7 +130,7 @@ if(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(w8a8_train|flexbal_train|flexbal_dev)$")
 endif()
 if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^bf16_(train|dev)$")
     # Keep the original developer targets. A multi-provider wheel checks
-    # both ABIs with their own staged headers and symbol definitions.
+    # both ABIs with their own include order and symbol definitions.
     foreach(action IN ITEMS check objects)
         add_custom_target(megamoe_${action}_w8a8)
         foreach(direction IN ITEMS forward backward)

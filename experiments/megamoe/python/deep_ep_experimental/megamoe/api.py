@@ -10,6 +10,7 @@ import importlib
 import math
 import numbers
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING
 
@@ -57,15 +58,18 @@ def _uses_flexbal_training_abi():
 
 
 def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
-    mode = build_mode()
+    _require_build_mode(build_mode(), bf16_training, w8a8_training, bf16_dev=True, flexbal=True)
+
+
+def _require_build_mode(mode, bf16_training, w8a8_training, *, bf16_dev=False, flexbal=False):
     if mode == "full":
         return
     if bf16_training:
-        if mode in ("train", "bf16_train", "bf16_dev"):
+        if mode in ("train", "bf16_train") or (bf16_dev and mode == "bf16_dev"):
             return
         feature = "BF16 training"
     elif w8a8_training:
-        if mode in ("train", "w8a8_train", "flexbal_train", "flexbal_dev"):
+        if mode in ("train", "w8a8_train") or (flexbal and mode in ("flexbal_train", "flexbal_dev")):
             return
         feature = "W8A8 training"
     else:
@@ -163,6 +167,44 @@ def _check_fp4_weight_format(weight, name):
         )
 
 
+def _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                      num_shared_experts, mma_type, activation, size, ranks_per_node, timeout, *,
+                      max_tokens, check_world=True):
+    bf16 = mma_type == "bf16xbf16"
+    integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
+    integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, max_tokens)
+    integer("num_topk", num_topk, 1, min(32, num_experts))
+    integer("hidden", hidden, 256 if bf16 else 1024, 131072 if bf16 else 8192)
+    integer("intermediate_hidden", intermediate_hidden, 256, 131072 if bf16 else 4096)
+    integer("num_shared_experts", num_shared_experts, 0, 8)
+    if check_world:
+        integer("world_size", size, 2, 1024 if bf16 else 128)
+    integer("ranks_per_node", ranks_per_node, 0, size)
+    integer("timeout", timeout, 1, 3600 if bf16 else 300)
+    if hidden % (256 if bf16 else 64) or intermediate_hidden % (256 if bf16 else 128):
+        divisors = (256, 256) if bf16 else (64, 128)
+        raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
+    if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
+        raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+
+
+def _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type):
+    if (
+        type(need_grad) is not bool
+        or type(debug_collectives) is not bool
+        or type(save_dispatched_x) is not bool
+    ):
+        raise TypeError("need_grad, debug_collectives and save_dispatched_x must be bool")
+    if gmm1_save_type not in {"bf16", "none", "mxfp8"}:
+        raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
+
+
+def _bf16_buffer_size(ext, max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad):
+    if not getattr(ext, "bf16_enabled", False):
+        raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
+    return int(ext.bf16_buffer_size(max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad))
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
@@ -174,7 +216,12 @@ class SymmBuffer:
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
+    # Keep access to the creating extension even for inference, where
+    # _training_api is deliberately unset.
+    _buffer_api = sys.modules[__name__]
     _training_api = None
+    _w8a8_training = False
+    _w8a8_buffer = False
 
     def __init__(
         self,
@@ -215,20 +262,8 @@ class SymmBuffer:
         error = None
         udma_qps = token_qps = 0
         try:
-            integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
-            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
-            integer("num_topk", num_topk, 1, min(32, num_experts))
-            integer("hidden", hidden, 256 if bf16 else 1024, 131072 if bf16 else 8192)
-            integer("intermediate_hidden", intermediate_hidden, 256, 131072 if bf16 else 4096)
-            integer("num_shared_experts", num_shared_experts, 0, 8)
-            integer("world_size", size, 2, 1024 if bf16 else 128)
-            integer("ranks_per_node", ranks_per_node, 0, size)
-            integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if hidden % (256 if bf16 else 64) or intermediate_hidden % (256 if bf16 else 128):
-                divisors = (256, 256) if bf16 else (64, 128)
-                raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                              num_shared_experts, mma_type, activation, size, ranks_per_node, timeout, max_tokens=65536)
             if type(redispatch_x) is not bool:
                 raise TypeError("redispatch_x must be bool")
             if redispatch_x and not (bf16 and need_grad):
@@ -244,14 +279,7 @@ class SymmBuffer:
             integer("_extra_symmetric_bytes", _extra_symmetric_bytes, 0, (1 << 62) - 1)
             if _extra_symmetric_bytes and not bf16:
                 raise ValueError("Additional symmetric storage requires BF16")
-            if (
-                type(need_grad) is not bool
-                or type(debug_collectives) is not bool
-                or type(save_dispatched_x) is not bool
-            ):
-                raise TypeError("need_grad, debug_collectives and save_dispatched_x must be bool")
-            if gmm1_save_type not in {"bf16", "none", "mxfp8"}:
-                raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
+            _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type)
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
@@ -319,20 +347,8 @@ class SymmBuffer:
         if bf16:
             if need_grad:
                 _check_build_mode(True, False)
-            if not getattr(ext, "bf16_enabled", False):
-                raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
-            capacity = int(
-                ext.bf16_buffer_size(
-                    num_max_tokens_per_rank,
-                    hidden,
-                    intermediate_hidden,
-                    num_topk,
-                    size,
-                    num_experts // size,
-                    max_recv_tokens,
-                    need_grad,
-                )
-            )
+            capacity = _bf16_buffer_size(ext, num_max_tokens_per_rank, hidden, intermediate_hidden, num_topk,
+                                         size, num_experts // size, max_recv_tokens, need_grad)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -455,14 +471,15 @@ class SymmBuffer:
             self._runtime.ensure_alive()
         if self.x is not None:
             return self
+        input_bf16 = self.mma_type == "bf16xbf16" or self._w8a8_training
         self.x = torch.empty(
             (self.num_max_tokens_per_rank, self.hidden),
-            dtype=torch.bfloat16 if self.mma_type == "bf16xbf16" else torch.float8_e4m3fn,
+            dtype=torch.bfloat16 if input_bf16 else torch.float8_e4m3fn,
             device=self._device,
         )
         self.x_sf = (
             None
-            if self.mma_type == "bf16xbf16"
+            if input_bf16
             else torch.empty(
                 (self.num_max_tokens_per_rank, self.hidden // 32), dtype=torch.float8_e8m0fnu, device=self._device
             )
@@ -505,26 +522,32 @@ class SymmBuffer:
 
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
+        api = self._buffer_api
+        variable = self._w8a8_buffer and self.variable_token_counts
         error = None
         with self._lock:
             try:
                 self._runtime.ensure_alive()
-                integer("BS", bs, 1, self.num_max_tokens_per_rank)
+                api.integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "prepare", error, bs)
+            api.collective_check(self.group, "prepare", error, None if variable else bs)
             try:
                 runtime = self._runtime
-                if self.mma_type == "bf16xbf16":
-                    runtime.use_bf16_caller_stream()
+                if self.mma_type == "bf16xbf16" or self._w8a8_training:
+                    if self._w8a8_buffer:
+                        runtime.use_caller_stream()
+                    else:
+                        runtime.use_bf16_caller_stream()
                     self._prepare(bs)
                 else:
-                    runtime.stream.wait_stream(npu_api().current_stream(runtime.device))
-                    with npu_api().stream(runtime.stream):
+                    runtime.stream.wait_stream(api.npu_api().current_stream(runtime.device))
+                    with api.npu_api().stream(runtime.stream):
                         self._prepare(bs)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, f"prepare BS={bs}", error)
+            stage = "prepare complete" if variable else f"prepare BS={bs}"
+            api.collective_check(self.group, stage, error)
         return self
 
     @property
@@ -538,7 +561,7 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(self._buffer_api._extension().timer_enabled and self.mma_type == "fp8xfp4")
 
     def allocate_timer(self) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
@@ -547,37 +570,38 @@ class SymmBuffer:
         self._runtime.ensure_alive()
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
-        return torch.zeros(_extension().timer_numel, dtype=torch.int64, device=self._device)
+        return torch.zeros(self._buffer_api._extension().timer_numel, dtype=torch.int64, device=self._device)
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        api = self._buffer_api
         if self.mma_type == "bf16xbf16":
             error = None
             try:
                 from ._bf16 import validate_buffer_inputs
 
                 self._runtime.ensure_alive()
-                integer("BS", bs, 1, self.num_max_tokens_per_rank)
+                api.integer("BS", bs, 1, self.num_max_tokens_per_rank)
                 if x is not None:
                     raise ValueError("Assign the original BF16 input to sym_buffer.x")
                 validate_buffer_inputs(self, bs)
-                check_routing(
+                api.check_routing(
                     self.topk_idx[:bs].cpu().tolist(),
                     self.topk_weights[:bs].cpu().tolist(),
                     self.num_experts,
                     self.num_topk,
-                    allow_invalid=True,
+                    allow_invalid=not self._w8a8_buffer,
                 )
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "input preflight", error, bs)
+            api.collective_check(self.group, "input preflight", error, bs)
             return
         error = None
         try:
             import torch
 
             self._runtime.ensure_alive()
-            integer("BS", bs, 1, self.num_max_tokens_per_rank)
+            api.integer("BS", bs, 1, self.num_max_tokens_per_rank)
             for name, tensor, dtype, shape in (
                 ("topk_idx", self.topk_idx, torch.int32, (self.num_max_tokens_per_rank, self.num_topk)),
                 ("topk_weights", self.topk_weights, torch.float32, (self.num_max_tokens_per_rank, self.num_topk)),
@@ -600,15 +624,17 @@ class SymmBuffer:
                 x.dtype != torch.bfloat16 or x.device != self._device or tuple(x.shape) != (bs, self.hidden)
             ):
                 raise ValueError("x override must be BF16 [BS,H] on the buffer device")
-            check_routing(
+            api.check_routing(
                 self.topk_idx[:bs].cpu().tolist(),
                 self.topk_weights[:bs].cpu().tolist(),
                 self.num_experts,
                 self.num_topk,
+                allow_invalid=self._w8a8_buffer and self.variable_token_counts,
             )
         except Exception as failure:
             error = str(failure)
-        collective_check(self.group, "input preflight", error, (bs, x is not None))
+        agreed_bs = None if self._w8a8_buffer and self.variable_token_counts else bs
+        api.collective_check(self.group, "input preflight", error, (agreed_bs, x is not None))
 
     def _check_ready(self):
         self._runtime.ensure_alive()
@@ -621,7 +647,7 @@ class SymmBuffer:
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
-        warn_unclosed(self)
+        self._buffer_api.warn_unclosed(self)
 
 
 def _interleave_gate_up_128(tensor):

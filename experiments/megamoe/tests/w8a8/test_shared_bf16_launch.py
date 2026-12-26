@@ -10,15 +10,15 @@ def source(path):
     return "".join((CSRC / path).read_text(encoding="utf-8").split())
 
 
-def test_shared_launch_headers_are_staged_once(staged_sources):
+def test_shared_launch_headers_resolve_by_abi(w8a8_includes):
     for variant in ("native", "flexbal"):
-        tree = staged_sources / variant
+        includes = w8a8_includes[variant]
         for parent, header in (
             (CSRC, "shared_bf16_launch.hpp"),
             (CSRC / "w8a8/common", "shared_bf16_mx.hpp"),
             (CSRC / "w8a8" / variant, "shared_bf16.hpp"),
         ):
-            assert (tree / header).read_bytes() == (parent / header).read_bytes()
+            assert next(d / header for d in includes if (d / header).is_file()) == parent / header
 
 
 def test_shared_input_layout_and_stream_ownership():

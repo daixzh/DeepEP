@@ -4,10 +4,10 @@
 #ifndef MEGA_MOE_SEND_MASK_H
 #define MEGA_MOE_SEND_MASK_H
 
-#include "../common/mega_moe_utils.hpp"
+#include "kernels/mega_moe/common/mega_moe_utils.hpp"
 #include "../common/mega_moe_forward_epoch.hpp"
-#include "mega_moe_route_compact.hpp"
-#include "../timer/ascend_timer_device.hpp"
+#include "kernels/mega_moe/stage/mega_moe_route_compact.hpp"
+#include "kernels/mega_moe/timer/ascend_timer_device.hpp"
 
 namespace MegaMoeImpl {
 

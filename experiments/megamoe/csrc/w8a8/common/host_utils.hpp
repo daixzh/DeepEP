@@ -15,7 +15,11 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "tiling/platform/platform_ascendc.h"
 
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+namespace deepep::megamoe_flexbal {
+#else
 namespace deepep::megamoe_native {
+#endif
 
 inline void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
 {
@@ -24,6 +28,14 @@ inline void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
         TORCH_CHECK(address != nullptr, "MegaMoE cannot resolve SHMEM peer ", peer);
         addresses[peer] = reinterpret_cast<uint64_t>(address);
     }
+}
+
+inline bool DisjointContiguous(const torch::Tensor& a, const torch::Tensor& b)
+{
+    if (a.numel() == 0 || b.numel() == 0) return true;
+    const auto first = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto second = reinterpret_cast<uintptr_t>(b.data_ptr());
+    return first < second ? second - first >= a.nbytes() : first - second >= b.nbytes();
 }
 
 // Remember the allocations made on a producer stream without retaining tensors across microbatches.
@@ -45,9 +57,15 @@ public:
         const auto stream = c10_npu::getCurrentNPUStream(tensor.get_device());
         const auto& storage = tensor.storage();
         for (const auto& a : allocations_) {
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+            if (a.stream == stream.unwrap() && a.storage.lock().get() == storage.unsafeGetStorageImpl() &&
+                a.data == storage.data() && a.context == storage.data_ptr().get_context() &&
+                a.bytes == storage.nbytes()) {
+#else
             if (a.stream == stream.unwrap() && a.data == storage.data() &&
                 a.context == storage.data_ptr().get_context() && a.bytes == storage.nbytes() &&
                 a.storage.lock().get() == storage.unsafeGetStorageImpl()) {
+#endif
                 return;
             }
         }
@@ -139,4 +157,4 @@ inline bool CheckW8A8ForwardWeight(const torch::Tensor& data, const torch::Tenso
     return rowMajor;
 }
 
-}  // namespace deepep::megamoe_native
+}  // namespace

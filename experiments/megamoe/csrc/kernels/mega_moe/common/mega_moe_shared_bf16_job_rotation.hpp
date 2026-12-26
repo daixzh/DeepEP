@@ -1,7 +1,7 @@
 // Copyright (c) 2026, FlexBal contributors
 #pragma once
 
-#include "mega_moe_shared_bf16_args.hpp"
+#include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeImpl {
 constexpr uint32_t kSharedWideRows = 256U;

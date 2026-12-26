@@ -10,10 +10,11 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 MEGAMOE = HERE.parents[1]
+FLEX = MEGAMOE / "csrc/w8a8/flexbal"
 
 
 @pytest.fixture
-def run_fixture(staged, tmp_path):
+def run_fixture(w8a8_includes, tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
@@ -34,7 +35,7 @@ def run_fixture(staged, tmp_path):
                 (tmp_path / name).touch()
         # Some compilers set NDEBUG with -O2. These fixtures use assert for device invariants.
         subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", *flags,
-                        "-I" + str(tmp_path), "-I" + str(staged), "-iquote", str(MEGAMOE.parents[1]),
+                        "-I" + str(tmp_path), *[f"-I{d}" for d in w8a8_includes["flexbal"]], "-iquote", str(MEGAMOE.parents[1]),
                         str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)],
                        cwd=tmp_path, check=True, timeout=120)
         subprocess.run([str(exe)], cwd=tmp_path, check=True, timeout=45)
@@ -52,9 +53,9 @@ def test_device_schedules(run_fixture, fixture):
 
 @pytest.mark.parametrize("detail", [False, True])
 @pytest.mark.parametrize("train_only,product", [(False, False), (True, False), (True, True)])
-def test_backward_dp_overlap(tmp_path, staged, run_fixture, detail, train_only, product):
+def test_backward_dp_overlap(tmp_path, run_fixture, detail, train_only, product):
     """Execute the actual page, donation, dX poll and scatter loops on the host."""
-    stage = staged / "kernels/mega_moe/stage"
+    stage = FLEX / "kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
     send = (stage / "mega_moe_w8a8_send_backward.hpp").read_text(encoding="utf-8")
     # Include the production dP cache and storage selection before the loops.
@@ -76,19 +77,19 @@ def test_forward_fix_carry(run_fixture, detail):
 
 @pytest.mark.parametrize("ub", [196608, 253952])
 @pytest.mark.parametrize("product", [False, True])
-def test_forward_shared_early(tmp_path, staged, run_fixture, ub, product):
+def test_forward_shared_early(tmp_path, run_fixture, ub, product):
     # Execute the real reduction, waits, UB offsets and suffix on host mocks.
-    stage = staged / "kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp"
+    stage = FLEX / "kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp"
     source = stage.read_text(encoding="utf-8")
     (tmp_path / "shared_early_device.hpp").write_text(source, encoding="utf-8")
     (tmp_path / "shared_early_ub.hpp").write_text(f"#define TEST_UB_SIZE {ub}U\n", encoding="utf-8")
     run_fixture("shared_early", product=product)
 
 
-def test_forward_save_batch(tmp_path, staged, run_fixture):
+def test_forward_save_batch(tmp_path, run_fixture):
     # Compile the real save path including the legacy fallback. Stub only
     # the hardware vector ops and AscendC DMA/event primitives on the host.
-    device = staged / "kernels/mega_moe"
+    device = FLEX / "kernels/mega_moe"
     encoder = (device / "epilogue/block_saved_gate_up_mxfp8.hpp").read_text(encoding="utf-8")
     stage = (device / "stage/mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
     head = encoder[encoder.index("namespace MegaMoeBF16Impl"):encoder.index("    __aicore__ inline void ComputeClipMasks")]
@@ -109,9 +110,9 @@ def test_fused_owner_drain(run_fixture):
 
 
 @pytest.mark.parametrize("product", [False, True])
-def test_dx_ready_rows(tmp_path, staged, run_fixture, product):
+def test_dx_ready_rows(tmp_path, run_fixture, product):
     """Use actual dX selection, ready counters and per-lane cursor on both shapes."""
-    device = staged / "kernels/mega_moe"
+    device = FLEX / "kernels/mega_moe"
     header = (device / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
     schedule = (device / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
     names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
@@ -137,8 +138,8 @@ def test_dx_ready_rows(tmp_path, staged, run_fixture, product):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-def test_dw1_stripe_poll(tmp_path, staged, run_fixture, detail):
-    stage = staged / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+def test_dw1_stripe_poll(tmp_path, run_fixture, detail):
+    stage = FLEX / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
     source = stage.read_text(encoding="utf-8")
     start = source.index("__aicore__ inline bool FusedTrain::FindReadyDw1(")
     end = source.index("\n}", start) + 2

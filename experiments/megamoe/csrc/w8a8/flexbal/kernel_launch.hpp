@@ -23,36 +23,6 @@ extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t u
                                                   uint64_t ffts_addr, uint8_t* timer,
                                                   const MegaMoeImpl::SharedBF16Args* shared, MegaMoeBalance::ReplicaDescriptor replica);
 
-extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
-                                                uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,
-                                                uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums,
-                                                uint8_t* training_saved_state, uint8_t* dispatch_output,
-                                                uint8_t* forward_transient_workspace, const uint8_t* tiling_host,
-                                                uint64_t ffts_addr);
-
-extern "C" void mega_moe_bf16_backward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* grad_y,
-                                                 uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2,
-                                                 uint8_t* grad_x, uint8_t* grad_topk_weights, uint8_t* grad_weight1,
-                                                 uint8_t* grad_weight2, uint8_t* training_saved_state,
-                                                 uint8_t* dispatch_output, uint8_t* backward_workspace,
-                                                 const uint8_t* tiling_host, uint64_t ffts_addr,
-                                                 uint32_t split_experts);
-
-extern "C" void mega_moe_bf16_forward_timer_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
-                                                      uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,
-                                                      uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums,
-                                                      uint8_t* training_saved_state, uint8_t* dispatch_output,
-                                                      uint8_t* forward_transient_workspace, const uint8_t* tiling_host,
-                                                      uint64_t ffts_addr, uint8_t* timer);
-
-extern "C" void mega_moe_bf16_backward_timer_kernel_do(uint32_t block_dim, void* stream, uint8_t* context,
-                                                       uint8_t* grad_y, uint8_t* topk_weights, uint8_t* weight1,
-                                                       uint8_t* weight2, uint8_t* grad_x, uint8_t* grad_topk_weights,
-                                                       uint8_t* grad_weight1, uint8_t* grad_weight2,
-                                                       uint8_t* training_saved_state, uint8_t* dispatch_output,
-                                                       uint8_t* backward_workspace, const uint8_t* tiling_host,
-                                                       uint64_t ffts_addr, uint32_t split_experts, uint8_t* timer);
-
 namespace MegaMoeTrainW8A8 {
 struct TrainParams;
 }

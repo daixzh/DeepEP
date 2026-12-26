@@ -6,7 +6,7 @@
 #define MEGA_MOE_BF16_ASCEND_TIMER_DEVICE_HPP
 
 #include "ascend_timer.hpp"
-#include "csrc/kernels/common/timer/ascend_timer_device.hpp"
+#include "kernels/common/timer/ascend_timer_device.hpp"
 
 struct MegaMoeTrainTimerSchema {
     using FixedTiming = MegaMoeTrainTimer::FixedTiming;

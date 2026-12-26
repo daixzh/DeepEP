@@ -2,7 +2,7 @@
 
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
-#include "kernels/mega_moe/common/moonep_small_replicas.hpp"
+#include <kernels/mega_moe/common/moonep_small_replicas.hpp>
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 
 #include "check.hpp"
 #include "context_upload.hpp"
-#include "plan.hpp"
+#include <plan.hpp>
 #ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 #include "kernels/mega_moe/common/mega_moe_replica_forward.hpp"
 #endif

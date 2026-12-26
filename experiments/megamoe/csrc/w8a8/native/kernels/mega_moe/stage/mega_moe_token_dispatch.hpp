@@ -22,7 +22,7 @@
 #include "shmem.h"
 #endif
 #include "../common/mega_moe_utils.hpp"
-#include "csrc/kernels/common/mega_moe_peer_rows.hpp"
+#include "kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
 

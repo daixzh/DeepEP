@@ -27,7 +27,7 @@
 #include "../common/mega_moe_dispatch_meta_batch.hpp"
 #include "../common/mega_moe_w8a8_peer_cut.hpp"
 #endif
-#include "csrc/kernels/common/mega_moe_peer_rows.hpp"
+#include "kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
 
