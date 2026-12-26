@@ -231,7 +231,7 @@ fp8_fp4_mega_moe(
 
 路由两阶段和共享前向借用输入。共享反向直接从原始列布局把 W1 按 Gate、Up 分组后各转置到最终连续平面，data 为 `[2H,F]`，scale 为 `[2H,F/32]`。W2 按内核要求转置一次。调用方不要提前转置或拼接。旧接口可以直接接收框架已经转置好的布局，两种接口继续并存。
 
-设备回归入口为 [run_quantized_weights.py](../tests/w8a8/run_quantized_weights.py)。安装待测 wheel、配置 HCCL 和 SHMEM 后，用 torchrun 启动 8 或 16 个进程并传入 `--routes <冻结路由.npy> --output <报告.json>`，路由形状为 `[EP,4096,8]`。同流和跨流分别对比原接口，保留逐 rank 的八项结果、ATen 拷贝形状和完整调用 Event。
+设备回归入口为 [run_quantized_weights.py](../tests/w8a8/run_quantized_weights.py)。安装待测 wheel、配置 HCCL 和 SHMEM 后，用 torchrun 启动 8、16 或 32 个进程并传入 `--routes <冻结路由.npy> --output <报告.json>`，路由形状支持 `[EP,4096,8]` 和 `[EP,8192,8]`。4K/8K 对照保持相同版本、同一批路由和同机条件，每个 kernel 之间保留 2 ms 间隔。同流和跨流分别对比原接口，保留逐 rank 的八项结果、ATen 拷贝形状和完整调用 Event。
 
 ## 框架自量化共享专家（已有包装对象）
 
