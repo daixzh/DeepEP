@@ -84,6 +84,29 @@ def _weight_directions(source, weight_quant, original, transposed):
         yield transposed, (q.T, scale_t.transpose(-3, -2))
 
 
+def _copy_registered_blocks(weight, group_size, original, transposed):
+    """Quantize consecutive, 64-aligned experts without merging their matrix axes on write."""
+    experts, rows, cols = weight.shape
+    for start in range(0, experts, group_size):
+        end = min(start + group_size, experts)
+        count = end - start
+        # Both row and column counts are multiples of 64. No MX block or scale pair
+        # crosses an expert boundary. Unpack the expert axis before transposing.
+        q, scale, scale_t = _block_quant(weight[start:end].view(count * rows, cols))
+        values = q.view(torch.uint8).view(count, rows, cols)
+        if original is not None:
+            original[0][start:end].view(torch.uint8).copy_(values)
+            original[1][start:end].view(torch.uint8).copy_(
+                scale.view(torch.uint8).view(count, rows, cols // 64, 2)
+            )
+        if transposed is not None:
+            transposed[0][start:end].view(torch.uint8).copy_(values.transpose(1, 2))
+            transposed[1][start:end].view(torch.uint8).copy_(
+                scale_t.view(torch.uint8).view(count, rows // 64, cols, 2).transpose(1, 2)
+            )
+        del values, q, scale, scale_t
+
+
 @torch.no_grad()
 def _prepare_local_weight(weight, stream, weight_quant, legacy, *, allocate=None, need_forward, need_dgrad):
     experts, rows, cols = weight.shape
@@ -104,13 +127,20 @@ def _prepare_local_weight(weight, stream, weight_quant, legacy, *, allocate=None
     original = allocate_pair(rows, cols) if need_original else None
     transposed = allocate_pair(cols, rows) if need_transposed else None
     weight.record_stream(stream)
-    for index in range(experts):
-        source = weight[index].to(torch.bfloat16)
-        for dest, (values, scales) in _weight_directions(source, weight_quant, original, transposed):
-            dest[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
-            dest[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
-            del values, scales
-        del source
+    # Cap the temporary quantized payload at 32 MiB. Keep the one-expert
+    # path for casts, strided inputs, and matrices that already fill the budget.
+    group_size = min(4, experts, (32 << 20) // (rows * cols))
+    if (allocate is not None and group_size > 1 and weight_quant == "2d"
+            and weight.dtype == torch.bfloat16 and weight.is_contiguous()):
+        _copy_registered_blocks(weight, group_size, original, transposed)
+    else:
+        for index in range(experts):
+            source = weight[index].to(torch.bfloat16)
+            for dest, (values, scales) in _weight_directions(source, weight_quant, original, transposed):
+                dest[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
+                dest[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
+                del values, scales
+            del source
     forward, dgrad = (transposed, original) if legacy else (original, transposed)
     return PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
 

@@ -682,3 +682,47 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
     assert torch.equal(dx, torch.ones_like(x))
     for layer_id, _, destinations, _ in records:
         assert all(torch.all(dw == layer_id) for dw in destinations)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("forward,dgrad", [(True, False), (False, True), (True, True)])
+def test_registered_block_batches_preserve_expert_and_scale_axes(monkeypatch, legacy, forward, dgrad):
+    calls = []
+
+    def quantize(w):
+        rows, cols = w.shape
+        calls.append(rows)
+        # Distinct bytes for both matrix axes, both scale lanes and every expert.
+        q = w.to(torch.uint8)
+        return q, q[:, ::32].contiguous().view(rows, cols // 64, 2), q[::32].reshape(rows // 64, 2, cols).transpose(1, 2).contiguous()
+
+    monkeypatch.setattr(op, "_block_quant", quantize)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    stream = SimpleNamespace(record_event=lambda: None)
+    weight = torch.randint(0, 250, (7, 128, 192), generator=torch.Generator().manual_seed(14)).bfloat16()
+
+    def prepare(w, allocate):
+        return op._prepare_local_weight(
+            w, stream, "2d", legacy, allocate=allocate, need_forward=forward, need_dgrad=dgrad,
+        )
+
+    def register(w, shape, dtype):
+        return w.new_empty(shape, dtype=dtype)
+
+    expected = prepare(weight, None)
+    assert calls == [128] * 7
+    calls.clear()
+    actual = prepare(weight, register)
+    assert calls == [4 * 128, 3 * 128]
+    for attr in ("forward_pair", "dgrad_pair"):
+        left, right = getattr(expected, attr), getattr(actual, attr)
+        if left is None:
+            assert right is None
+        else:
+            for a, b in zip(left, right):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    for w in (weight.float(), weight.transpose(1, 2)):
+        calls.clear()
+        prepare(w, register)
+        assert calls == [w.shape[1]] * len(w)
