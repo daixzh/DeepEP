@@ -837,9 +837,7 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
-    __gm__ int32_t* launchCountSlot0 =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
-    int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
+    const int32_t expectEpoch = ForwardCountTag<false>(params.peermemInfo.rankSyncInWorldPtr, 0U);
     if (UseDecodeRailRouting(params.tilingData)) {
         LoadMteExpertCounts(common, params, scratch, static_cast<uint32_t>(expectEpoch));
     } else {

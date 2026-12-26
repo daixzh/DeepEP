@@ -18,7 +18,11 @@ def _publish_training_signatures():
     params = dict(w8a8.parameters)
     for name, param in signature(SymmBuffer.__init__).parameters.items():
         params.setdefault(name, param)
-    SymmBuffer.__new__.__signature__ = w8a8.replace(parameters=params.values())
+    # Adapters may inspect either the factory or its unbound initializer.
+    # In both cases keep the first parameter so inspect can bind it once.
+    combined = w8a8.replace(parameters=params.values())
+    SymmBuffer.__new__.__signature__ = combined
+    SymmBuffer.__init__.__signature__ = combined
     for op in (prepare_w8a8_weights, prepare_shared_w8a8_weights,
                prepare_quantized_w8a8_weights, register_w8a8_weights):
         implementation = getattr(training, op.__name__)

@@ -17,10 +17,6 @@
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 
-namespace MegaMoeOptimized {
-struct MegaMoeOptimizedTilingData;
-}
-
 namespace MegaMoeBF16Impl {
 struct TrainingSavedStateLayout;
 }
@@ -68,19 +64,8 @@ public:
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         const std::vector<torch::Tensor>& shared_mx = {}, uint32_t udma_stages = 0);
 
-    void enable_compute_replay();
-    void disable_compute_replay();
-    bool compute_replay_enabled() const
-    {
-        return compute_replay_;
-    }
-    void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
-    torch::Tensor local_compute_output();
-
-    bool optimized_available() const
-    {
-        return static_cast<bool>(optimized_tiling_);
-    }
+    // Optimized replay is exclusive to the core W4A8 plan.
+    bool optimized_available() const { return false; }
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
@@ -105,16 +90,10 @@ private:
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
     c10::optional<c10::Stream> training_plan_stream_;
-    std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
     torch::Tensor workspace_;
     torch::Tensor forward_staging_;
     torch::Tensor context_;
-    torch::Tensor local_buffer_;
-    torch::Tensor replay_counts_;
     uint64_t ffts_;
-    int64_t local_rows_ = 0;
-    bool requires_optimized_ = false;
-    bool compute_replay_ = false;
 };
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,

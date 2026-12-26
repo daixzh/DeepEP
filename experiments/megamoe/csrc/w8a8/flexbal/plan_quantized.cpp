@@ -2,7 +2,6 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
-#include "plan_optimized.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -291,7 +290,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 #if !DEEPEP_MEGAMOE_BUILD_INFERENCE
     TORCH_CHECK(w8a8_training, "MegaMoE inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
 #endif
-    TORCH_CHECK(!w8a8_training || !is_a8w4, "Training requires W8A8");
+    TORCH_CHECK(!is_a8w4 && local_rank == -1 && !route_weight_before_quant && !variable_token_counts,
+                "This plan handles W8A8 only. Use the core module for W4A8.");
     TORCH_CHECK(max_recv_tokens == 0 || (w8a8_training && max_recv_tokens > 0 && max_recv_tokens <= INT32_MAX),
                 "Invalid W8A8 max_recv_tokens");
     fits_bf16_dispatch_ = w8a8_training && symmetric_bytes >= w8a8_training_buffer_size(world, experts, max_tokens,
@@ -300,27 +300,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     const auto required = w8a8_training
                               ? w8a8_training_buffer_size(world, experts, max_tokens, topk, example.size(1), false)
                               : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
-    const auto optimized_required =
-        w8a8_training ? 0 : OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1));
-    TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
-    TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
-                "Local compute requires W4A8 and no shared experts");
-    TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
-    TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
-                "pre-quant routing requires A8W4 and topK<=8");
-    TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
-    requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
-    const bool optimized_shape =
-        !w8a8_training && (!is_a8w4 || example.size(1) % 256 == 0) && (is_a8w4 || shared_experts == 0);
-    TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
-    if (local_rank >= 0) {
-        symmetric_bytes = std::max(required, optimized_required);
-        local_buffer_ = torch::zeros({symmetric_bytes}, example.options().dtype(torch::kUInt8));
-        symmetric_address = reinterpret_cast<uint64_t>(local_buffer_.data_ptr());
-    }
 #else
-    TORCH_CHECK(local_rank == -1 && !route_weight_before_quant && !variable_token_counts,
-                "Local replay, pre-quant routing and variable token counts require inference");
     const auto required = w8a8_training_buffer_size(world, experts, max_tokens, topk, example.size(1), false);
 #endif
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
@@ -347,18 +327,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
-#if DEEPEP_MEGAMOE_BUILD_INFERENCE
-    if (optimized_shape && symmetric_bytes >= optimized_required) {
-        auto optimized = MakeOptimizedPlan(
-            tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
-            tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts);
-        workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
-        optimized_tiling_ = std::move(optimized.tiling);
-    }
-    TORCH_CHECK(!requires_optimized_ || optimized_available(),
-                "This MegaMoE mode requires a symmetric buffer sized for the optimized kernel");
-#endif
     const int64_t reserve = static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
     TORCH_CHECK(workspace_bytes >= 0 && workspace_bytes <= std::numeric_limits<int64_t>::max() - reserve,
                 "MegaMoE workspace size overflow");
@@ -377,16 +345,12 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
     Mc2Aclnn::Mc2MoeContext context{};
-    const int rank = local_rank >= 0 ? static_cast<int>(local_rank) : aclshmem_my_pe();
+    const int rank = aclshmem_my_pe();
     TORCH_CHECK(rank >= 0 && rank < world && world <= Mc2Aclnn::HCCL_MAX_RANK_SIZE, "Invalid SHMEM rank/world: ", rank,
                 "/", world);
     context.epRankId = static_cast<uint32_t>(rank);
     context.rankSizePerServer = static_cast<uint32_t>(world);
-    if (local_rank >= 0) {
-        std::fill_n(context.epHcclBuffer_, world, symmetric_address);
-    } else {
-        FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
-    }
+    FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
     context_ = deepep::megamoe::UploadContext(context, example);
 }
 
@@ -418,11 +382,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
     const auto limit = Session::kMegaMoeCapacityLimit;
     TORCH_CHECK(legacy_bytes <= limit, "MegaMoE legacy SHMEM needs ", legacy_bytes, " bytes, limit is ", limit);
-    const auto optimized_bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden);
-    if (optimized_bytes <= limit) {
-        return std::max(legacy_bytes, optimized_bytes);
-    }
-    TORCH_CHECK(!require_optimized, "MegaMoE optimized SHMEM needs ", optimized_bytes, " bytes, limit is ", limit);
+    TORCH_CHECK(!require_optimized, "W4A8 optimized inference belongs to the core module");
     return legacy_bytes;
 }
 #endif

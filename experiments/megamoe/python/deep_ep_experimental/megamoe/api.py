@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from functools import lru_cache, wraps
 import importlib
+import math
+import numbers
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -402,9 +404,13 @@ class SymmBuffer:
             flexbal = kwargs.get("flexbal", False)
             if type(flexbal) is not bool:
                 raise TypeError("flexbal must be bool")
-            if mma_type == "fp8xfp8" and kwargs.get("need_grad") is True:
-                # Resolve once, before plan construction. The two device ABIs are independent.
-                if flexbal or _uses_flexbal_training_abi():
+            if mma_type == "fp8xfp8":
+                # The full wheel's W8 inference plan lives with the dual-entry
+                # W8 extension. Its forward ABI differs from the W4 plan.
+                inference = kwargs.get("need_grad", False) is False
+                if inference:
+                    _check_build_mode(False, False)
+                if inference or flexbal or _uses_flexbal_training_abi():
                     from ._flexbal import api
                 else:
                     from ._native import api
@@ -648,7 +654,14 @@ class _RoutedWeightPair(tuple):
 
 
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu", *, shared: bool = False
+    l1_weights: WeightPair,
+    l2_weights: WeightPair,
+    activation: str = "swiglu",
+    *,
+    shared: bool = False,
+    keep_planar: bool = True,
+    layout: str = "auto",
+    legacy_batch_size: int = 256,
 ) -> tuple[WeightPair, WeightPair]:
     """Convert raw Ascend packed weights to NZ once, without quantizing again.
 
@@ -656,6 +669,9 @@ def transform_weights_for_mega_moe(
     [gate128, up128] Decode layouts. Keep the returned l1 pair intact and immutable;
     the API selects its layout by actual BS without a timed conversion. Pass shared=True for
     shared experts, whose GMM1 remains planar. FP8 and GMM2 keep their layout.
+    For routed FP8 either canonical or Megatron ND storage is accepted. In
+    both cases scales follow [E,N,K/64,2]. The original layout options are
+    accepted for W8 callers but never reorder their FP8 weights.
     This is not the CUDA UTCCP transform. Old prepared FP4 routed weights must
     be regenerated from raw ND inputs; do not transform prepared NZ twice.
     """
@@ -664,6 +680,19 @@ def transform_weights_for_mega_moe(
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
+        raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
+    integer("legacy_batch_size", legacy_batch_size, 1, 65536)
+    w1, w2 = _pair(l1_weights, "l1_weights")[0], _pair(l2_weights, "l2_weights")[0]
+    fp8 = all(w.ndim == 3 and w.dtype == torch.float8_e4m3fn for w in (w1, w2))
+    # W1 can be square (200B). Use W2 to identify the alternate K axis.
+    # Independently prepared projections still use their original K-last layout.
+    row_major = (not shared and fp8 and w1.shape[2] % 2 == 0
+                 and tuple(w2.shape) == (w1.shape[0], w1.shape[2] // 2, w1.shape[1]))
+    if layout == "tiled" and (shared or not fp8 or any(w.shape[1] % 256 for w in (w1, w2))):
+        raise ValueError("Tiled layout requires routed FP8 weights with N divisible by 256")
+    if not fp8 and (layout != "auto" or not keep_planar or legacy_batch_size != 256):
+        raise ValueError("The FP4 path always prepares both layouts; use the default layout options")
     transformed = []
     for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
         weight, scale = _pair(value, name)
@@ -677,11 +706,15 @@ def transform_weights_for_mega_moe(
             weight = weight.view(torch.uint8)  # 重解释 FP4 的位模式，不能做数值类型转换。
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise TypeError("Weights must be packed FP4 int8/uint8 or FP8 E4M3")
-        k = weight.shape[-1] * (2 if weight.dtype == torch.uint8 else 1)
-        expected = (*weight.shape[:2], k // 64, 2)
+        if row_major:
+            experts, k, n = weight.shape
+        else:
+            experts, n, width = weight.shape
+            k = width * (2 if weight.dtype == torch.uint8 else 1)
+        expected = (experts, n, k // 64, 2)
         if k % 64:
             raise ValueError(f"{name}: K must be divisible by 64")
-        if scale.dtype == torch.int32 and tuple(scale.shape) == (*weight.shape[:2], k // 128) and k % 128 == 0:
+        if scale.dtype == torch.int32 and tuple(scale.shape) == (experts, n, k // 128) and k % 128 == 0:
             # 仅接受逻辑行优先、尚未做 CUDA UTCCP 重排的 packed E8M0。
             scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
         if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
@@ -765,7 +798,7 @@ def mega_moe(
             weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
             shared_x=shared_x, shared_out=shared_out,
         )
-    if any(v is not None for v in (shared_x, shared_out, activation_clamp, weight_grad_dtype, weight_grad_out)):
+    if any(v is not None for v in (shared_x, shared_out, weight_grad_dtype, weight_grad_out)):
         raise ValueError("Training arguments require W8A8 training")
     return _run(
         x,
@@ -778,6 +811,7 @@ def mega_moe(
         shared_l2_weights=shared_l2_weights,
         out=out,
         timer=timer,
+        activation_clamp=activation_clamp,
     )
 
 
@@ -794,18 +828,33 @@ def _run(
     out=None,
     timer=None,
     cumulative_stats=None,
+    activation_clamp=None,
 ):
     import torch
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    w8 = sym_buffer.mma_type == "fp8xfp8"
+    if activation_clamp is not None:
+        if not w8:
+            raise ValueError("Training arguments require W8A8 training")
+        if (isinstance(activation_clamp, bool) or not isinstance(activation_clamp, numbers.Real)
+                or not math.isfinite(activation_clamp) or not 0 < activation_clamp <= 3.4028234663852886e38):
+            raise ValueError("activation_clamp must be None or finite positive FP32")
+        activation_clamp = float(activation_clamp)
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     w1, s1 = _pair(l1_weights, "l1_weights")
     w2, s2 = _pair(l2_weights, "l2_weights")
     shared = (None, None, None, None)
     if (shared_l1_weights is None) != (shared_l2_weights is None):
         raise ValueError("Supply both shared weight pairs, or neither")
-    if shared_l1_weights is not None:
+    if shared_l1_weights is not None and w8:
+        if data.dtype != torch.bfloat16 or scales is not None:
+            raise ValueError("Pass original BF16 x for the BF16 shared expert")
+        if not isinstance(shared_l1_weights, torch.Tensor) or not isinstance(shared_l2_weights, torch.Tensor):
+            raise TypeError("W8A8 shared weights are BF16 tensors")
+        shared = (shared_l1_weights, shared_l2_weights, None, None)
+    elif shared_l1_weights is not None:
         sw1, ss1 = _pair(shared_l1_weights, "shared_l1_weights")
         sw2, ss2 = _pair(shared_l2_weights, "shared_l2_weights")
         shared = (sw1, sw2, ss1, ss2)
@@ -815,7 +864,9 @@ def _run(
     if data.device != b._device:
         raise ValueError("x must be on the buffer's creating device")
     expected = (b.num_experts // b.group.size(), b.intermediate_hidden * 2)
-    if tuple(w1.shape[:2]) != expected or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
+    if w8:
+        _routed_weight_layout(w1, w2, (expected[0], b.hidden, b.intermediate_hidden))
+    if (not w8 and tuple(w1.shape[:2]) != expected) or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
     if (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
         raise ValueError("Shared expert count does not match the buffer configuration")
@@ -871,14 +922,27 @@ def _run(
     with b._lock:
         runtime.ensure_alive()
         caller = npu_api().current_stream(runtime.device)
+        capturing = w8 and b._stream_is_capturing()
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
-            b._prepare(data.shape[0])
-            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out)
+            native_args = ()
+            if w8:
+                b._prepare(data.shape[0], capturing=capturing)
+                shared_mx = ()
+                if shared[0] is not None and b.shared_precision == "mxfp8":
+                    from ._flexbal._w8a8 import _shared_operand
+
+                    shared_mx = (*_shared_operand(shared[0]), *_shared_operand(shared[1]))
+                native_args = (False, activation_clamp, shared_mx, b._udma_stages)
+            else:
+                b._prepare(data.shape[0])
+            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args)
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
+        if capturing:
+            b._plan.disable_compute_replay()
         caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)

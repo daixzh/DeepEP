@@ -10,7 +10,6 @@
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
 #if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
 #include "kernels/mega_moe/common/mega_moe_stage_mx.hpp"
@@ -129,8 +128,6 @@ PYBIND11_MODULE(DEEPEP_MEGAMOE_PY_MODULE, module)
         .def("close", &BalancePlan::close);
     using deepep::megamoe_flexbal::Plan;
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
-    module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;
-    module.attr("paired_gate_up_max_tokens") = MegaMoeOptimizedImpl::W4A8_PAIRED_GATE_UP_MAX_TOKENS;
     module.def("buffer_size", &deepep::megamoe_flexbal::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false);
 #endif
@@ -181,12 +178,11 @@ PYBIND11_MODULE(DEEPEP_MEGAMOE_PY_MODULE, module)
              py::arg("planner_inputs") = std::vector<torch::Tensor>{},
              py::arg("proportional") = false, py::arg("fixed_owner") = false)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
-        .def("enable_compute_replay", &Plan::enable_compute_replay)
-        .def("disable_compute_replay", &Plan::disable_compute_replay)
-        .def_property_readonly("compute_replay_enabled", &Plan::compute_replay_enabled)
-        .def("prepare_local_compute", &Plan::prepare_local_compute, py::arg("data"), py::arg("scales"),
-             py::arg("counts"))
-        .def("local_compute_output", &Plan::local_compute_output)
+        // The public inference buffer retires replay on a BS switch or graph capture.
+        // W8A8 always dispatches, so the state is permanently disabled.
+        .def("enable_compute_replay", [](Plan&) { TORCH_CHECK(false, "Compute replay requires W4A8"); })
+        .def("disable_compute_replay", [](Plan&) {})
+        .def_property_readonly("compute_replay_enabled", [](const Plan&) { return false; })
         .def_property_readonly("optimized_available", &Plan::optimized_available)
 #endif
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)

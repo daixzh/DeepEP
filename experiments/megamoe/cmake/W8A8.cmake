@@ -16,6 +16,7 @@ function(megamoe_stage_w8a8_sources variant src)
         kernels/mega_moe/common/mega_moe_constants.hpp
         kernels/mega_moe/common/mega_moe_exception_dump_policy.hpp
         kernels/mega_moe/common/mega_moe_forward_combine_peers.hpp
+        kernels/mega_moe/common/mega_moe_forward_epoch.hpp
         kernels/mega_moe/common/mega_moe_replay_peer_range.hpp
         kernels/mega_moe/common/mega_moe_shared_policy.hpp
         kernels/mega_moe/common/mega_moe_weight_swizzle.hpp
@@ -92,9 +93,16 @@ function(megamoe_w8a8_variant variant)
 
     set(entries mega_moe_w8a8_forward mega_moe_w8a8_backward)
     set(host "${src}/bindings.cpp" "${src}/forward.cpp" "${src}/backward.cpp" "${src}/plan_quantized.cpp")
+    set(w8_inference 0)
     set(symbols mega_moe_w8a8_training_forward mega_moe_w8a8_training_forward_do
         mega_moe_w8a8_backward mega_moe_w8a8_backward_do)
     if(variant STREQUAL "flexbal")
+        # W4 belongs to the core module. Only full contains the W8 inference
+        # Wave with fused shared experts, row-major weights and UDMA staging.
+        if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "full")
+            set(w8_inference 1)
+            list(APPEND entries mega_moe_w8a8_inference)
+        endif()
         # StageMxReplica lives in moonep_rank. Only legacy placement
         # requires mega_moe_balance and the matching Host calls.
         if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_")
@@ -120,7 +128,25 @@ function(megamoe_w8a8_variant variant)
     set(objects)
     foreach(entry IN LISTS entries)
         set(object "${root}/${entry}.o")
-        megamoe_device_object("${object}" "${kernels}/${entry}.cpp" ${flags} ${megamoe_device_flags})
+        set(source "${kernels}/${entry}.cpp")
+        set(entry_flags ${flags})
+        if(entry STREQUAL "mega_moe_w8a8_inference")
+            list(REMOVE_ITEM entry_flags -DDEEPEP_MEGAMOE_TRAIN_ONLY=1)
+        endif()
+        megamoe_device_object("${object}" "${source}" ${entry_flags} ${megamoe_device_flags})
+        if(entry MATCHES "^mega_moe_w8a8_(forward|backward)$")
+            set(direction "${CMAKE_MATCH_1}")
+            set(check "megamoe_check_w8a8_${direction}")
+            set(compile "megamoe_objects_w8a8_${direction}")
+            # Syntax-only checks cannot populate or invalidate the object
+            # cache. Prebuilds use exactly the wheel's depfile/object rule.
+            add_custom_target(${check}_${variant}
+                COMMAND "${BISHENG}" ${flags} ${megamoe_device_flags} -fsyntax-only "${source}"
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+            add_custom_target(${compile}_${variant} DEPENDS "${object}")
+            add_dependencies(${check} ${check}_${variant})
+            add_dependencies(${compile} ${compile}_${variant})
+        endif()
         list(APPEND objects "${object}")
     endforeach()
 
@@ -151,7 +177,7 @@ function(megamoe_w8a8_variant variant)
     target_compile_options(${target} PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
     target_compile_definitions(${target} PRIVATE ${megamoe_definitions} ${bf16_definitions} ${definitions}
         DEEPEP_MEGAMOE_PY_MODULE=${module}
-        DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}" DEEPEP_MEGAMOE_BUILD_INFERENCE=0
+        DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}" DEEPEP_MEGAMOE_BUILD_INFERENCE=${w8_inference}
         DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=1 DEEPEP_MEGAMOE_BUILD_BF16_TRAIN=0)
     target_link_libraries(${target} PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
         "${DEEPEP_TORCH_NPU}" "${library}" shmem ascendcl ascend_runtime platform tiling_api)

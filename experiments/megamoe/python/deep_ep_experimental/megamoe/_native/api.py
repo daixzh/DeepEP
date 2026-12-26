@@ -920,11 +920,18 @@ def fp8_fp4_mega_moe(
 
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
+        # An identity slice forces a full-size SliceBackward copy for dX/dP.
+        # Only short batches need a view and zero padding in backward.
+        if x is None:
+            x = sym_buffer.x
+            if x.shape[0] != bs:
+                x = x[:bs]
+        ids, p = sym_buffer.topk_idx, sym_buffer.topk_weights
         result = run(
             y,
-            sym_buffer.x[:bs] if x is None else x,
-            sym_buffer.topk_idx[:bs],
-            sym_buffer.topk_weights[:bs],
+            x,
+            ids if ids.shape[0] == bs else ids[:bs],
+            p if p.shape[0] == bs else p[:bs],
             l1_weights,
             l2_weights,
             sym_buffer,

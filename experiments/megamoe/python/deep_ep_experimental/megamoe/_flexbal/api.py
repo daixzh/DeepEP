@@ -186,6 +186,10 @@ class SymmBuffer(_BaseBuffer):
         bf16 = mma_type == "bf16xbf16"
         bf16_training = bf16 and need_grad is True
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        if not w8a8_training:
+            # The common inference wrapper owns input validation and stream
+            # ordering. Only Plan construction comes from this W8 extension.
+            self._training_api = None
         zero_copy = bool(w8a8_training and flexbal)
         if symmetric_weight_layers is None:
             symmetric_weight_layers = int(zero_copy)
@@ -206,6 +210,7 @@ class SymmBuffer(_BaseBuffer):
         error = None
         placement_cost = None
         try:
+            integer("world_size", size, 2, 1024 if bf16 else 128)
             if shared_gmm1_save_type is None:
                 shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
             elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
@@ -236,7 +241,6 @@ class SymmBuffer(_BaseBuffer):
             integer("hidden", hidden, 256 if bf16 else 1024, 131072 if bf16 else 8192)
             integer("intermediate_hidden", intermediate_hidden, 256, 131072 if bf16 else 4096)
             integer("num_shared_experts", num_shared_experts, 0, 8)
-            integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if hidden % (256 if bf16 else 64) or intermediate_hidden % (256 if bf16 else 128):
@@ -245,6 +249,8 @@ class SymmBuffer(_BaseBuffer):
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
             if not flexbal and num_shared_experts > 1:
+                if not w8a8_training:
+                    raise ValueError("W8A8 inference accepts one local BF16 shared MLP")
                 raise ValueError("Use w8a8_train, train or full for Native with multiple shared experts")
             if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
                 raise ValueError("flexbal_owner_push requires FlexBal")
