@@ -44,6 +44,16 @@ def build_mode() -> str:
     return getattr(_extension(), "build_mode", "full")
 
 
+def _uses_flexbal_training_abi():
+    """The fast training wheel ships the original dual-entry W8A8 extension only."""
+    try:
+        return build_mode() in ("flexbal_train", "flexbal_dev")
+    except NotImplementedError:
+        # A source checkout without a driver or binaries can inspect the Native
+        # interface. Its constructor reports a missing installation on first use.
+        return False
+
+
 def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
     mode = build_mode()
     if mode == "full":
@@ -117,6 +127,18 @@ def _default_flexbal_max_recv_tokens(max_tokens: int, topk: int, world_size: int
     aligned = (min_rows + 255) // 256 * 256
     worst_rows = max_tokens * world_size * min(topk, 2 * home_experts)
     return min(aligned, worst_rows)
+
+
+def _routed_weight_layout(w1, w2, dimensions=None):
+    if getattr(w1, "ndim", 0) == getattr(w2, "ndim", 0) == 3:
+        for legacy in (False, True):
+            e, n, h = (w1.shape[0], w1.shape[2], w1.shape[1]) if legacy else w1.shape
+            if n % 2 or (dimensions is not None and (e, h, n // 2) != dimensions):
+                continue
+            expected_w2 = (e, n // 2, h) if legacy else (e, h, n // 2)
+            if tuple(w2.shape) == expected_w2:
+                return legacy, (e, h, n // 2)
+    raise ValueError("Routed weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
 
 
 def _pair(value, name):
@@ -382,7 +404,7 @@ class SymmBuffer:
                 raise TypeError("flexbal must be bool")
             if mma_type == "fp8xfp8" and kwargs.get("need_grad") is True:
                 # Resolve once, before plan construction. The two device ABIs are independent.
-                if flexbal:
+                if flexbal or _uses_flexbal_training_abi():
                     from ._flexbal import api
                 else:
                     from ._native import api
@@ -864,7 +886,8 @@ def _run(
 
 
 def prepare_shared_w8a8_weights(*args, **kwargs):
-    from ._native.api import prepare_shared_w8a8_weights as prepare
+    """Expose shared MXFP8 planes to either training ABI without repacking W1 dgrad."""
+    from ._flexbal.api import prepare_shared_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
@@ -884,6 +907,7 @@ def prepare_w8a8_weights(*args, **kwargs):
         return owner._training_api.prepare_w8a8_weights(*args, **kwargs)
     from ._native.api import prepare_w8a8_weights as prepare
 
+    kwargs.pop("sym_buffer", None)
     return prepare(*args, **kwargs)
 
 

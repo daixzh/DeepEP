@@ -13,7 +13,7 @@ import threading
 import sys
 from typing import TYPE_CHECKING, Literal
 
-from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime
+from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime, _routed_weight_layout
 from deep_ep._runtime import integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
@@ -77,18 +77,6 @@ def _pair(value, name):
     return value
 
 
-def _routed_weight_layout(w1, w2, dimensions=None):
-    if getattr(w1, "ndim", 0) == getattr(w2, "ndim", 0) == 3:
-        for legacy in (False, True):
-            e, n, h = (w1.shape[0], w1.shape[2], w1.shape[1]) if legacy else w1.shape
-            if n % 2 or (dimensions is not None and (e, h, n // 2) != dimensions):
-                continue
-            expected_w2 = (e, n // 2, h) if legacy else (e, h, n // 2)
-            if tuple(w2.shape) == expected_w2:
-                return legacy, (e, h, n // 2)
-    raise ValueError("Routed weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
-
-
 def _check_fp4_weight_format(weight, name):
     import torch_npu
 
@@ -149,6 +137,15 @@ class SymmBuffer(_BaseBuffer):
         shared_gmm1_save_type: str | None = None,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
+        shared_weight_quant: Literal["1d", "2d"] = "1d",
+        flexbal_proportional: bool = False,
+        flexbal_fixed_owner: bool = False,
+        flexbal_cost_ns: tuple[int, ...] | None = None,
+        flexbal_owner_push: bool = False,
+        flexbal_planner: Literal["device", "device_v4", "v4", "greedy", "owner_cost"] = "device",
+        flexbal_locality_quota: bool = False,
+        symmetric_weight_layers: int | None = None,
+        fuse_shared_and_redispatch: bool = False,
         forward_dispatch: str | None = None,
         forward_combine: str | None = None,
         backward_redispatch: str | None = None,
@@ -179,6 +176,19 @@ class SymmBuffer(_BaseBuffer):
             gmm1_save_type = "bf16"
         error = None
         try:
+            # Frameworks can pass their full W8A8 configuration even when the
+            # planner is disabled. Reject active FlexBal options, never ignore them.
+            if symmetric_weight_layers is not None and (
+                type(symmetric_weight_layers) is not int or symmetric_weight_layers != 0
+            ):
+                raise ValueError("Native W8A8 requires zero symmetric weight layers")
+            if (
+                flexbal is not False or flexbal_proportional is not False or flexbal_fixed_owner is not False
+                or flexbal_cost_ns is not None or flexbal_owner_push is not False or flexbal_planner != "device"
+                or flexbal_locality_quota is not False or fuse_shared_and_redispatch is not False
+                or shared_weight_quant != "1d"
+            ):
+                raise ValueError("Non-default FlexBal options require flexbal=True")
             if shared_gmm1_save_type is None:
                 shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
             elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
@@ -826,8 +836,8 @@ def prepare_shared_w8a8_weights(
     W2 [1,H,F]/[1,F,H] can both be given in the reverse order. Each direction has
     contiguous E4M3 values and E8M0 scales of shape [1,N,K/64,2]. Scales
     may come from 32x32 weight tiles or independent K-axis groups in
-    each orientation. The helper waits on producer events and rearranges
-    W1 dgrad for the shared kernel. Pass the result as prepared_shared_weights.
+    each orientation. The helper waits on producer events and preserves the
+    original W1 dgrad [H,2F] storage. Pass the result as prepared_shared_weights.
     With backward_weights_provider, forward can omit both dgrad pairs.
     The backward pack can omit both forward pairs unless Gate/Up must be
     recomputed, in which case include the forward W1 pair as well.

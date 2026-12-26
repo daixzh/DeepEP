@@ -113,6 +113,13 @@ struct SharedBF16Launch {
                 const auto data = input(index++, {rows, k}, "shared MXFP8 operand", at::kFloat8_e4m3fn);
                 return {data, input(index++, {rows, k / 32}, "shared MXFP8 scale", at::kByte)};
             };
+            // [K, N] weights use [K / 64, N, 2] interleaved scale pairs.
+            // Both forward weights must agree, including at square shapes.
+            auto forwardWeight = [&](int64_t rows, int64_t k) -> MegaMoeImpl::SharedMXPair {
+                if (!args.rowMajorForward) return operand(rows, k);
+                const auto data = input(index++, {k, rows}, "row-major shared MXFP8 operand", at::kFloat8_e4m3fn);
+                return {data, input(index++, {k / 64, rows, 2}, "row-major shared MXFP8 scale", at::kByte)};
+            };
             auto quantBuffer = [&](int64_t elements) -> MegaMoeImpl::SharedMXPair {
                 auto bytes = [&](int64_t n) {
                     return reinterpret_cast<uint64_t>(
@@ -124,7 +131,8 @@ struct SharedBF16Launch {
                 const bool reuseX = tokenQuant && routedDy && args.x == replaySourceX;
                 args.useRoutedQuantizedX = useRoutedQuantizedX || reuseX;
                 if (!reuseX) args.mxX = (useRoutedQuantizedX || tokenQuant) ? quantBuffer(m * h) : operand(m, h);
-                args.mxW1 = operand(2 * f, h);
+                args.rowMajorForward = tensors.at(index + 1).dim() == 3;
+                args.mxW1 = forwardWeight(2 * f, h);
             }
             if (backward) {
                 int64_t pad = (m + 63) / 64 * 64;
@@ -134,7 +142,8 @@ struct SharedBF16Launch {
                 // a single release after both feature-axis operands are ready.
                 args.waitSharedFeatures = tokenQuant && (!routedDy || recompute || m % 256 || h % 256);
                 if (!routedDy) args.mxDy = tokenQuant ? quantBuffer(m * h) : operand(m, h);
-                args.mxW1T = operand(2 * h, f);
+                args.interleavedDgrad = tensors.at(index).sizes() == at::IntArrayRef({h, 2 * f});
+                args.mxW1T = args.interleavedDgrad ? operand(h, 2 * f) : operand(2 * h, f);
                 args.mxW2T = operand(f, h);
                 args.mxXToken = tokenQuant ? quantBuffer(h * pad) : operand(h, pad);
                 args.mxDyToken = tokenQuant ? quantBuffer(h * pad) : operand(h, pad);
@@ -142,7 +151,7 @@ struct SharedBF16Launch {
                 args.mxDzToken = quantBuffer(2 * f * pad);
                 args.mxActivationToken = quantBuffer(f * pad);
             } else {
-                args.mxW2 = operand(h, f);
+                args.mxW2 = forwardWeight(h, f);
                 args.mxActivation = quantBuffer(m * f);
             }
         }

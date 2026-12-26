@@ -27,5 +27,9 @@ struct SharedBF16Args {
     // Optional persisted MXFP8 planes. gateUp is then forward-only BF16 scratch.
     uint64_t savedGateUp;
     uint32_t separateOutput;  // Shared Y and dX have independent destinations.
+    // These two flags occupy trailing padding. Forward and dgrad layouts
+    // are independent of each other and of the master-gradient layout.
+    uint8_t rowMajorForward;
+    uint8_t interleavedDgrad;
 };
 }  // namespace MegaMoeImpl

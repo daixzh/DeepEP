@@ -4,7 +4,7 @@
 
 | 构建模式 | 主扩展 `_C` | 独立扩展 | 适用路径 |
 |---|---|---|---|
-| `flexbal_train` | FlexBal，协议 16 | 无 | 整网 W8A8，MoonEP、单槽复用、FP32 dW、重算 |
+| `flexbal_train` | FlexBal，协议 16 | 无 | 兼容原 W8A8 包的普通和均衡入口，支持 MoonEP、单槽复用、FP32 dW、重算 |
 | `flexbal_dev` | FlexBal，协议 16 | 无 | 保留窄配置限制的算子迭代。需完整注册权重，不用于验证单槽 provider |
 | `w8a8_train` | FlexBal，协议 16 | `_native_C` | 同一环境使用普通 W8A8 和 FlexBal |
 | `bf16_train` / `bf16_dev` | BF16，协议 6 | 无 | BF16 训练 |
@@ -24,19 +24,25 @@ export CMAKE_BUILD_PARALLEL_LEVEL=8
 python -m pip wheel --no-deps --no-build-isolation -v . -w "dist/$DEEPEP_MEGAMOE_BUILD_MODE"
 ```
 
-切换模式后重新设置缓存目录和输出目录。相同模式复用构建目录，重新执行最后一行。首次从原先同时生成 BF16 与 FlexBal 扩展的旧包升级时使用独立构建目录和干净的安装环境，避免同名旧库残留。
+使用 `bash experiments/megamoe/scripts/build.sh` 时默认随 MegaMoE 打开 UDMA，默认关闭 Timer，显式设置优先。切换模式后重新设置缓存目录和输出目录。相同模式复用构建目录，重新执行最后一行。首次从旧包升级时使用独立构建目录和干净的安装环境，避免同名旧库残留。统一分支锁定 SHMEM `5dd4c371`，不可直接复用 W8A8 分支的 `89b76a21` SDK。
 
 `flexbal_train` 和 `flexbal_dev` 各自只编译 W8A8 前向、反向与 `moonep_rank` 三个 MegaMoE 设备对象。副本准备位于 `moonep_rank`。两个模式沿用 `_C` 和 `libmegamoe_kernel.so`，并传递真实构建模式。全量训练保留独立扩展与传统放置入口。前后向共用对应的 W8A8 源码，涉及条件编译的改动仍需分别回归。
 
 ## 整网接入
 
-- 直接管理训练缓冲时，使用 `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True)`。使用单槽时指定 `symmetric_weight_layers=1`。不传 `flexbal=True` 会选择普通 W8A8，需使用含普通入口的包。
+- 直接管理训练缓冲时，使用 `SymmBuffer(..., mma_type="fp8xfp8", need_grad=True, flexbal=True)`。使用单槽时指定 `symmetric_weight_layers=1`。省略 `flexbal` 或传入 `False` 会选择普通 W8A8。`flexbal_train` 在同一扩展内切换，`flexbal_dev` 只接受均衡训练。`w8a8_train`、`train`、`full` 使用独立 Native 扩展执行普通训练。
 - 通过 `prepare_w8a8_weights(w1, w2, shared_weights=(sw1, sw2), phase="both")` 可在没有缓冲区时生成本地快照。独立准备不等于注册对称槽。注册时传同一 `sym_buffer` 与 `symmetric_layer=0`，也可通过 `prepare_quantized_w8a8_weights` 和 `register_w8a8_weights` 使用框架已量化权重。
 - 单槽跨层复用时，前向准备 `phase="forward"`。反向由 `backward_weights_provider` 恢复**相同参数版本**，使用 `phase="backward"`。不保存 Gate/Up 时用 `phase="backward_recompute"` 提供重算所需的 W1。不得在仍有读者使用时覆盖槽位。
 - 单层适配器 `FlexBalTrain` 适用于 `flexbal_train` 和 `flexbal_dev`。所有 rank 一起调用 `prepare(x, w1, w2, sw1, sw2)`，完成该版本的反向后再更新权重和重新准备，最终一起调用 `close()`。多层单槽复用使用上一项的显式入口。
 - 设备计划的 `snapshot` 与公共 `FixedOwnerPlan` 共享类型和配额实现，可直接传给 `balancing_plan.remap_physical_ids`。无需转换对象或关闭类型检查。
 
-## 本次验收
+## 从 W8A8 分支切换
+
+沿用原来的 [训练接口](w8a8-training-framework-integration.md)、[单槽复用](flexbal-weight-slot-reuse-framework-guide.md) 和 [权重布局](w8a8-weight-layout-adaptation.md)。原先的 `_w8a8`、`_w8a8_flexbal` 和 `flexbal` 导入路径仍可使用。不要把两种构建的共享库或同名 Python 模块混装。共享 W1 反向接受原始列布局和已打包布局。检查原始布局时同时核对量化数据和 scale 的存储别名。
+
+正式性能使用 Timer OFF。需要诊断时重新构建 Timer ON，使用同版本解码器按设备协议解析 W8A8 的普通 42 类、Detail 46 类事件及 BF16 对应事件。多扩展模式以实际执行库的摘要核对打点来源。
+
+## 历史验收记录
 
 运行时代码为 `d88610b9`，基于 BF16 分支 `f5067486`。后续提交仅涉及包校验脚本、测试和文档。独立 W8A8 参考来自 `269b1357`，按隔离后的包路径调整私有导入。首次 EP16 测试发现设备计划和公共重映射函数使用了两个同名 Python 类型。现共用公共实现，仍执行原有类型检查。
 

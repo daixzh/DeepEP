@@ -26,6 +26,38 @@ def load(path):
     return module
 
 
+@pytest.mark.parametrize("udma,timer,expected", [
+    (None, None, ("ON", "OFF")),
+    ("OFF", "ON", ("OFF", "ON")),
+])
+def test_megamoe_build_defaults(monkeypatch, udma, timer, expected):
+    """Check the environment sent by build.sh before installing dependencies."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    script = load(ROOT / "experiments/megamoe/scripts/build.py")
+    monkeypatch.setattr(script.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(script, "cann_version", lambda version: None)
+    monkeypatch.setattr(script.shutil, "which", lambda tool: tool)
+    for name in ("DEEPEP_NPU_ARCH", "DEEPEP_BUILD_MEGAMOE", "SHMEM_ROOT", "CATLASS_ROOT",
+                 "DEEPEP_MEGAMOE_UDMA", "DEEPEP_MEGAMOE_TIMER"):
+        monkeypatch.delenv(name, raising=False)
+    if udma is not None:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA", udma)
+    if timer is not None:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
+
+    class EnvironmentChecked(Exception):
+        pass
+
+    def check_command(command, *, cwd, env, check):
+        assert env["DEEPEP_BUILD_MEGAMOE"] == "ON"
+        assert (env["DEEPEP_MEGAMOE_UDMA"], env["DEEPEP_MEGAMOE_TIMER"]) == expected
+        raise EnvironmentChecked
+
+    monkeypatch.setattr(script.subprocess, "run", check_command)
+    with pytest.raises(EnvironmentChecked):
+        script.build()
+
+
 def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     build = load(ROOT / "build_support.py")
     monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)

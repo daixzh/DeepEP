@@ -1675,36 +1675,41 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
             const auto& s = *shared_;
             if (s.mxW2.data) {
-                MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_);
-                const auto down = MegaMoeTrainW8A8::MakeParams(
-                    reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
-                    reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
-                    reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f);
-                const uint32_t nTiles = CeilDiv(s.h, 256U);
-                const uint32_t total = CeilDiv(s.m, 256U) * nTiles;
-                bool hasPending = false;
-                uint32_t pendingGrp = 0U;
-                uint32_t fixSlot = 0U;
-                auto retirePending = [&]() __aicore__ {
-                    if (!hasPending) return;
-                    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
-                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-                    AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
-                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-                    hasPending = false;
-                };
-                for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
-                    const uint32_t group = job / nTiles;
-                    const uint32_t next = job + GetBlockNum();
-                    gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
-                    if (next < total) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+                auto project = [&](auto layout) __aicore__ {
+                    using Layout = decltype(layout);
+                    MegaMoeTrainW8A8::KernelGemmFor<Layout> gemm(*sharedResource_);
+                    const auto down = MegaMoeTrainW8A8::MakeReceivedParams<Layout>(
+                        reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
+                        reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
+                        reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f, 0U);
+                    const uint32_t nTiles = CeilDiv(s.h, 256U);
+                    const uint32_t total = CeilDiv(s.m, 256U) * nTiles;
+                    bool hasPending = false;
+                    uint32_t pendingGrp = 0U;
+                    uint32_t fixSlot = 0U;
+                    auto retirePending = [&]() __aicore__ {
+                        if (!hasPending) return;
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                        AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                        hasPending = false;
+                    };
+                    for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
+                        const uint32_t group = job / nTiles;
+                        const uint32_t next = job + GetBlockNum();
+                        gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
+                        if (next < total) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+                        retirePending();
+                        fixSlot ^= 1U;
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                        pendingGrp = group;
+                        hasPending = true;
+                    }
                     retirePending();
-                    fixSlot ^= 1U;
-                    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
-                    pendingGrp = group;
-                    hasPending = true;
-                }
-                retirePending();
+                };
+                if (s.rowMajorForward) project(MegaMoeTrainW8A8::Row{});
+                else project(MegaMoeTrainW8A8::Col{});
             } else {
                 MegaMoeSharedBF16::Matmul<MegaMoeSharedBF16::Row, MegaMoeSharedBF16::Col, false, true>(
                     *sharedResource_, s.activation, s.w2, s.output, s.m, s.h, s.f, tokenUnpermuteConfig_.sharedDownReady);

@@ -24,7 +24,8 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 ## 训练构建模式与快速迭代
 
 [W8A8 整网接口、增量构建和设备验收](docs/training-wheel-compatibility.md)。
-整网使用 `flexbal_train`，普通 W8A8 和 FlexBal 需同包时使用 `w8a8_train`。
+[整网 W8A8 接入](docs/w8a8-training-framework-integration.md)使用 `flexbal_train`，同一包可切换普通与负载均衡路径。
+需要独立 Native 扩展时选择 `w8a8_train`。
 同一环境需要 BF16 和 W8A8 训练时选择 `train` 或 `full`。
 
 `DEEPEP_MEGAMOE_BUILD_MODE=full` 为默认值，包含原有量化推理和 BF16。

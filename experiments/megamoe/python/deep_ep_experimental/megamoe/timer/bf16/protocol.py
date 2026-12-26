@@ -2,7 +2,7 @@
 # Modified by xixing 2026
 # Modified by guofanfeng 2026
 
-"""BF16 training Timer protocol; matrix coordinates are stage-specific."""
+"""Training Timer layouts. The public FIXED_NAMES and DYNAMIC_NAMES retain the BF16 ABI."""
 
 MAGIC = 0x44455054524E5431
 VERSION = 1
@@ -115,3 +115,111 @@ def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES), d
         wave_stride=wave_stride,
         elements=waves + (cores * wave_stride if with_waves else 0),
     )
+
+
+# Keep the stable prefix shared, then follow the two distinct device enums.
+# The P50 renderer also loads this file directly, without importing Torch.
+W8A8_FIXED_NAMES = FIXED_NAMES[:20] + [
+    "AIV_BW_REDISPATCH_X",
+    "AIC_BW_SHARED_INPUTS",
+    "AIV_BW_SHARED_SWIGLU",
+    "AIC_BW_SHARED_GRADS",
+    "AIV_BW_SHARED_ADD",
+    "AIC_BW_SHARED_DW2",
+    "AIC_BW_SHARED_DW1_GATE",
+    "AIC_BW_SHARED_DX_GATE",
+    "AIC_BW_SHARED_DW1_UP",
+    "AIC_BW_SHARED_DX_UP",
+]
+W8A8_DYNAMIC_NAMES = DYNAMIC_NAMES[:32] + [
+    "AIV_BW_OWNER_DW1_WAIT",
+    "AIV_BW_OWNER_DW1_SUM",
+    "AIV_BW_OWNER_DW2_WAIT",
+    "AIV_BW_OWNER_DW2_SUM",
+    "AIV_REPLICA_W1",
+    "AIV_REPLICA_W2",
+    "AIV_OWNER_W1_PUSH",
+    "AIV_OWNER_W2_PUSH",
+    "AIC_BW_SHARED_MX_GRAD",
+    "AIV_BW_SHARED_TOKEN_QUANT",
+    "AIC_PIPELINE_WAIT",
+    "AIV_PIPELINE_WAIT",
+    "AIC_PIPELINE_PUBLISH",
+    "AIV_PIPELINE_PUBLISH",
+]
+
+
+def dynamic_names(count):
+    # Upstream detail captures append four families directly to the base 32.
+    if count == 36:
+        return W8A8_DYNAMIC_NAMES[:32] + W8A8_DYNAMIC_NAMES[-4:]
+    before_shared = W8A8_DYNAMIC_NAMES.index("AIC_BW_SHARED_MX_GRAD")
+    if count == before_shared + 4:
+        return W8A8_DYNAMIC_NAMES[:before_shared] + W8A8_DYNAMIC_NAMES[-4:]
+    before_shared_tokens = W8A8_DYNAMIC_NAMES.index("AIV_BW_SHARED_TOKEN_QUANT")
+    if count == before_shared_tokens + 4:
+        return W8A8_DYNAMIC_NAMES[:before_shared_tokens] + W8A8_DYNAMIC_NAMES[-4:]
+    if count not in (32, W8A8_DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), before_shared, before_shared_tokens,
+                     W8A8_DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT"), len(W8A8_DYNAMIC_NAMES)):
+        raise ValueError("unsupported training Timer dynamic family count")
+    return W8A8_DYNAMIC_NAMES[:count]
+
+
+# Device checkpoints from DEEPEP_RANK_MARKS, in writer order.
+RANK_PLANNER_LANES = 32
+RANK_PLANNER_MARKS = (
+    "ENTRY", "HIST_BEGIN", "HIST_CORE", "HIST_JOIN", "HIST_PUBLISH",
+    "PUBLISH_LOCAL", "PUBLISH_SIGNAL", "PUBLISH_PEER", "PUBLISH_JOIN", "GATHER_DMA",
+    "INIT_TRANSFERS", "GATHER_JOIN", "OWNER_LOAD", "OWNER_JOIN", "DEST_QUOTA",
+    "QUOTA_JOIN", "EXPERT_ALLOC", "ALLOC_JOIN", "REPLICA_MAP", "SOURCE_QUOTA",
+    "SOURCE_PREFIX", "PREFIX_JOIN", "CURSOR_TOTAL", "TOTAL_JOIN", "CURSOR_PREFIX",
+    "CURSOR_JOIN", "ROUTE_IDS", "RETIRE_LOCAL", "RETIRE_SIGNAL", "RETIRE_PEER",
+    "RETIRE_JOIN",
+)
+
+
+def schema(flags, count):
+    """Header revision, explicit detail bit, original low path flags.
+
+    The old 36-family layout was used both with and without the four
+    detail slots. Keep its historical name mapping but never claim detail
+    for such an ambiguous capture.
+    """
+    revision = flags >> 16
+    if revision == 0:
+        return (0, None if count == 36 else count in (44, 45, 46), flags)
+    if revision != 1 or flags & 0xfe00:
+        raise ValueError("unsupported Timer capture revision or flags")
+    detail = bool(flags & 0x100)
+    if count not in ((36, 46) if detail else (32, 42)):
+        raise ValueError("Timer detail bit disagrees with family layout")
+    return revision, detail, flags & 255
+
+
+def training_layout(fixed, count, flags, abi=None):
+    """Select the writer before interpreting event numbers or path flags.
+
+    Revision-tagged recordings are W8A8. Older BF16 and native W8A8
+    share some family counts. Use the capture manifest when present.
+    """
+    if abi is None:
+        if flags >> 16 or count in (41, 42, 45, 46) or (count == 44 and fixed != 29):
+            abi = "w8a8"
+        elif fixed in (25, 30) and flags in (0, 2) and count in (32, 36, 38, 40):
+            # Unversioned W8A8 writers record 0 (recompute) or 2 (saved).
+            abi = "w8a8"
+        else:
+            abi = "bf16"
+    if abi == "bf16":
+        # A BF16 header uses bit 8 for decoupled SwiGLU, not Timer detail.
+        if flags >> 16 or fixed not in (15, 16, 26, 29, 30) or count not in (32, 36, 38, 40, 44, 47):
+            raise ValueError("inconsistent BF16 training Timer event schema")
+        return abi, FIXED_NAMES[:fixed], DYNAMIC_NAMES[:count], 0, None, flags
+    if abi not in ("w8a8", "flexbal", "native") or fixed not in (15, 16, 25, 30):
+        raise ValueError("inconsistent W8A8 training Timer event schema")
+    revision, detail, path_flags = schema(flags, count)
+    if abi == "native":
+        if count not in (32, 36):
+            raise ValueError("inconsistent W8A8 native Timer event schema")
+        detail = count == 36
+    return abi, W8A8_FIXED_NAMES[:fixed], dynamic_names(count), revision, detail, path_flags

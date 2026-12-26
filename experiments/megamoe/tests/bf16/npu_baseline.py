@@ -50,6 +50,136 @@ def _grouped_wgrad(input_tokens, grad_output, tokens_per_expert):
     )[0]
 
 
+def _clipped_swiglu_npu(gate_up, limit, grad=None):
+    """Independent FP32 CANN activation used by FSDPTurbo's clipped path."""
+    from cann_ops_nn import clipped_swiglu, clipped_swiglu_grad
+
+    args = dict(
+        group_index=None, dim=-1, alpha=1.0, limit=limit or torch.finfo(torch.float32).max,
+        bias=0.0, interleaved=False, clamp_mode=0,
+    )
+    x = gate_up.float().contiguous()
+    if grad is None:
+        return clipped_swiglu(x, **args)
+    dy = grad.float().contiguous()
+    try:
+        return clipped_swiglu_grad(dy, x, **args)
+    except TypeError as error:
+        if "_clipped_swiglu_grad() takes 2 positional arguments" not in str(error):
+            raise
+        # Some CANN wheels expose keyword-only attributes through the implementation.
+        from importlib import import_module
+
+        op = import_module("cann_ops_nn.ops.activation.clipped_swiglu_grad.clipped_swiglu_grad")
+        return op._clipped_swiglu_grad(dy, x, **args)
+
+
+def shared_bf16_activation(gate, up, limit, *, w8a8=False):
+    """Reference for native BF16 shared experts, independent of the training kernel."""
+    class NativeSwiGLU(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gate_up):
+            ctx.save_for_backward(gate_up)
+            # The W8A8 kernel uses CANN's default SiLU division even without clipping.
+            if not limit and not w8a8:
+                return _swiglu_fp32(gate_up, 0.0)
+            return _clipped_swiglu_npu(gate_up, limit)
+
+        @staticmethod
+        def backward(ctx, grad):
+            (gate_up,) = ctx.saved_tensors
+            if not limit:
+                # Autograd through division uses the quotient rule. Native shared
+                # training instead evaluates ((dh * up) * sigmoid) * slope before
+                # the BF16 projection gradient, also used with MXFP8 checkpoints.
+                _, dg, du = _shared_swiglu_backward(grad, gate_up, 0.0, w8a8=w8a8)
+                return torch.cat((dg, du), dim=-1).to(gate_up.dtype)
+            return _clipped_swiglu_npu(gate_up, limit, grad)
+
+    return NativeSwiGLU.apply(torch.cat((gate, up), dim=-1))
+
+
+def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None, *, w8a8=False):
+    """Shared projection gradients and the BF16 activation consumed by dW2."""
+    h, dg, du = _swiglu_h_and_grads(dh, gate_up, limit, clip_source, w8a8=w8a8)
+    return h.bfloat16(), dg, du
+
+
+def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None, *, w8a8=False):
+    """Return unweighted FP32 H and BF16 projection gradients."""
+    gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit, clip_source)
+    if gate.device.type == "npu" and limit > 0:
+        # Clipped native SwiGLU uses CANN's division and derivative order.
+        # Reapply the original masks after differentiating at the inclusive boundary.
+        z = torch.cat((gate, up), dim=-1)
+        h = _clipped_swiglu_npu(z, limit)
+        dg, du = _clipped_swiglu_npu(z, limit, dh).chunk(2, dim=-1)
+        return h, (dg * gate_mask).bfloat16(), (du * up_mask).bfloat16()
+    denominator = 1.0 + torch.exp(-gate)
+    sigmoid = 1.0 / denominator
+    if w8a8 and not limit:
+        # A unit Up isolates the SiLU value used in dUp and Hp. The unclipped
+        # dGate still uses the high-precision sigmoid and its original product order.
+        silu = _clipped_swiglu_npu(torch.cat((gate, torch.ones_like(gate)), dim=-1), 0.0)
+    else:
+        silu = gate / denominator
+    slope = 1.0 + (1.0 - sigmoid) * gate
+    dh = dh.float()
+    # Preserve the FP32 product order of the two shared SwiGLU contracts.
+    if limit > 0:
+        dgate = ((slope * sigmoid) * up) * dh
+        dup = (dh * gate) * sigmoid
+        if limit < torch.finfo(torch.float32).max:
+            dgate = torch.where(gate_mask, dgate, 0.0)
+            dup = torch.where(up_mask, dup, 0.0)
+    else:
+        dgate = ((dh * up) * sigmoid) * slope
+        dup = dh * silu
+    return silu * up, dgate.bfloat16(), dup.bfloat16()
+
+
+@torch.no_grad()
+def run_shared_bf16_reference(x, w1, w2, dy, activate, *, save_mode="bf16", limit=0.0, framework_forward=False):
+    """Use grouped weight gradients and keep the shared forward uncompressed."""
+    if save_mode not in ("bf16", "mxfp8", "none"):
+        raise ValueError(f"Unresolved shared save mode: {save_mode}")
+    gate_weight, up_weight = w1[0].chunk(2)
+    counts = torch.tensor([x.size(0)], dtype=torch.int64, device=x.device)
+
+    def project(*, external=False):
+        # The external forward saves the framework's linear results verbatim.
+        if external:
+            return torch.nn.functional.linear(x, gate_weight), torch.nn.functional.linear(x, up_weight)
+        # At H=7168, F=2560 dense linear rounds some of the last 512 columns
+        # differently. Use the same split-M, single-expert GEMM contract as routed.
+        return tuple(_grouped_matmul(x, w.T.unsqueeze(0), counts) for w in (gate_weight, up_weight))
+
+    @torch.enable_grad()
+    def tracked_activation(gate, up):
+        # Keep the supplied activation's derivative, including framework-specific clipping.
+        return activate(gate.requires_grad_().float(), up.requires_grad_().float()).bfloat16()
+
+    gate, up = project(external=framework_forward)
+    hp = tracked_activation(gate, up) if save_mode == "bf16" else activate(gate.float(), up.float()).bfloat16()
+    y = torch.nn.functional.linear(hp, w2[0])
+    dh = _grouped_matmul(dy, w2, counts)
+    if save_mode == "mxfp8":
+        raw = torch.cat((gate, up), dim=-1)
+        hp, dgate, dup = _shared_swiglu_backward(dh, _w8a8_saved_roundtrip(raw), limit, raw)
+    else:
+        if save_mode == "none":
+            gate, up = project()
+            hp = tracked_activation(gate, up)
+        dgate, dup = torch.autograd.grad(hp, (gate, up), dh)
+
+    dx = (dgate @ gate_weight).float() + (dup @ up_weight).float()
+    dw_gate = _grouped_wgrad(dgate, x, counts)
+    dw_up = _grouped_wgrad(dup, x, counts)
+    dw1 = torch.cat((dw_gate, dw_up), dim=-2).reshape_as(w1)
+    dw2 = _grouped_wgrad(dy, hp, counts).reshape_as(w2)
+    return y, dx.bfloat16(), dw1, dw2
+
+
 def _round_to_e4m3fn(value):
     """BigOp saturated E4M3FN arithmetic with ties-to-even rounding."""
     magnitude = value.abs().clamp(max=448.0)
@@ -58,6 +188,32 @@ def _round_to_e4m3fn(value):
     quantum = torch.where(magnitude < 2.0**-6, 2.0**-9, torch.exp2(exponent - 3.0))
     rounded = (torch.round(magnitude / quantum) * quantum).clamp(max=448.0)
     return torch.where(value < 0, -rounded, rounded)
+
+
+def _decode_e8m0(code):
+    # Generate the independent oracle on CPU. NPU exp2 can drop 2**-126.
+    table = torch.tensor([2.0 ** (i - 127) for i in range(255)] + [float("nan")], dtype=torch.float32)
+    return table.to(code.device)[code.long()]
+
+
+def _w8a8_saved_roundtrip(value):
+    """W8A8 uses ceiling scaling and retains the sign of underflowed activations."""
+    if value.shape[-1] % 32:
+        raise ValueError("MXFP8 saved-state baseline requires last dimension % 32 == 0")
+    blocks = value.reshape(-1, value.shape[-1] // 32, 32)
+    maximum = blocks.float().abs().amax(dim=-1, keepdim=True)
+    bits = maximum.contiguous().view(torch.int32)
+    raw_biased = bits >> 23
+    # Match device ceil(log2(amax / 448)): 448 = 1.75 * 2^8 (FP32 mantissa 0x600000).
+    ceiled_biased = (bits + 0x001FFFFF) >> 23
+    code = torch.where(raw_biased == 255, 255, (ceiled_biased - 8).clamp_min(0))
+    scale = _decode_e8m0(code)
+    # E8M0 code zero is the NPU multiplier floor, including tiny normal BF16 groups.
+    inverse_code = torch.where(code == 255, 255, 254 - code)
+    reciprocal = torch.where(code == 0, 0.0, _decode_e8m0(inverse_code)).to(torch.bfloat16)
+    normalized = (blocks * reciprocal).to(torch.bfloat16).float()
+    rounded = torch.copysign(_round_to_e4m3fn(normalized), normalized)
+    return (rounded * scale).to(torch.bfloat16).reshape(value.shape)
 
 
 def _mxfp8_saved_roundtrip(value):
@@ -220,7 +376,7 @@ def unpermute_routes(buffer, ids, device, *, reference="megamoe", topk_weight_dt
     buffer=[M,TopK,2H+1] carries BF16 y/dx and input-dtype dp exactly as FP32.
     Both reference roles combine y and dx in TopK order in FP32, then cast once.
     """
-    if reference not in ("megamoe", "bigop"):
+    if reference not in ("megamoe", "bigop", "w8a8"):
         raise ValueError(f"Unknown NPU reference: {reference}")
     m, topk = ids.shape
     hidden = (buffer.shape[-1] - 1) // 2

@@ -14,7 +14,7 @@ import threading
 import sys
 from typing import TYPE_CHECKING, Literal
 
-from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime, _extension as _primary_extension
+from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime, _routed_weight_layout, _extension as _primary_extension
 from deep_ep._runtime import _physical_device_id, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
@@ -86,18 +86,6 @@ def _flexbal_direct_home(owner):
     # microbatches. Only saved Gate/Up can reuse the compact replica arena.
     return (owner.fuse_shared_and_redispatch and owner.gmm1_save_type in ("bf16", "mxfp8")
             and not owner.flexbal_owner_push and not owner.dispatch_bf16)
-
-
-def _routed_weight_layout(w1, w2, dimensions=None):
-    if getattr(w1, "ndim", 0) == getattr(w2, "ndim", 0) == 3:
-        for legacy in (False, True):
-            e, n, h = (w1.shape[0], w1.shape[2], w1.shape[1]) if legacy else w1.shape
-            if n % 2 or (dimensions is not None and (e, h, n // 2) != dimensions):
-                continue
-            expected_w2 = (e, n // 2, h) if legacy else (e, h, n // 2)
-            if tuple(w2.shape) == expected_w2:
-                return legacy, (e, h, n // 2)
-    raise ValueError("Routed weights must use [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
 
 
 def _check_fp4_weight_format(weight, name):
@@ -256,6 +244,8 @@ class SymmBuffer(_BaseBuffer):
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if not flexbal and num_shared_experts > 1:
+                raise ValueError("Use w8a8_train, train or full for Native with multiple shared experts")
             if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
                 raise ValueError("flexbal_owner_push requires FlexBal")
             if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
@@ -1098,6 +1088,18 @@ class SymmBuffer(_BaseBuffer):
         warn_unclosed(self)
 
 
+def _training_entry(buffer, shared_x, shared_out):
+    if buffer.flexbal:
+        from ._w8a8_flexbal import run
+
+        return run, {"shared_x": shared_x, "shared_out": shared_out}
+    if shared_x is not None or shared_out is not None:
+        raise ValueError("Use w8a8_train, train or full for Native with separate shared input/output")
+    from ._w8a8 import run
+
+    return run, {}
+
+
 def mega_moe(
     x,
     topk_idx,
@@ -1164,8 +1166,7 @@ def _run(
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     if sym_buffer._w8a8_training:
-        from ._w8a8_flexbal import run
-
+        run, options = _training_entry(sym_buffer, shared_x, shared_out)
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
         if out is None:
@@ -1183,7 +1184,8 @@ def _run(
             shared_l1_weights,
             shared_l2_weights,
             weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
+            weight_grad_out=weight_grad_out,
+            **options,
         )
     raise TypeError("Expected a W8A8 training buffer")
 
@@ -1343,8 +1345,8 @@ def prepare_shared_w8a8_weights(
     W2 [1,H,F]/[1,F,H] can both be given in the reverse order. Each direction has
     contiguous E4M3 values and E8M0 scales of shape [1,N,K/64,2]. Scales
     may come from 32x32 weight tiles or independent K-axis groups in
-    each orientation. The helper waits on producer events and rearranges
-    W1 dgrad for the shared kernel. Pass the result as prepared_shared_weights.
+    each orientation. The helper waits on producer events and preserves the
+    original W1 dgrad [H,2F] storage. Pass the result as prepared_shared_weights.
     With backward_weights_provider, forward can omit both dgrad pairs.
     The backward pack can omit both forward pairs unless Gate/Up must be
     recomputed, in which case include the forward W1 pair as well.
@@ -1423,8 +1425,7 @@ def fp8_fp4_mega_moe(
     if x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
         raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
     if sym_buffer._w8a8_training:
-        from ._w8a8_flexbal import run
-
+        run, options = _training_entry(sym_buffer, shared_x, shared_out)
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
         ids, p = sym_buffer.topk_idx, sym_buffer.topk_weights
@@ -1434,6 +1435,8 @@ def fp8_fp4_mega_moe(
             x = sym_buffer.x
             if x.shape[0] != bs:
                 x = x[:bs]
+        if sym_buffer.flexbal:
+            options["return_counts"] = False
         result = run(
             y,
             x,
@@ -1448,10 +1451,10 @@ def fp8_fp4_mega_moe(
             shared_l2_weights,
             prepared_weights,
             weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
+            weight_grad_out=weight_grad_out,
             prepared_shared=prepared_shared_weights,
             backward_weights_provider=backward_weights_provider,
-            return_counts=False,
+            **options,
         )
         return result if shared_x is not None or shared_out is not None else None
     raise TypeError("Expected a W8A8 training buffer")

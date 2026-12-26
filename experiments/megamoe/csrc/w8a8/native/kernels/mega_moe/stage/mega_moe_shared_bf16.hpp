@@ -108,18 +108,70 @@ __aicore__ inline SharedMXPair Offset(SharedMXPair pair, uint64_t elements)
     return {pair.data + elements, pair.scale + elements / 32};
 }
 
+__aicore__ inline SharedMXPair DxWeight(const SharedBF16Args& s, uint32_t plane)
+{
+    const uint64_t offset = uint64_t(plane) * s.f * (s.interleavedDgrad ? 1U : s.h);
+    return Offset(s.mxW1T, offset);
+}
+
 __aicore__ inline void MXMatmul(MegaMoeTrainW8A8::KernelGemm& gemm, SharedMXPair x, SharedMXPair w, uint64_t y,
                                 uint32_t m, uint32_t n, uint32_t k, bool syncEnd = true, bool cacheScaleB = false,
-                                bool weightOrder = false, bool fp32 = false)
+                                bool weightOrder = false, bool fp32 = false, uint32_t weightPitch = 0)
 {
-    const auto params = MegaMoeTrainW8A8::MakeParams(
+    auto params = MegaMoeTrainW8A8::MakeParams(
         reinterpret_cast<GM_ADDR>(x.data), reinterpret_cast<GM_ADDR>(w.data),
         reinterpret_cast<GM_ADDR>(x.scale), reinterpret_cast<GM_ADDR>(w.scale),
         reinterpret_cast<GM_ADDR>(y), m, n, k);
+    if (weightPitch) {
+        params.layoutB = tla::MakeLayout<MegaMoeTrainW8A8::Data, Col>(weightPitch, n);
+        params.layoutMxScaleB = tla::MakeMxScaleLayout<MegaMoeTrainW8A8::Scale, Col, true>(weightPitch / 32U, n);
+    }
     if (fp32) {
         gemm.Run<false, float>(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
     } else {
         gemm.Run(params, 0xffffffffU, 0xffffffffU, 0, 0xffffffffU, weightOrder, syncEnd, cacheScaleB);
+    }
+}
+
+template <bool Rebuild, class Layout>
+__aicore__ inline void MxProjections(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource,
+                                     uint32_t xRowBytes)
+{
+    constexpr bool rowMajor = std::is_same_v<Layout, Row>;
+    MegaMoeTrainW8A8::KernelGemmFor<Layout> gemm(resource);
+    const uint32_t mTiles = (s.m + 255U) / 256U;
+    const uint32_t nTiles = (s.f + 255U) / 256U;
+    const uint32_t sideTiles = mTiles * nTiles;
+    // During recomputation the row's dHp flags also release Gate/Up to AIV.
+    // Start both planes on the dHp tile owner, including partial last rounds.
+    const uint32_t upBase = Rebuild ? (sideTiles + GetBlockNum() - 1U) / GetBlockNum() * GetBlockNum() : sideTiles;
+    const uint32_t totalTiles = upBase + sideTiles;
+    const auto params = [&](SharedMXPair w, uint64_t y) __aicore__ {
+        const auto x = reinterpret_cast<GM_ADDR>(s.mxX.data);
+        const auto sx = reinterpret_cast<GM_ADDR>(s.mxX.scale);
+        const auto b = reinterpret_cast<GM_ADDR>(w.data);
+        const auto sb = reinterpret_cast<GM_ADDR>(w.scale);
+        const auto out = reinterpret_cast<GM_ADDR>(y);
+        return MegaMoeTrainW8A8::MakeReceivedParams<Layout>(
+            x, b, sx, sb, out, s.m, s.f, s.h, xRowBytes, rowMajor ? 2U * s.f : s.f);
+    };
+    const auto p0 = params(s.mxW1, s.gateUp);
+    const auto w1 = rowMajor ? SharedMXPair{s.mxW1.data + s.f, s.mxW1.scale + 2U * s.f}
+                             : Offset(s.mxW1, uint64_t(s.f) * s.h);
+    const auto p1 = params(w1, s.gateUp + uint64_t(s.m) * s.f * 2U);
+    for (uint32_t job = GetBlockIdx(); job < totalTiles; job += GetBlockNum()) {
+        if constexpr (Rebuild) {
+            if (job >= sideTiles && job < upBase) continue;
+        }
+        const bool s1 = job >= upBase;
+        const uint32_t rem = s1 ? (job - upBase) : job;
+        gemm.Run(s1 ? p1 : p0, rem, rem / nTiles, rem % nTiles, 0xffffffffU, false, false, true);
+        const uint32_t next = job + GetBlockNum();
+        if (next < totalTiles && (!Rebuild || next < sideTiles || next >= upBase)) {
+            const bool ns1 = next >= upBase;
+            const uint32_t nrem = ns1 ? (next - upBase) : next;
+            gemm.PrefetchNext(ns1 ? p1 : p0, nrem, nrem / nTiles, nrem % nTiles, false, true, true);
+        }
     }
 }
 
@@ -128,43 +180,8 @@ __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resou
                                    uint32_t xRowBytes = 0)
 {
     if (s.mxX.data) {
-        MegaMoeTrainW8A8::KernelGemm gemm(resource);
-        const uint32_t mTiles = (s.m + 255U) / 256U;
-        const uint32_t nTiles = (s.f + 255U) / 256U;
-        const uint32_t sideTiles = mTiles * nTiles;
-        // During recomputation the row's dHp flags also release Gate/Up to AIV.
-        // Start both planes on the dHp tile owner, including partial last rounds.
-        const uint32_t upBase = Rebuild ? (sideTiles + GetBlockNum() - 1U) / GetBlockNum() * GetBlockNum() : sideTiles;
-        const uint32_t totalTiles = upBase + sideTiles;
-        const auto params = [&](SharedMXPair w, uint64_t y) __aicore__ {
-            const auto x = reinterpret_cast<GM_ADDR>(s.mxX.data);
-            const auto sx = reinterpret_cast<GM_ADDR>(s.mxX.scale);
-            const auto b = reinterpret_cast<GM_ADDR>(w.data);
-            const auto sb = reinterpret_cast<GM_ADDR>(w.scale);
-            const auto out = reinterpret_cast<GM_ADDR>(y);
-            if constexpr (Rebuild) {
-                if (xRowBytes)
-                    return MegaMoeTrainW8A8::MakeReceivedParams(x, b, sx, sb, out, s.m, s.f, s.h, xRowBytes);
-            }
-            return MegaMoeTrainW8A8::MakeParams(x, b, sx, sb, out, s.m, s.f, s.h);
-        };
-        const auto p0 = params(s.mxW1, s.gateUp);
-        const auto w1 = Offset(s.mxW1, uint64_t(s.f) * s.h);
-        const auto p1 = params(w1, s.gateUp + uint64_t(s.m) * s.f * 2U);
-        for (uint32_t job = GetBlockIdx(); job < totalTiles; job += GetBlockNum()) {
-            if constexpr (Rebuild) {
-                if (job >= sideTiles && job < upBase) continue;
-            }
-            const bool s1 = job >= upBase;
-            const uint32_t rem = s1 ? (job - upBase) : job;
-            gemm.Run(s1 ? p1 : p0, rem, rem / nTiles, rem % nTiles, 0xffffffffU, false, false, true);
-            const uint32_t next = job + GetBlockNum();
-            if (next < totalTiles && (!Rebuild || next < sideTiles || next >= upBase)) {
-                const bool ns1 = next >= upBase;
-                const uint32_t nrem = ns1 ? (next - upBase) : next;
-                gemm.PrefetchNext(ns1 ? p1 : p0, nrem, nrem / nTiles, nrem % nTiles, false, true, true);
-            }
-        }
+        if (s.rowMajorForward) MxProjections<Rebuild, Row>(s, resource, xRowBytes);
+        else MxProjections<Rebuild, Col>(s, resource, xRowBytes);
         return;
     }
     for (uint32_t i = 0; i < 2; ++i) {
@@ -724,8 +741,8 @@ __aicore__ inline void BackwardGradientsWithGemm(const SharedBF16Args& s, MegaMo
                      s.f, s.h, pad, false, false, true, s.fp32WeightGrad);
         }
         if constexpr (!DxAlreadyComputed) {
-            MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), Offset(s.mxW1T, wf), i ? s.dxUp : s.dxGate,
-                     s.m, s.h, s.f, false, true, false);
+            MXMatmul(gemm, Offset(s.mxDz, uint64_t(i) * s.m * s.f), DxWeight(s, i), i ? s.dxUp : s.dxGate,
+                     s.m, s.h, s.f, false, true, false, false, s.interleavedDgrad ? 2U * s.f : 0U);
         }
     }
 }

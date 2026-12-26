@@ -8,6 +8,27 @@ from .api import prepare_w8a8_weights, prepare_shared_w8a8_weights, prepare_quan
 from deep_ep._store import StoreGroup
 
 
+def _publish_training_signatures():
+    # Framework adapters use inspect.signature to decide which optional
+    # arguments to send. The factory accepts both the BF16 and W8A8 options.
+    from inspect import signature
+    from ._flexbal import api as training
+
+    w8a8 = signature(training.SymmBuffer.__init__)
+    params = dict(w8a8.parameters)
+    for name, param in signature(SymmBuffer.__init__).parameters.items():
+        params.setdefault(name, param)
+    SymmBuffer.__new__.__signature__ = w8a8.replace(parameters=params.values())
+    for op in (prepare_w8a8_weights, prepare_shared_w8a8_weights,
+               prepare_quantized_w8a8_weights, register_w8a8_weights):
+        implementation = getattr(training, op.__name__)
+        op.__signature__ = signature(implementation)
+        op.__doc__ = implementation.__doc__
+
+
+_publish_training_signatures()
+
+
 def __getattr__(name):
     # Keep NumPy planning optional for ordinary BF16/quantized imports.
     from importlib import import_module

@@ -9,6 +9,21 @@ import json
 from pathlib import Path
 
 
+def _writer(op):
+    """Resolve the provider selected by SymmBuffer, including mixed wheels."""
+    provider = getattr(op, "_training_api", None)
+    if provider is None:
+        from ... import _C
+
+        return _C, "bf16", "libmegamoe_kernel.so"
+    extension = provider._extension()
+    # flexbal_train can run flexbal=False using the same FlexBal timer ABI.
+    module = extension.__name__.rsplit(".", 1)[-1]
+    abi = "native" if module == "_native_C" else "flexbal"
+    library = "libmegamoe_kernel.so" if module == "_C" else f"libmegamoe_w8a8_{abi}.so"
+    return extension, abi, library
+
+
 class TimerCapture:
     def __init__(self, op, *, enabled=True):
         self.op = op
@@ -21,9 +36,8 @@ class TimerCapture:
     def __enter__(self):
         self.op._check_ready()
         if self.enabled:
-            from ... import _C
-
-            if not _C.timer_enabled:
+            extension, _, _ = _writer(self.op)
+            if not extension.timer_enabled:
                 raise RuntimeError("Training Timer requires DEEPEP_MEGAMOE_TIMER=ON")
             if getattr(self.op, "_timer_capture", None) is not None:
                 raise RuntimeError("A training Timer capture is already active")
@@ -50,19 +64,29 @@ class TimerCapture:
             return None
         if self.forward is None:
             raise RuntimeError("The capture has no completed forward")
-        from ... import _C
+        extension, abi, library = _writer(self.op)
 
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         rank = self.op._runtime.rank
-        manifest = dict(rank=rank, world_size=self.op._runtime.world_size, phases=[], libraries={})
+        manifest = dict(rank=rank, world_size=self.op._runtime.world_size, phases=[], libraries={}, training_abi=abi)
         for name, tensor in (("forward", self.forward), ("backward", self.backward)):
             if tensor is not None:
                 values = tensor.detach().cpu().contiguous().numpy().astype("<i8", copy=False)
                 values.tofile(directory / f"rank_{rank}_{name}_time.bin")
                 manifest["phases"].append(name)
-        native = Path(_C.__file__)
-        for name, path in (("host", native), ("device", native.with_name("libmegamoe_kernel.so"))):
+        if getattr(self, "rank_workspace", None) is not None:
+            from .protocol import RANK_PLANNER_LANES, RANK_PLANNER_MARKS
+
+            words = 2 * RANK_PLANNER_LANES * len(RANK_PLANNER_MARKS)
+            world = self.op._runtime.world_size
+            raw = self.rank_workspace[-world - words:-world].detach().cpu().contiguous().numpy()
+            if raw.size != words:
+                raise ValueError(f"Expected {words} Planner timer words, got {raw.size}")
+            raw.astype("<i4", copy=False).tofile(directory / f"rank_{rank}_planner_time.bin")
+            manifest["planner_marks"] = RANK_PLANNER_MARKS
+        native = Path(extension.__file__)
+        for name, path in (("host", native), ("device", native.with_name(library))):
             manifest["libraries"][name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         (directory / f"rank_{rank}_capture.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         if parse:

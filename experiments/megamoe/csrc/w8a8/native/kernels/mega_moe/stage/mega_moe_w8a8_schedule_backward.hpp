@@ -1405,12 +1405,16 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
     if (s.mxDy.data) {
         const auto dz0 = s.mxDz;
         const auto wt0 = s.mxW1T;
-        const auto p0 = MakeParams(Addr(dz0.data), Addr(wt0.data), Addr(dz0.scale), Addr(wt0.scale),
+        auto p0 = MakeParams(Addr(dz0.data), Addr(wt0.data), Addr(dz0.scale), Addr(wt0.scale),
                                    Addr(s.dxGate), s.m, s.h, s.f);
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
-        const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
-        const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
+        const auto wt1 = MegaMoeSharedBF16::DxWeight(s, 1U);
+        auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
                                    Addr(s.dxGate), s.m, s.h, s.f);
+        if (s.interleavedDgrad) {
+            p0.layoutB = p1.layoutB = tla::MakeLayout<Data, Col>(2U * s.f, s.h);
+            p0.layoutMxScaleB = p1.layoutMxScaleB = tla::MakeMxScaleLayout<Scale, Col, true>(s.f / 16U, s.h);
+        }
         // Ready covers both dZ planes and their scales. One core accumulates
         // the two K segments in a single L0C tile before writing dxGate.
         const uint32_t totalDxTiles = groups * columns;
@@ -1428,7 +1432,7 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
                                                 256, 256, 0, 0, 0x4110);
-            // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
+            // dZ uses two planes. W1 can use two planes or interleaved [H,2F] rows.
             for (uint32_t plane = 0; plane < 2U; ++plane) {
                 sharedGemm->Run(plane ? p1 : p0, job, row, col, 0xffffffffU, false, false, true,
                                 plane ? MxKSegment::Last : MxKSegment::First);
