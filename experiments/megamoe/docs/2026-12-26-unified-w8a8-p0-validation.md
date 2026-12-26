@@ -12,4 +12,4 @@ The focused ABI, package, runner, epoch, quota, CQ and UDMA checks passed. The f
 
 ## Device status
 
-No NPU result is claimed in this record. At the final admission scans, lab12 had no node with all 8 cards idle and no reservation. lab1 SSH was unavailable during the scan. The candidate wheel is staged for the next safe run. The required device comparison remains EP32 4K/8K first, then EP16 or EP8 if fewer nodes are available, using a same-node baseline, Timer OFF, FP32 dW, 5 warmups, 30 samples, and 2 ms kernel spacing.
+The EP8 4K baseline completed on lab12-7. Its admission and cleanup passed, with 64/64 bitwise route outputs and minimum kernel gap 8723.8 us. The candidate admission immediately afterwards saw all eight cards occupied and exited with code 83 before launch. It was cleaned up and the node was rechecked as 8/8 idle. Therefore no candidate NPU performance or precision result is claimed. The required comparison remains EP32 4K/8K first, then EP16 or EP8 if fewer nodes are available, using a same-node baseline, Timer OFF, FP32 dW, 5 warmups, 30 samples, and 2 ms kernel spacing.
