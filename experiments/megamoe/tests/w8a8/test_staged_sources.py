@@ -22,3 +22,13 @@ def test_w8a8_include_trees(staged_sources):
             (src, "kernels/mega_moe/stage/mega_moe_send_mask.hpp"),
         ):
             assert (tree / relative).read_bytes() == (base / relative).read_bytes()
+
+
+def test_single_source_planner(staged):
+    src = Path(__file__).resolve().parents[2] / "csrc"
+    for name in (
+        "balance.cpp", "balance.hpp", "kernels/mega_moe/mega_moe_balance.cpp",
+        "kernels/mega_moe/moonep_rank.cpp", "kernels/mega_moe/common/mega_moe_balance_layout.hpp",
+        "kernels/mega_moe/common/moonep_placement_v4.hpp", "kernels/mega_moe/common/moonep_rank_layout.hpp",
+    ):
+        assert (staged / name).read_bytes() == (src / name).read_bytes()

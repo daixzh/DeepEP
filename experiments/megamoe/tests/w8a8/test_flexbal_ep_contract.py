@@ -155,10 +155,6 @@ def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     root = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
     common = csrc / "kernels" / "mega_moe"
-    moonep = (root / "moonep_rank.cpp").read_text(encoding="utf-8")
-    assert "MemDsbT::DDR" not in moonep, "moonep_rank.cpp must use MemDsbT::ALL instead of DDR"
-    assert "AlignUpInt32((N + route_core_num - 1) / route_core_num)" in moonep
-
     grad_tiles = (root / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
     assert "CACHE_MODE_NORMAL" not in grad_tiles, "GradientTiles must bypass L2 on reused weight_grad_out"
 
@@ -432,9 +428,8 @@ def test_p2_host_and_diagnostic_guards() -> None:
     wave = (flex / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "if (!lagGmm2 && !stageActivation) finishWave(wave, current);" in wave
 
-    for bal_path in (flex / "balance.cpp", csrc / "balance.cpp"):
-        bal = bal_path.read_text(encoding="utf-8")
-        assert "(reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0" in bal, f"{bal_path} missing 32B check"
+    bal = (csrc / "balance.cpp").read_text(encoding="utf-8")
+    assert "(reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0" in bal
 
     for bwd_path in (flex / "backward.cpp", csrc / "w8a8" / "native" / "backward.cpp"):
         bwd_cpp = bwd_path.read_text(encoding="utf-8")

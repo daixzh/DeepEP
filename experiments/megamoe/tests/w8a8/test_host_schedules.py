@@ -22,7 +22,7 @@ def run_fixture(staged, tmp_path):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
 
     def run(fixture, detail=False, product=False):
-        flags = []
+        flags = ["-DDEEPEP_MEGAMOE_W8A8_FLEXBAL=1"]
         if detail:
             flags.append("-DDEEPEP_MEGAMOE_TIMER_DETAIL")
         if product:
@@ -44,7 +44,7 @@ def run_fixture(staged, tmp_path):
 
 @pytest.mark.parametrize("fixture", [
     "flex_backward_pipeline", "cube_schedule", "dz_done_readiness", "vector_pipeline", "owner_sum",
-    "hp_pipe", "route_split", "gmm2_lag", "peer_cut", "replica_window",
+    "hp_pipe", "route_split", "gmm2_lag", "peer_cut", "replica_window", "balance_layout",
 ])
 def test_device_schedules(run_fixture, fixture):
     run_fixture(fixture)

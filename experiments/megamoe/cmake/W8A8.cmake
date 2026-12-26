@@ -1,10 +1,11 @@
 # Preserve the include layout inside each ABI. Only explicitly listed
-# headers may cross the boundary between the core and a training variant.
+# sources may cross the boundary between the core and a training variant.
 function(megamoe_stage_w8a8_sources variant src)
     set(core_headers kernels/common/mega_moe_wave_math.hpp)
-    set(megamoe_headers
+    set(megamoe_sources
         check.hpp
         context_upload.hpp
+        shared_bf16_launch.hpp
         kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp
         kernels/mega_moe/catlass_gmm/resource.hpp
         kernels/mega_moe/common/ascend_timer_v2.hpp
@@ -37,11 +38,18 @@ function(megamoe_stage_w8a8_sources variant src)
         kernels/mega_moe/stage/mega_moe_shared_expert_input.hpp
         kernels/mega_moe/stage/mega_moe_workspace_reset.hpp)
     if(variant STREQUAL "native")
-        list(APPEND megamoe_headers
+        list(APPEND megamoe_sources
             kernels/mega_moe/epilogue/activation/swiglu_activation.hpp)
     elseif(variant STREQUAL "flexbal")
         list(APPEND core_headers kernels/common/timer/ascend_timer_device.hpp)
-        list(APPEND megamoe_headers
+        list(APPEND megamoe_sources
+            balance.cpp
+            balance.hpp
+            kernels/mega_moe/mega_moe_balance.cpp
+            kernels/mega_moe/moonep_rank.cpp
+            kernels/mega_moe/common/mega_moe_balance_layout.hpp
+            kernels/mega_moe/common/moonep_rank_layout.hpp
+            kernels/mega_moe/common/moonep_rank_prefix.hpp
             kernels/mega_moe/common/mega_moe_dispatch_meta_batch.hpp
             kernels/mega_moe/common/mega_moe_flexbal_training.hpp
             kernels/mega_moe/common/mega_moe_forward_burst.hpp
@@ -66,10 +74,10 @@ function(megamoe_stage_w8a8_sources variant src)
     foreach(file IN LISTS core_headers)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../csrc/${file}" "${src}/${file}" COPYONLY)
     endforeach()
-    foreach(file IN LISTS megamoe_headers)
+    foreach(file IN LISTS megamoe_sources)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/${file}" "${src}/${file}" COPYONLY)
     endforeach()
-    set(staged ${core_headers} ${megamoe_headers})
+    set(staged ${core_headers} ${megamoe_sources})
     foreach(layer IN ITEMS common ${variant})
         set(input "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/w8a8/${layer}")
         file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${input}" "${input}/*.cpp" "${input}/*.hpp" "${input}/*.h")
@@ -114,6 +122,10 @@ function(megamoe_w8a8_variant variant)
             moonep_rank_budget_do mega_moe_stage_mx_replica stage_mx_replica_do)
     endif()
     set(definitions)
+    if(variant STREQUAL "flexbal")
+        # The shared planner and balance sources must see the same ABI on both sides.
+        list(APPEND definitions DEEPEP_MEGAMOE_W8A8_FLEXBAL=1)
+    endif()
     foreach(symbol IN LISTS symbols)
         list(APPEND definitions "${symbol}=${variant}_${symbol}")
     endforeach()

@@ -28,8 +28,9 @@ def test_device_timer_enums(abi):
 
 
 def test_planner_marks():
-    header = (KERNELS / "flexbal/kernels/mega_moe/common/moonep_rank_layout.hpp").read_text(encoding="utf-8")
-    assert tuple(re.findall(r"^    X\((\w+)\)", header, re.M)) == p.RANK_PLANNER_MARKS
+    header = (KERNELS.parent / "kernels/mega_moe/common/moonep_rank_layout.hpp").read_text(encoding="utf-8")
+    common = header.split("#define DEEPEP_RANK_MARKS(X)", 1)[1]
+    assert tuple(re.findall(r"^    X\((\w+)\)", common, re.M)) == p.RANK_PLANNER_MARKS
     assert int(re.search(r"kRankBlocks = (\d+)", header)[1]) == p.RANK_PLANNER_LANES
 
 

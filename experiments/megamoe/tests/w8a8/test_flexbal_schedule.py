@@ -20,12 +20,12 @@ def _run_device_fixture(tmp_path, fixture, *, product=False):
         pytest.skip("Need a C++17 compiler")
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
-    # Match cmake/W8A8.cmake. A direct -I csrc resolves the quoted include
-    # inside mega_moe_transport.hpp to the BF16 balance layout.
+    # Mirror the FlexBal target and its quoted includes without a device build.
     common = Path("kernels/mega_moe/common")
     shutil.copytree(FLEX / common, tmp_path / common)
-    for name in ("mega_moe_transport.hpp", "mega_moe_flexbal_training.hpp"):
+    for name in ("mega_moe_transport.hpp", "mega_moe_flexbal_training.hpp", "mega_moe_balance_layout.hpp"):
         shutil.copyfile(CSRC / common / name, tmp_path / common / name)
+    command.append("-DDEEPEP_MEGAMOE_W8A8_FLEXBAL=1")
     command.extend(["-iquote", str(HERE.parents[3]), "-I" + str(tmp_path), "-I" + str(FLEX)])
     if product:
         command.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")

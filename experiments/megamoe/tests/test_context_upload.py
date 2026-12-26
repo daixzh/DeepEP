@@ -17,7 +17,6 @@ CSRC = Path(__file__).resolve().parents[1] / "csrc"
         "w8a8/native/plan_quantized.cpp",
         "w8a8/flexbal/plan_quantized.cpp",
         "balance.cpp",
-        "w8a8/flexbal/balance.cpp",
     ],
 )
 def test_plan_uses_ordered_context_upload(source):
@@ -39,7 +38,7 @@ def test_context_upload_uses_owned_pinned_storage():
 
 def test_w8a8_stages_upload_header_for_both_variants():
     cmake = (CSRC.parent / "cmake/W8A8.cmake").read_text(encoding="utf-8")
-    common = cmake.split("set(megamoe_headers", 1)[1].split(")", 1)[0]
+    common = cmake.split("set(megamoe_sources", 1)[1].split(")", 1)[0]
     assert "context_upload.hpp" in common.split()
 
 

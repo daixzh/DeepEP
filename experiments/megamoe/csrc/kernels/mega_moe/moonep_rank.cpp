@@ -191,6 +191,7 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildRouteHi
 }
 
 
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 // Fused route/weight admission + histogram across all expert counts:
 // Mode 0: <=64 experts (1x uint64 bitmap), Mode 1: <=256 experts (4x uint64 bitmap),
 // Mode 2: >256 experts (per-row seen[32] scan for topk <= 32).
@@ -235,6 +236,7 @@ __simt_vf__ __launch_bounds__(64) inline void BuildCheckedHistogramSimt(
     if (mask & 2) asc_atomic_add(errors + 1, 1);
     if (mask & 4) asc_atomic_add(errors + 2, 1);
 }
+#endif
 
 __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCumsumSimt(
     __ubuf__ int32_t* alloc,
@@ -995,6 +997,7 @@ __aicore__ inline void FillContiguousGm(
 }
 
 
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 template <bool UseBitset, bool CheckWeights = true>
 __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* ids, __gm__ uint8_t* weights,
     __ubuf__ int32_t* errors, int rows, int topk, int experts, bool fp32, int core, int cores)
@@ -1111,10 +1114,12 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
     failure = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters) + 2);
     return failure;
 }
+#endif
 
 } // namespace
 #endif
 
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_rank_control(
     GM_ADDR peers, GM_ADDR result, int rank, int world, int home, uint64_t offset, uint64_t signature, int error)
 {
@@ -1131,14 +1136,19 @@ extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_
 {
     mega_moe_rank_control<<<blocks, 216 * 1024, stream>>>(peers, result, rank, world, home, offset, signature, error);
 }
+#endif
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t world, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
     bool fixed_owner, int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
     int32_t active_ns, int32_t uncertainty_ns, int32_t homeBudget, int32_t planner_mode, bool locality_quota, int32_t hidden, int32_t ffn,
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    int32_t topk, bool fp32_dw, bool has_shared) {
+#else
     int32_t topk, bool fp32_dw, bool has_shared, bool use_rank_prefix, bool admit, uint64_t signature,
     GM_ADDR probabilities, bool fp32, bool integrated_admission, bool trap_on_failure) {
+#endif
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1175,9 +1185,17 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     const int32_t owner_reduce_tile_elems = IntMin(epn, kTpeReduceExpertsPerCore);
     const MegaMoeBalance::RankWorkspace ws(E, R);
     auto base = reinterpret_cast<__gm__ int32_t*>(work);
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
     RANK_STAMP(ENTRY_INIT);
+#endif
     using ArchTag = PlanningAscend950;
     Catlass::Arch::Resource<ArchTag> resource;
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    // Protocol 16 has no admission fields, prefix solver or optional status trap.
+    constexpr bool combineAdmission = false;
+    constexpr bool use_rank_prefix = false;
+    constexpr bool trap_on_failure = true;
+#else
     const bool combineAdmission = integrated_admission && admit &&
                                   (AlignUpBytes(E * kInt32Bytes, 32) + 32 +
                                        kRouteHistogramTileElems * kInt32Bytes <= kPlanningUbSizeBytes);
@@ -1239,6 +1257,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         }
     }
     RANK_STAMP(ADMIT_DONE);
+#endif
     auto alloc_cumsum = base + ws.boundaries;
     auto expert_offsets = base + ws.slots;
     auto core_expert_counts = base + ws.coreCounts;
@@ -1317,6 +1336,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             const uint32_t thread_count = static_cast<uint32_t>(IntMin(
                 ((len + 31) / 32) * 32,
                 kSourceDupSimtMaxThreads));
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
             if (combineAdmission) {
                 auto* histogram = (__ubuf__ int32_t*)work_ub.GetPhyAddr();
                 auto* probs = probabilities + static_cast<uint64_t>(base) * (fp32 ? 4 : 2);
@@ -1333,7 +1353,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                         dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
                         histogram + E, probs, len / topk, topk, logicalExperts, fp32);
                 }
-            } else {
+            } else
+#endif
+            {
                 asc_vf_call<BuildRouteHistogramSimt>(
                     dim3(thread_count),
                     (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(),
@@ -1370,6 +1392,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(HIST_CORE);
     AscendC::SyncAll<true>();
     RANK_STAMP(HIST_JOIN);
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
     if (combineAdmission && core_idx == 0) {
         int errors = 0;
         for (int lane = 0; lane < route_core_num; ++lane)
@@ -1379,6 +1402,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         WriteGmByPassDCache(row + 1, static_cast<uint32_t>(signature >> 32));
         WriteGmByPassDCache(row + 2, static_cast<uint32_t>(errors));
     }
+#endif
 
     // Reduce [route_core_num, E] by expert slices. A 64-expert slice is one
     // 256-byte vector width, while multiple cores remove the core-0 bottleneck.
@@ -1449,6 +1473,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     }
     RANK_STAMP(HIST_PUBLISH);
     RANK_BARRIER(PUBLISH_LOCAL);
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
     if (combineAdmission) {
         if (core_idx == 0) {
             auto* root = reinterpret_cast<__gm__ uint64_t*>(regions[0] + window.admission);
@@ -1476,6 +1501,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             return;
         }
     }
+#endif
 
     // Stage 2: allgather tpe by contiguous (peer, expert-tile) tasks. This
     // avoids issuing one tiny copy per peer from every core when E is small.
@@ -1620,6 +1646,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         epn >= 1 && epn <= MegaMoeBalance::kV4MaxHome && logicalExperts <= MegaMoeBalance::kV4MaxExperts &&
         core_num >= MegaMoeBalance::kV4NumStarts;
 
+    bool useGreedy = !useV4Device;
     if (useV4Device) {
         // 2 concurrent multi-start groups (Start 0 Identity + Start 1 Acyclic Pair-Spread)
         // x P parallel workers per group (P=16 -> 32 AIV cores active concurrently).
@@ -1684,10 +1711,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
         }
         AscendC::SyncAll<true>();
-        bool groupDone[2] = {
-            AscendC::ReadGmByPassDCache(base + ws.transfers + 0) == 0,
-            AscendC::ReadGmByPassDCache(base + ws.transfers + 1) == 0,
-        };
+        bool groupDone[MegaMoeBalance::kV4NumStarts];
+        useGreedy = !MegaMoeBalance::InitV4Groups(
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 0),
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 1), groupDone);
 
         const int32_t maxSteps = (12 < logicalExperts) ? 12 : logicalExperts;
         const int32_t capG[2] = {(8 < maxSteps) ? 8 : maxSteps, maxSteps};
@@ -1770,7 +1797,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
         }
 
-        if (active && wid == 0) {
+        // If neither seed fits, the two validity words and the rest of the
+        // transfer table are still zero. Keep them intact and retain the
+        // joins before core 0 reuses that table for the ordinary planner.
+        if (!useGreedy && active && wid == 0) {
             const int32_t sc = valid ? MegaMoeBalance::V4PackScore(bestTot) : 0x7fffffff;
             AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), sc);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -1779,7 +1809,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         AscendC::SyncAll<true>();
         RANK_STAMP(QUOTA_JOIN);
 
-        if (active && wid == 0) {
+        if (!useGreedy && active && wid == 0) {
             const int32_t sc0 = AscendC::ReadGmByPassDCache(base + ws.transfers + 0);
             const int32_t sc1 = AscendC::ReadGmByPassDCache(base + ws.transfers + 1);
             const int32_t winner = (sc1 < sc0) ? 1 : 0;
@@ -1800,7 +1830,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         RANK_STAMP(EXPERT_ALLOC);
         AscendC::SyncAll<true>();
         RANK_STAMP(ALLOC_JOIN);
-    } else {
+    }
+    if (useGreedy) {
     const bool rank_prefix = R == MoonEPRankPrefix::MaxRanks && use_rank_prefix && row_ns == 0 && !fixed_owner;
     MoonEPRankPrefix::Order prefix_order;
     int32_t supply[MoonEPRankPrefix::MaxRanks + 1], demand[MoonEPRankPrefix::MaxRanks + 1];
@@ -1983,8 +2014,16 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             // largest remaining local expert segment.
             // Consume the original greedy quotas unchanged. Credit retained rows
             // only after the last choice so they cannot be donated a second time.
-            int32_t retained[MegaMoeBalance::kMaxHomeExperts] = {};
-            int32_t left = (epn <= static_cast<int32_t>(MegaMoeBalance::kMaxHomeExperts)) ? homeBudget : 0;
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+            // Preserve protocol 16's restricted home budget and scalar scratch.
+            constexpr int retainedSlots = 8;
+            const bool retain = R == 32 && epn == retainedSlots;
+#else
+            constexpr int retainedSlots = MegaMoeBalance::kMaxHomeExperts;
+            const bool retain = epn <= retainedSlots;
+#endif
+            int32_t retained[retainedSlots] = {};
+            int32_t left = retain ? homeBudget : 0;
             for (int32_t iter = 0; !rank_prefix && cost_moves < 0 && iter < R + epn; ++iter) {
                 int32_t target_rank = 0;
                 int32_t max_quota = quota_ub.GetValue(0);
@@ -2026,7 +2065,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 quota_ub.SetValue(target_rank, max_quota - take);
             }
 
-            if (left < homeBudget && epn <= static_cast<int32_t>(MegaMoeBalance::kMaxHomeExperts)) {
+            if (retain && left < homeBudget) {
                 for (int32_t e = 0; e < epn; ++e) {
                     const int32_t pos = owner_row_offset + e;
                     s_alloc_ub.SetValue(pos, s_alloc_ub.GetValue(pos) + retained[e]);
@@ -2256,9 +2295,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         const int quota_workers = matrix_plan.parallel ? matrix_plan.quota_workers : core_num - R;
         if (core_idx >= R && core_idx < R + quota_workers) {
             const int quota_lane = core_idx - R;
-            const int per_worker = (E + quota_workers - 1) / quota_workers;
-            const int first = IntMin(E, quota_lane * per_worker);
-            const int count = IntMin(per_worker, E - first);
+            const auto slice = MegaMoeBalance::SourceQuotaSlice(logicalExperts, quota_workers, quota_lane);
+            const int first = slice.first;
+            const int count = slice.count;
             if (count > 0) {
                 if (R == 8 && count <= 4 && !locality_quota) {
                     auto quota_sources = resource.ubBuf.template GetBufferByByte<int32_t>(0);
@@ -2705,12 +2744,20 @@ extern "C" __attribute__((visibility("default"))) void moonep_rank_budget_do(
     uint64_t offset, bool capture, bool proportional,
     bool fixed_owner, int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
     int32_t active_ns, int32_t uncertainty_ns, int32_t homeBudget, int32_t planner_mode, bool locality_quota, int32_t hidden,
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared) {
+#else
     int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared, bool use_rank_prefix, bool admit, uint64_t signature,
     uint8_t* probabilities, bool fp32, bool integrated_admission, bool trap_on_failure) {
+#endif
     mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, world, n, home,
         capacity, offset, capture, proportional, fixed_owner, row_ns, owner_replica_ns, worker_replica_ns,
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+        active_ns, uncertainty_ns, homeBudget, planner_mode, locality_quota, hidden, ffn, topk, fp32_dw, has_shared);
+#else
         active_ns, uncertainty_ns, homeBudget, planner_mode, locality_quota, hidden, ffn, topk, fp32_dw, has_shared,
         use_rank_prefix, admit, signature, probabilities, fp32, integrated_admission, trap_on_failure);
+#endif
 }
 
 #include "common/mega_moe_stage_mx.hpp"

@@ -5,8 +5,10 @@ namespace MegaMoeBalance {
 // must not advance the epochs of the mixed-core weight/gradient kernels.
 constexpr uint32_t kRankBlocks = 32;
 // Per-lane device cycle stamps for opt-in Timer builds. Keep status as the final word per rank.
-#define DEEPEP_RANK_MARKS(X) \
-    X(ENTRY) \
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+#define DEEPEP_RANK_ADMISSION_MARKS(X)
+#else
+#define DEEPEP_RANK_ADMISSION_MARKS(X) \
     X(ENTRY_INIT) \
     X(VALIDATE_LOCAL) \
     X(VALIDATE_JOIN) \
@@ -20,7 +22,11 @@ constexpr uint32_t kRankBlocks = 32;
     X(ADMIT2_SIGNAL) \
     X(ADMIT2_PEER) \
     X(ADMIT2_JOIN) \
-    X(ADMIT_DONE) \
+    X(ADMIT_DONE)
+#endif
+#define DEEPEP_RANK_MARKS(X) \
+    X(ENTRY) \
+    DEEPEP_RANK_ADMISSION_MARKS(X) \
     X(HIST_BEGIN) \
     X(HIST_CORE) \
     X(HIST_JOIN) \
@@ -81,17 +87,49 @@ constexpr int RankExpertStride(int world, int home)
     return (world * home + 7) / 8 * 8;
 }
 
+// The allocation matrix only initializes logical expert columns. Keep the
+// padded row stride for addressing, never for distributing quota work.
+struct RankQuotaSlice {
+    int first, count;
+};
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr RankQuotaSlice SourceQuotaSlice(int logicalExperts, int workers, int lane)
+{
+    const int width = (logicalExperts + workers - 1) / workers;
+    const int first = lane * width;
+    if (first >= logicalExperts) return {logicalExperts, 0};
+    const int left = logicalExperts - first;
+    return {first, left < width ? left : width};
+}
+
 struct RankWindow {
-    uint32_t counters, counts, admission, bytes;
+    uint32_t counters, counts;
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    uint32_t admission;
+#endif
+    uint32_t bytes;
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+    __host_aicore__
+#endif
+    static constexpr uint32_t CountsEnd(uint32_t offset, uint32_t world, uint32_t home)
+    {
+        const auto stride = RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home);
+        return Align(offset + stride * sizeof(int32_t), 64);
+    }
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
     constexpr RankWindow(uint32_t world, uint32_t home)
         : counters(world * 64),
           counts(counters + kRankBlocks * 64),
-          admission(Align(counts + RankExpertStride(world, world == kMoonEpWorld ? kMaxHomeExperts : home) *
-                                       sizeof(int32_t), 64)),
-          bytes(admission + 64) {}
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+          bytes(CountsEnd(counts, world, home)) {}
+#else
+          admission(CountsEnd(counts, world, home)), bytes(admission + 64) {}
+#endif
 };
 // The prior eight-peer ABI reserved a histogram for the maximum home count.
 constexpr uint32_t kRankWindowBytes = RankWindow(kMoonEpWorld, kMaxHomeExperts).bytes;
@@ -100,7 +138,11 @@ struct RankWorkspace {
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
     __host_aicore__
 #endif
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    constexpr RankWorkspace(int experts, int world)
+#else
     constexpr explicit RankWorkspace(int experts, int world = 8)
+#endif
         : sources(0), prefix(world * experts), balance(prefix + experts),
           transfers(Align(balance + world, 8)), alloc(Align(transfers + world * world, 8)),
           boundaries(alloc + world * experts), slots(boundaries + world * experts),

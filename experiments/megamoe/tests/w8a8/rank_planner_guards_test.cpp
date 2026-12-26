@@ -2,12 +2,29 @@
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>
+#include <type_traits>
 
 #include "kernels/mega_moe/common/moonep_placement.hpp"
 #include "kernels/mega_moe/common/moonep_placement_v4.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
 
 using namespace MegaMoeBalance;
+
+// Both planner ABIs reserve an EP8 histogram for the maximum home count.
+// Only protocol 6 has an admission line and the extra admission timestamps.
+#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+static_assert(!std::is_constructible_v<RankWorkspace, int>);
+constexpr RankWorkspace ep8 = {32, 8};
+static_assert(kRankMarkCount == 31 && HIST_BEGIN == 1);
+static_assert(sizeof(RankWindow) == 12 && RankWindow(8, 4).bytes == 3584);
+static_assert(RankWindow(4, 3).bytes == 2368);
+#else
+constexpr RankWorkspace ep8(32);
+static_assert(kRankMarkCount == 45 && HIST_BEGIN == 15);
+static_assert(sizeof(RankWindow) == 16 && RankWindow(8, 4).bytes == 3648);
+static_assert(RankWindow(4, 3).admission == 2368 && RankWindow(4, 3).bytes == 2432);
+#endif
+static_assert(ep8.prefix == 256 && ep8.size == ep8.status + 8);
 
 static void CheckQuotaSlices()
 {

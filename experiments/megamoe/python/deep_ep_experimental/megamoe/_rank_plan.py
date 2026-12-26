@@ -33,20 +33,45 @@ def rank_control(owner, stage, error, signature):
     check_admission(int(result.item()), error)
 
 
-class DeviceRankPlan:
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, defer_status=False):
+class _RankWorkspace:
+    """Device views shared by both planner adapters. Only explicit snapshots copy counts to CPU."""
+
+    def __init__(self, physical_ids, mapping, work, home, capacity, quota_fn):
         self.physical_ids = physical_ids
         self.mapping = mapping
         self._work = work
-        self._quota_fn = _proportional_source_quota if proportional else _source_quota
+        self._world = mapping.shape[0]
+        self._stride = (self._world * home + 7) // 8 * 8
+        self._quota_fn = quota_fn
         self._home = home
         self._capacity = capacity
+
+    def _counts(self, begin):
+        rows = self._work[begin:begin + self._world * self._stride].reshape(self._world, self._stride)
+        return rows[:, :self._world * self._home]
+
+    def _snapshot(self, from_quota):
+        world, stride = self._world, self._stride
+        # RankWorkspace has sources, prefix, balance, then 32-byte aligned transfers and allocation.
+        transfers = ((world + 1) * stride + world + 7) // 8 * 8
+        begin = (transfers + world * world + 7) // 8 * 8
+        sources = self._counts(0).cpu().numpy()
+        alloc = self._counts(begin).cpu().numpy()
+        copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
+        return from_quota(sources, copies, self._quota_fn(sources, alloc.T),
+                          home_experts=self._home, max_recv_tokens=self._capacity)
+
+
+class DeviceRankPlan(_RankWorkspace):
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, defer_status=False):
+        quota_fn = _proportional_source_quota if proportional else _source_quota
+        super().__init__(physical_ids, mapping, work, home, capacity, quota_fn)
         if not defer_status:
             self.check_status()
 
     @property
     def status_words(self):
-        return self._work[-self.mapping.shape[0]:]
+        return self._work[-self._world:]
 
     def check_status(self):
         status = self.status_words.cpu().tolist()
@@ -60,17 +85,4 @@ class DeviceRankPlan:
 
     @cached_property
     def snapshot(self):
-        """Materialize host diagnostics only for an explicit reader."""
-        world = self.mapping.shape[0]
-        e = world * self._home
-        stride = ((e + 7) // 8) * 8
-        # RankWorkspace contains sources[W,stride], prefix[stride], balance[W], transfers[W,W], alloc[W,stride].
-        sources = self._work[:world * stride].reshape(world, stride)[:, :e].cpu().numpy()
-        prefix = world * stride
-        balance = prefix + stride
-        transfers = ((balance + world + 7) // 8) * 8
-        begin = ((transfers + world * world + 7) // 8) * 8
-        alloc = self._work[begin:begin + world * stride].reshape(world, stride)[:, :e].cpu().numpy()
-        copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
-        return plan_from_quota(sources, copies, self._quota_fn(sources, alloc.T),
-                               home_experts=self._home, max_recv_tokens=self._capacity)
+        return self._snapshot(plan_from_quota)

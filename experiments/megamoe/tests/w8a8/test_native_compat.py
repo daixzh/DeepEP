@@ -14,6 +14,7 @@ CSRC = Path(__file__).resolve().parents[2] / "csrc"
 KERNEL = Path("kernels/mega_moe")
 NATIVE = CSRC / "w8a8/native"
 FLEXBAL = CSRC / "w8a8/flexbal"
+SHARED_MX = CSRC / "w8a8/common/shared_bf16_mx.hpp"
 
 
 def code(path):
@@ -51,11 +52,12 @@ class NativeCompat(unittest.TestCase):
                 self.assertEqual(math_ops(NATIVE / header, name), expected)
 
     def test_shared_forward_and_recompute_keep_parent_pitch(self):
+        host = code(SHARED_MX)
+        self.assertIn("args.rowMajorForward=tensors.at(index+1).dim()==3;", host)
+        self.assertIn("args.mxW1=forwardWeight(2*f,h);", host)
+        self.assertIn("args.mxW2=forwardWeight(h,f);", host)
         for root in (NATIVE, FLEXBAL):
-            host = code(root / "shared_bf16.hpp")
-            self.assertIn("args.rowMajorForward=tensors.at(index+1).dim()==3;", host)
-            self.assertIn("args.mxW1=forwardWeight(2*f,h);", host)
-            self.assertIn("args.mxW2=forwardWeight(h,f);", host)
+            self.assertIn('#include"shared_bf16_mx.hpp"', code(root / "shared_bf16.hpp"))
             stage = code(root / KERNEL / "stage/mega_moe_shared_bf16.hpp")
             self.assertIn("rowMajor?2U*s.f:s.f", stage)
             self.assertIn("s.mxW1.data+s.f,s.mxW1.scale+2U*s.f", stage)
@@ -64,9 +66,8 @@ class NativeCompat(unittest.TestCase):
             self.assertIn("if(s.rowMajorForward)project(MegaMoeTrainW8A8::Row{});", forward)
 
     def test_shared_dx_accepts_planes_and_interleaved_rows(self):
+        self.assertIn("args.interleavedDgrad?operand(h,2*f):operand(2*h,f);", code(SHARED_MX))
         for root in (NATIVE, FLEXBAL):
-            host = code(root / "shared_bf16.hpp")
-            self.assertIn("args.interleavedDgrad?operand(h,2*f):operand(2*h,f);", host)
             stage = code(root / KERNEL / "stage/mega_moe_shared_bf16.hpp")
             self.assertIn("uint64_t(plane)*s.f*(s.interleavedDgrad?1U:s.h)", stage)
             schedule = code(root / KERNEL / "stage/mega_moe_w8a8_schedule_backward.hpp")
