@@ -10,7 +10,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from protocol import validate_proof
+from protocol import SHMEM_FILES, sdk_hashes, validate_proof, validate_sdk_proof
 
 
 TEMPLATES = {
@@ -43,7 +43,13 @@ def read(*args):
     return subprocess.check_output(args, universal_newlines=True).strip()
 
 
-def render(base, kind, candidate, bundle_hash):
+def lock_shmem(root):
+    """Pin the complete runtime plus the SDK's recorded source and header identity."""
+    root = root.resolve(strict=True)
+    return dict(root=str(root), sha256={name: sha256(root / name) for name in SHMEM_FILES})
+
+
+def render(base, kind, candidate, bundle_hash, sdk=None):
     """Pin the source and Timer settings, adapting the verified legacy recipe."""
     files = {}
     for name, digest in TEMPLATES.items():
@@ -82,20 +88,43 @@ def render(base, kind, candidate, bundle_hash):
     writer = "from deep_ep_experimental.megamoe import _C"
     payload = 'for f in (Path(core.__file__),Path(_C.__file__),Path(_C.__file__).with_name("libmegamoe_kernel.so")):'
     require(script.count(writer) == 1 and script.count(payload) == 1, "Unexpected native proof template")
-    script = script.replace(writer, writer + '\nif not hasattr(_C, "w8a8_balance_protocol"):\n'
-                            '    from deep_ep_experimental.megamoe._flexbal.api import _extension\n'
-                            '    _C = _extension()')
+    # A BF16 primary extension also has w8a8_balance_protocol == 5.
+    # Use exactly the same provider resolution as worker.flexbal_extension.
+    script = script.replace(writer, '''try:
+    from deep_ep_experimental.megamoe._flexbal.api import _extension
+except ModuleNotFoundError as error:
+    if error.name != "deep_ep_experimental.megamoe._flexbal":
+        raise
+    from deep_ep_experimental.megamoe import _C
+else:
+    _C = _extension()
+assert _C.w8a8_balance_protocol == 5 and callable(_C.flexbal_pipeline_masks)''')
     script = script.replace(payload, 'for f in (Path(core.__file__), *sorted(Path(_C.__file__).parent.glob("*.so"))):')
-    files["build/candidate.sh"] = script.encode()
     dependencies = [line for line in files["build-dependencies.sha256"].decode().splitlines()
                     if " /reference/" in line]
+    if sdk is not None:
+        # Replace only the pinned SDK portion. CATLASS, CANN, Python and
+        # every unrelated dependency in the approved template stay pinned.
+        old = "/reference/merged-ce07b8c/third-party/shmem/install/shmem"
+        check = "sha256sum -c /job/build-dependencies.sha256"
+        proof = "native_payload=actual,"
+        require(all(script.count(token) == 1 for token in ("export SHMEM_ROOT=" + old, check, proof)),
+                "Unexpected SHMEM template")
+        script = script.replace("export SHMEM_ROOT=" + old, "export SHMEM_ROOT=/shmem")
+        script = script.replace(check, check + '\npython scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" '
+                                '--check --require-release-patch')
+        script = script.replace(proof, proof + 'sdk_manifest_sha256=sha("/shmem/deepep-sdk.json"),')
+        dependencies = [line for line in dependencies if " " + old + "/" not in line]
+        hashes = sdk_hashes(sdk)
+        dependencies.extend(hashes[name] + "  /shmem/" + name for name in SHMEM_FILES)
+    files["build/candidate.sh"] = script.encode()
     require(dependencies and re.fullmatch("[0-9a-f]{64}", bundle_hash), "Invalid dependency manifest")
     dependencies.append(bundle_hash + "  /job/source.bundle")
     files["build-dependencies.sha256"] = ("\n".join(dependencies) + "\n").encode()
     return files
 
 
-def verify(folder, kind, candidate, files):
+def verify(folder, kind, candidate, files, sdk=None):
     for name, data in files.items():
         require((folder / name).read_bytes() == data, "Stale release recipe: " + name)
     source = folder / ("source-" + kind)
@@ -110,6 +139,7 @@ def verify(folder, kind, candidate, files):
     lines = [line for line in raw.splitlines() if line.startswith('{"commit"')]
     proof, = [json.loads(line) for line in (lines or [raw])]
     validate_proof(proof, candidate)
+    validate_sdk_proof(proof, sdk)
     require(sha256(wheel) == proof["wheel_sha256"], "Wheel digest mismatch")
     expected = proof["wheel_sha256"] + "  " + wheel.relative_to(folder).as_posix()
     require((wheels / "SHA256SUMS").read_text().strip() == expected, "Wheel manifest mismatch")
@@ -137,15 +167,21 @@ def build(config, kind):
     dest = absolute(candidate[kind + "_release"])
     base, reference = absolute(inputs["base"]), absolute(inputs["reference"])
     bundle, digest = absolute(inputs["bundle"]), inputs["bundle_sha256"]
-    files = render(base, kind, candidate, digest)
+    sdk = inputs.get("shmem")
+    files = render(base, kind, candidate, digest, sdk)
     require(root.is_dir() and dest.name == candidate["commit"] + "-" + kind, "Invalid release destination")
     if dest.exists():
         require((dest / "ready").is_file(), "Incomplete release already exists: " + str(dest))
-        verify(dest, kind, candidate, files)
+        verify(dest, kind, candidate, files, sdk)
         return dest
 
     require(read("docker", "image", "inspect", "--format", "{{.Id}}", image) == image, "Image not available")
     require(reference.is_dir(), "Missing reference directory")
+    mounts = []
+    if sdk is not None:
+        root_sdk = absolute(sdk["root"])
+        require(lock_shmem(root_sdk)["sha256"] == sdk_hashes(sdk), "SHMEM dependency digest mismatch")
+        mounts = ["-v", f"{root_sdk}:/shmem:ro"]
     job = dest.with_name(dest.name + ".build-" + uuid.uuid4().hex[:12])
     job.mkdir(parents=True)
     print("CPU build directory", job, flush=True)
@@ -173,13 +209,13 @@ def build(config, kind):
         "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--user", f"{uid}:{gid}",
         "--group-add", group, "--group-add", "1000", "--cpus=8", "--tmpfs", "/tmp:rw,exec,size=16g",
         "-v", f"{job}:/job", "-v", f"{job}/passwd:/etc/passwd:ro", "-v", f"{job}/group:/etc/group:ro",
-        "-e", "HOME=/tmp", "-v", f"{reference}:/reference:ro",
+        "-e", "HOME=/tmp", "-v", f"{reference}:/reference:ro", *mounts,
         "-v", "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro", "--entrypoint", "/usr/bin/timeout",
         image, "-k", "8", "4200", "bash", "/job/build/candidate.sh", kind,
     ]
     with (job / "build.log").open("wb") as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-    verify(job, kind, candidate, files)
+    verify(job, kind, candidate, files, sdk)
     (job / "ready").touch(exist_ok=False)
     # A failed build stays in its unique staging directory with its log.
     # A racing complete release is never overwritten.
@@ -190,7 +226,10 @@ def build(config, kind):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("perf", "timer"))
-    parser.add_argument("config", type=Path)
+    parser.add_argument("kind", choices=("perf", "timer", "lock-shmem"))
+    parser.add_argument("config", type=Path, help="Site JSON or installed SDK root for lock-shmem")
     args = parser.parse_args()
-    print(build(json.loads(args.config.read_text(encoding="utf-8-sig")), args.kind), flush=True)
+    if args.kind == "lock-shmem":
+        print(json.dumps({"shmem": lock_shmem(args.config)}, indent=2))
+    else:
+        print(build(json.loads(args.config.read_text(encoding="utf-8-sig")), args.kind), flush=True)

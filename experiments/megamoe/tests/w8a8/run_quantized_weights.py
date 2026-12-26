@@ -1,7 +1,8 @@
 """torchrun integration check for externally quantized MXFP8 planes on Ascend.
 
-Use --routes with a frozen [EP,4096,8] int32/int64 .npy file. With a single
-symmetric slot, check stored activations and recompute on both execution paths.
+Use --routes with a frozen [EP,4096 or 8192,8] int32/int64 .npy file (EP8/16/32).
+Check two live layers against their own serial references, including single-slot
+FlexBal, a separate weight producer stream, and backward recompute.
 """
 import argparse
 import hashlib
@@ -10,26 +11,62 @@ import os
 import statistics
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch_npu
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from deep_ep_experimental.megamoe import (
     SymmBuffer, fp8_fp4_mega_moe, prepare_quantized_w8a8_weights, prepare_shared_w8a8_weights,
 )
 
-H, F, M, E, K = 3584, 1792, 4096, 256, 8
+H, F, E, K = 3584, 1792, 256, 8
+CAPACITY = {4096: 78080, 8192: 156160}
 OUTPUTS = ("y", "counts", "dx", "dp", "dw1", "dw2", "shared_dw1", "shared_dw2")
 CASES = ("flexbal", "flexbal_recompute", "native", "native_recompute")
 
 
+def validate_routes(routes, ep):
+    if (ep not in (8, 16, 32) or routes.ndim != 3 or routes.shape[0] != ep
+            or routes.shape[1] not in CAPACITY or routes.shape[2] != K
+            or routes.dtype not in (np.int32, np.int64)):
+        raise ValueError("Expected int32/int64 [EP,4096 or 8192,8] routes for EP8/16/32")
+    if routes.min() < 0 or routes.max() >= E or (np.diff(np.sort(routes, axis=-1), axis=-1) == 0).any():
+        raise ValueError("Expected eight distinct expert IDs in [0,256) per token")
+    capacity = CAPACITY[routes.shape[1]]
+    if np.bincount(routes.ravel() // (E // ep)).max() > capacity:
+        raise ValueError(f"Native routed rows exceed receive capacity {capacity}")
+    return capacity
+
+
 def quantize(w):
+    import torch_npu
+
     q, row, col = torch_npu.npu_dynamic_block_mx_quant(
         w.detach(), dst_type=torch.float8_e4m3fn, round_mode="rint")
     return (q, row.view(torch.float8_e8m0fnu)), (q, col.view(torch.float8_e8m0fnu))
+
+
+class Layer(NamedTuple):
+    weights: tuple
+    raw: tuple
+    x: torch.Tensor
+    ids: torch.Tensor
+    p: torch.Tensor
+    dy: torch.Tensor
+
+
+def make_layer(ids, ep):
+    # Keep the frozen route and advance the RNG for every other layer input.
+    x = torch.randn(ids.shape[0], H, device=ids.device, dtype=torch.bfloat16, requires_grad=True)
+    p = torch.rand(*ids.shape, device=ids.device).softmax(-1).requires_grad_()
+    dy = torch.randn_like(x)
+    shapes = [(E//ep, H, 2*F), (E//ep, F, H), (1, 2*F, H), (1, H, F)]
+    weights = tuple((torch.randn(*shape, device=ids.device, dtype=torch.bfloat16) * 0.015625).requires_grad_()
+                    for shape in shapes)
+    return Layer(weights, tuple(map(quantize, weights)), x, ids, p, dy)
 
 
 def transpose(pair):
@@ -142,35 +179,47 @@ def profile_shared(raw):
     return stats
 
 
-def run_case(case, weights, raw, inputs, loops):
-    x, ids, p, dy = inputs
+def run_case(case, layers, capacity, loops):
+    m = layers[0].x.shape[0]
     flex = case.startswith("flexbal")
     save = "none" if case.endswith("recompute") else "bf16"
     phase = "backward_recompute" if save == "none" else "backward"
     op = SymmBuffer(
-        dist.group.WORLD, E, M, K, H, F, mma_type="fp8xfp8", ranks_per_node=8, need_grad=True,
+        dist.group.WORLD, E, m, K, H, F, mma_type="fp8xfp8", ranks_per_node=8, need_grad=True,
         num_shared_experts=1, shared_precision="mxfp8", shared_weight_quant="2d" if flex else "1d",
-        shared_gmm1_save_type=save, max_recv_tokens=78080, gmm1_save_type=save,
+        shared_gmm1_save_type=save, max_recv_tokens=capacity, gmm1_save_type=save,
+        symmetric_weight_layers=int(flex),
         save_dispatched_x=False, dispatch_bf16=False, flexbal=flex, flexbal_proportional=flex,
         fuse_shared_and_redispatch=flex, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma")
     try:
-        op.x, op.topk_idx, op.topk_weights = x, ids, p
-        op.prepare(M)
+        op.x, op.topk_idx, op.topk_weights = layers[0].x, layers[0].ids, layers[0].p
+        op.prepare(m)
         producer = torch.npu.Stream()
         producer.wait_stream(torch.npu.current_stream())
         report = dict(case=case, udma=op._udma_stages, matches={}, samples={})
         calls = []
+        # Framework-owned buffers stay live across consumer streams. Enqueue real
+        # producer writes after gap(), not just a ready event on an idle stream.
+        produced = []
 
-        def forward(label, dest):
+        def forward(label, dest, index=0):
+            weights, raw, x, ids, p, _ = layers[index]
+            op.x, op.topk_idx, op.topk_weights = x, ids, p
             stream = producer if label == "cross" else torch.npu.current_stream()
 
             def prepare(stage):
                 with torch.npu.stream(stream):
+                    if label == "cross":
+                        def copy(t):
+                            return t.view(torch.uint8).clone().view(t.dtype)
+                        planes = tuple(tuple(tuple(copy(t) for t in pair) for pair in weight) for weight in raw)
+                        produced.append(planes)
+                        return snapshot(planes, stage, False)
                     return snapshot(raw, stage, label == "old")
 
             def provider():
-                calls.append(label)
+                calls.append((label, index))
                 return prepare(phase)
 
             routed, shared = prepare("forward")
@@ -182,38 +231,53 @@ def run_case(case, weights, raw, inputs, loops):
                 backward_weights_provider=provider, weight_grad_dtype=torch.float32, weight_grad_out=dest)
             return y, counts
 
-        def backward(output, dest):
-            dx, dp = torch.autograd.grad(output[0], (x, p), dy)
+        def backward(output, dest, index=0):
+            layer = layers[index]
+            dx, dp = torch.autograd.grad(output[0], (layer.x, layer.p), layer.dy)
             return (*output, dx, dp, *dest)
 
         def allocate():
-            return tuple(torch.empty_like(w, dtype=torch.float32) for w in weights)
+            # A missing write must not pass because both outputs reused the same allocation.
+            return tuple(torch.full_like(w, float("nan"), dtype=torch.float32) for w in layers[0].weights)
 
-        ref_dw, new_dw = allocate(), allocate()
-        gap()
-        ref = forward("old", ref_dw)
-        gap()
-        ref = backward(ref, ref_dw)
-        # Two live graphs share a single symmetric slot. Consume in reverse order.
+        refs = []
+        for index in range(2):
+            ref_dw = allocate()
+            gap()
+            ref = forward("old", ref_dw, index)
+            gap()
+            refs.append(backward(ref, ref_dw, index))
+        del ref, ref_dw
+        # F1, F2, B2, B1. Neither version may borrow the other graph's weights
+        # or inputs, even though both layers reuse the same physical slot.
         pending = []
-        for label in ("same", "cross"):
+        for index, label in enumerate(("same", "cross")):
+            dest = allocate()
             gap()
-            dest = new_dw if label == "same" else allocate()
-            pending.append((label, forward(label, dest), dest))
+            pending.append((index, label, forward(label, dest, index), dest))
         while pending:
-            label, output, dest = pending.pop()
+            index, label, output, dest = pending.pop()
             gap()
-            value = backward(output, dest)
+            value = backward(output, dest, index)
             checks = {}
-            for key, a, b in zip(OUTPUTS, ref, value, strict=True):
-                checks[key] = bool(torch.isfinite(b).all().item() and
-                                   torch.equal(a.view(torch.uint8), b.view(torch.uint8)))
+            for key, a, b in zip(OUTPUTS, refs.pop(), value, strict=True):
+                if a.shape != b.shape or a.dtype != b.dtype or not torch.isfinite(b).all().item():
+                    checks[key] = False
+                elif a.dtype == torch.bfloat16:
+                    checks[key] = bool(torch.equal(
+                        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)))
+                else:
+                    checks[key] = bool(torch.equal(a, b))
             report["matches"][label] = checks
-        assert calls == ["old", "cross", "same"], calls
+        report["providers"] = list(calls)
+        if calls != [("old", 0), ("old", 1), ("cross", 1), ("same", 0)]:
+            raise RuntimeError(f"Unexpected backward provider order {calls}")
         if flex:
             report["physical"] = bool(op.last_plan.uses_physical)
-        del ref, ref_dw, value
-        if case == "flexbal":
+        produced.clear()
+        del output, value, a, b
+        if case == "flexbal" and loops:
+            new_dw = dest
             report["samples"] = {"old": [], "same": []}
             for i in range(5 + loops):
                 for label in (("old", "same") if i % 2 == 0 else ("same", "old")):
@@ -238,52 +302,60 @@ def main():
     parser.add_argument("--loops", type=int, default=30)
     args = parser.parse_args([] if job else None)
     if job:
-        args.routes = Path(f"/runbench/routes/source-hotspot-4k-ep{job['ep']}.npy")
+        m = int(job.get("m", job.get("bs", 4096)))
+        if m not in CAPACITY:
+            parser.error("Expected m=4096 or 8192")
+        args.routes = Path(f"/runbench/routes/source-hotspot-{m//1024}k-ep{job['ep']}.npy")
         args.output = Path("/out/report.json")
         args.cases = job.get("cases") or CASES
-        assert hashlib.sha256(Path(__file__).read_bytes()).hexdigest() == job["test_sha256"]
+        args.loops = int(job.get("loops", args.loops))
+        if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != job["test_sha256"]:
+            raise ValueError("Worker script digest mismatch")
+    if args.routes is None or args.loops < 0 or not set(args.cases) <= set(CASES):
+        parser.error("Pass --routes, nonnegative --loops and valid test cases")
     digest = hashlib.sha256(args.routes.read_bytes()).hexdigest()
-    assert not job or digest == job["route_sha256"]
+    if job and digest != job["route_sha256"]:
+        raise ValueError("Frozen route digest mismatch")
+    import torch_npu  # noqa: F401 - register torch.npu before device setup
+
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     try:
         rank, ep = dist.get_rank(), dist.get_world_size()
         control_group = dist.new_group(backend="gloo")
-        routes = np.load(args.routes)
-        assert routes.shape == (ep, M, K) and ep in (8, 16)
-        assert routes.min() >= 0 and routes.max() < E
-        assert np.bincount((routes.flatten() // (E // ep)).astype(int)).max() <= 78080
+        routes = np.load(args.routes, allow_pickle=False)
+        capacity = validate_routes(routes, ep)
+        if job and (int(job["ep"]) != ep or routes.shape[1] != m):
+            raise ValueError("Route shape does not match the requested job")
         ids = torch.from_numpy(routes[rank].astype(np.int32)).npu()
         torch.manual_seed(1234 + rank)
-        x = torch.randn(M, H, device="npu", dtype=torch.bfloat16, requires_grad=True)
-        p = torch.rand(M, K, device="npu").softmax(-1).requires_grad_()
-        dy = torch.randn_like(x)
-        shapes = [(E//ep, H, 2*F), (E//ep, F, H), (1, 2*F, H), (1, H, F)]
-        weights = tuple((torch.randn(*shape, device="npu", dtype=torch.bfloat16) * 0.015625).requires_grad_()
-                        for shape in shapes)
-        raw = tuple(map(quantize, weights))
-        local = dict(rank=rank, profile=profile_shared(raw), cases={})
+        layers = (make_layer(ids, ep), make_layer(ids, ep))
+        local = dict(rank=rank, profile=profile_shared(layers[0].raw), cases={})
         for case in args.cases:
             if rank == 0:
                 print("START", case, flush=True)
-            local["cases"][case] = run_case(case, weights, raw, (x, ids, p, dy), args.loops)
+            local["cases"][case] = run_case(case, layers, capacity, args.loops)
             torch.npu.empty_cache()
         ranks = [None] * ep
         dist.all_gather_object(ranks, local, group=control_group)
-        passed = all(all(checks.values()) and case.get("physical", True)
-                     for item in ranks for case in item["cases"].values() for checks in case["matches"].values())
+        passed = all(case["udma"] == 31 and case.get("physical", True)
+                     and all(case["matches"][label][name] for label in ("same", "cross") for name in OUTPUTS)
+                     for item in ranks for case in item["cases"].values())
         if rank == 0:
             summary = {}
-            if "flexbal" in args.cases:
+            if "flexbal" in args.cases and args.loops:
                 for label in ("old", "same"):
                     data = np.array([r["cases"]["flexbal"]["samples"][label] for r in ranks])
                     summary[label] = np.median(data.max(axis=0), axis=0).tolist()
             report = dict(runner="flexbal", commit=job.get("commit"), route_sha256=digest, passed=passed,
-                          config=dict(ep=ep, cases=args.cases, loops=args.loops, gap_ms=2),
+                          config=dict(ep=ep, m=routes.shape[1], max_recv_tokens=capacity,
+                                      cases=args.cases, loops=args.loops, gap_ms=2, layers=2,
+                                      order=["F1", "F2", "B2", "B1"]),
                           summary=summary, ranks=ranks)
             args.output.write_text(json.dumps(report, indent=2))
             print("RESULT", passed, summary, flush=True)
-        assert passed, "See per-rank checks"
+        if not passed:
+            raise RuntimeError("See per-rank checks")
     finally:
         dist.destroy_process_group()
 

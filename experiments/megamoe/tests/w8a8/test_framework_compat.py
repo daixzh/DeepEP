@@ -32,9 +32,12 @@ def test_framework_import_paths():
 
 def test_framework_signature_detection():
     options = signature(megamoe.SymmBuffer).parameters
-    for name, value in signature(flex.SymmBuffer.__init__).parameters.items():
-        if name != "self":
-            assert options[name] == value
+    initializer = signature(megamoe.SymmBuffer.__init__).parameters
+    assert list(initializer.values()) == [initializer["self"], *options.values()]
+    for impl in (flex, native):
+        for name, value in signature(impl.SymmBuffer.__init__).parameters.items():
+            if name != "self":
+                assert options[name] == value
     assert "redispatch_x" in options
     for op in (megamoe.prepare_w8a8_weights, megamoe.prepare_shared_w8a8_weights,
                megamoe.prepare_quantized_w8a8_weights, megamoe.register_w8a8_weights):
@@ -89,6 +92,37 @@ def test_unbalanced_buffer_accepts_framework_config(monkeypatch, mode, impl):
         api.SymmBuffer(*args, **options)
 
 
+@pytest.mark.parametrize("implementation", [native, flex])
+@pytest.mark.parametrize("bs,override", [(4, False), (2, False), (2, True)])
+def test_ordinary_training_views(monkeypatch, implementation, bs, override):
+    """Full-batch autograd must receive the leaves; short batches still scatter gradients."""
+    from deep_ep_experimental.megamoe._native import _w8a8 as ordinary
+    from deep_ep_experimental.megamoe._flexbal import _w8a8 as fast
+
+    monkeypatch.setattr(implementation.SymmBuffer, "__del__", lambda self: None)
+    b = object.__new__(implementation.SymmBuffer)
+    b.flexbal, b._w8a8_training, b.hidden = False, True, 128
+    b._runtime = SimpleNamespace(ensure_alive=lambda: None, closed=True)
+    b.x = torch.ones(4, b.hidden, dtype=torch.bfloat16, requires_grad=True)
+    b.topk_idx = torch.arange(8, dtype=torch.int32).reshape(4, 2)
+    b.topk_weights = torch.ones(4, 2, requires_grad=True)
+    x = torch.zeros(bs, b.hidden, dtype=torch.bfloat16, requires_grad=True) if override else None
+    y = torch.empty(bs, b.hidden, dtype=torch.bfloat16)
+    run = Mock()
+    monkeypatch.setattr(ordinary if implementation is native else fast, "run", run)
+    megamoe.fp8_fp4_mega_moe(y, object(), object(), b, x=x)
+    inp, ids, prob = run.call_args.args[1:4]
+    if bs == 4:
+        assert inp is b.x and ids is b.topk_idx and prob is b.topk_weights
+    if override:
+        assert inp is x
+    assert torch.equal(ids, b.topk_idx[:bs])
+    source = x if override else b.x
+    dx, dp = torch.autograd.grad(inp.sum() + prob.sum(), (source, b.topk_weights))
+    for grad in (dx, dp):
+        assert grad[:bs].eq(1).all() and grad[bs:].eq(0).all()
+
+
 @pytest.mark.parametrize("balanced", [False, True])
 def test_fast_wheel_dispatches_both_training_calls(monkeypatch, balanced):
     from deep_ep_experimental.megamoe._flexbal import _w8a8, _w8a8_flexbal
@@ -99,7 +133,7 @@ def test_fast_wheel_dispatches_both_training_calls(monkeypatch, balanced):
     b = api.SymmBuffer(mma_type="fp8xfp8", need_grad=True, flexbal=balanced)
     assert type(b) is flex.SymmBuffer
     b.flexbal, b._w8a8_training, b.hidden = balanced, True, 128
-    b._runtime = SimpleNamespace(ensure_alive=lambda: None)
+    b._runtime = SimpleNamespace(ensure_alive=lambda: None, closed=True)
     b.x = torch.empty(4, b.hidden, dtype=torch.bfloat16)
     b.topk_weights = b.topk_idx = torch.empty(4, 2)
     y, w1, w2, provider = torch.empty_like(b.x), object(), object(), Mock()

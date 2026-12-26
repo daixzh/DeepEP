@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -59,6 +61,66 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
         assert weight is pair[0]
         np.testing.assert_array_equal(scale.data, pair[1].data)
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
+
+
+@pytest.mark.parametrize("row_major", [False, True])
+@pytest.mark.parametrize("shared_precision", [None, "bf16", "mxfp8"])
+def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_major, shared_precision):
+    from deep_ep_experimental.megamoe._flexbal import api as flex
+
+    for name in ("npu_api", "require_native", "_MegaRuntime"):
+        monkeypatch.setattr(flex, name, getattr(api, name))
+    monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
+    shared_mx = tuple(object() for _ in range(4))
+    quantize = Mock(side_effect=[shared_mx[:2], shared_mx[2:]])
+    monkeypatch.setitem(sys.modules, flex.__package__ + "._w8a8", SimpleNamespace(_shared_operand=quantize))
+    x = Tensor(np.zeros((17, 1024)), "bfloat16")
+    y = Tensor(np.empty_like(x.data), x.dtype)
+    counts = Tensor([12, 22], "int32")
+    plan = Mock()
+    plan.forward.return_value = (y, counts)
+    ext = SimpleNamespace(build_mode="full", buffer_size=Mock(return_value=2 << 20),
+                          training_udma_qps=lambda: 32, ffts_config=lambda: 123, Plan=Mock(return_value=plan))
+    monkeypatch.setattr(flex, "_extension", lambda: ext)
+    options = dict(num_shared_experts=1, shared_precision=shared_precision) if shared_precision else {}
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8",
+                       forward_dispatch="udma", forward_combine="udma", **options)
+    try:
+        assert type(b) is flex.SymmBuffer and b._training_api is None
+        ext.buffer_size.assert_called_once_with(2, 2, 17, 2, 1024, False)
+        b.prepare(17)
+        assert ext.Plan.call_args.args[1:8] == (256, 2, 2, 2, 17, False, int(bool(shared_precision)))
+
+        def pair(n, k):
+            w = Tensor(np.zeros((2, k, n) if row_major else (2, n, k)), "float8_e4m3fn")
+            return w, Tensor(np.full((2, n, k // 64, 2), 127), "float8_e8m0fnu")
+
+        a, d = pair(512, 1024), pair(1024, 256)
+        l1, l2 = api.transform_weights_for_mega_moe(a, d, layout="legacy", keep_planar=False, legacy_batch_size=17)
+        assert l1[0] is a[0] and l2[0] is d[0]
+        assert l1[1].shape == (2, 512, 16, 2) and l2[1].shape == (2, 1024, 4, 2)
+        sw1 = Tensor(np.zeros((1, 512, 1024)), "bfloat16") if shared_precision else None
+        sw2 = Tensor(np.zeros((1, 1024, 256)), "bfloat16") if shared_precision else None
+        result = api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, out=y,
+                              shared_l1_weights=sw1, shared_l2_weights=sw2, activation_clamp=10)
+        assert result == (y, counts)
+        expected_mx = shared_mx if shared_precision == "mxfp8" else ()
+        plan.forward.assert_called_once_with(
+            x, None, b.topk_idx, b.topk_weights, a[0], d[0], l1[1], l2[1], None,
+            sw1, sw2, None, None, y, False, 10., expected_mx, 3,
+        )
+        with pytest.raises(ValueError, match="activation_clamp"):
+            api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, activation_clamp=float("nan"))
+        if shared_precision:
+            with pytest.raises(ValueError, match="original BF16"):
+                api.fp8_fp4_mega_moe(y, l1, l2, b, sw1, sw2)
+        else:
+            stats = Tensor([0, 0], "int32")
+            assert api.fp8_fp4_mega_moe(y, l1, l2, b, cumulative_local_expert_recv_stats=stats) is None
+            assert plan.forward.call_args.args[14:] == (False, None, (), 3)
+            assert stats.tolist() == [12, 22]
+    finally:
+        b.destroy()
 
 
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):

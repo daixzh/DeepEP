@@ -316,6 +316,58 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
+def megamoe_probe(config):
+    """Exercise installed providers together so symbols and ABI mixups cannot hide."""
+    mode = config["build_mode"]
+    if mode not in ("full", "train", "w8a8_train", "bf16_train", "bf16_dev", "flexbal_train", "flexbal_dev"):
+        raise RuntimeError(f"Unknown MegaMoE build mode: {mode!r}")
+    return f"""
+import pathlib, sys, torch, torch_npu
+from deep_ep_experimental.megamoe.api import _extension
+
+mode = {mode!r}
+bf16 = mode in ("full", "train", "bf16_train", "bf16_dev")
+timer = {config['timer']!r}
+detail = {config['timer_detail']!r}
+udma = {config['udma']!r}
+
+def check(module, *, training_bf16=False, infer=False):
+    assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
+    assert module.api_protocol == (6 if training_bf16 else 16)
+    assert module.build_mode == mode and module.timer_enabled is timer
+    assert callable(getattr(module, "training_udma_qps", None)) is udma
+    assert module.inference_enabled is module.quantized_enabled is infer
+    assert module.bf16_training_enabled is module.bf16_enabled is training_bf16
+    assert module.w8a8_training_enabled is (not training_bf16)
+    assert callable(getattr(getattr(module, "Plan", None), "forward", None)) is infer
+    if training_bf16:
+        assert callable(module.BF16Plan.forward) and callable(module.BF16Plan.backward)
+        assert module.balance_protocol == 4 and callable(module.BalancePlan.publish_weights)
+        assert callable(module.BalancePlan.reduce_gradients) and module.timer_detail_enabled is detail
+    else:
+        assert callable(module.Plan.training_forward) and callable(module.W8A8BackwardPlan.backward)
+
+primary = _extension()
+if bf16:
+    check(primary, training_bf16=True, infer=mode == "full")
+if mode not in ("bf16_train", "bf16_dev"):
+    from deep_ep_experimental.megamoe._flexbal.api import _extension as flexbal
+    flex = flexbal()
+    assert (flex is primary) is (not bf16)
+    check(flex, infer=mode == "full")
+    assert flex.timer_detail_enabled is detail and flex.w8a8_balance_protocol == 5
+    assert callable(flex.BalancePlan.rank_plan) and callable(flex.flexbal_pipeline_masks)
+    assert callable(flex._stage_mx_replica)
+if mode in ("full", "train", "w8a8_train"):
+    from deep_ep_experimental.megamoe._native.api import _extension as native
+    plain = native()
+    assert plain is not primary and plain is not flex
+    check(plain)
+assert not torch.npu.is_initialized()
+print("Installed MegaMoE providers verified", mode)
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="Source checkout to build and test (defaults to this repository)")
@@ -549,17 +601,7 @@ def main():
     run([python, "-I", "-c", probe], output, env, 120)
     megamoe = info.get("megamoe", {})
     if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
-            "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            "assert m.balance_protocol == 2 and callable(m.BalancePlan.publish_weights) "
-            "and callable(m.BalancePlan.reduce_gradients); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
-        )
-        run([python, "-I", "-c", probe_megamoe], output, env, 120)
+        run([python, "-I", "-c", megamoe_probe(megamoe)], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(

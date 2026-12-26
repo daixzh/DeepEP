@@ -38,13 +38,20 @@ def test_native_plan_selected_at_construction(monkeypatch, positional, explicit)
     assert op.call_args.kwargs["weight_grad_out"] is grad
 
 
-@pytest.mark.parametrize("mma,training", [("fp8xfp8", False), ("bf16xbf16", True), ("fp8xfp4", False)])
+@pytest.mark.parametrize("mma,training", [("bf16xbf16", True), ("fp8xfp4", False)])
 def test_original_abis_keep_their_plan(monkeypatch, mma, training):
     monkeypatch.setattr(api.SymmBuffer, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(api.SymmBuffer, "__del__", lambda _: None)
     buf = api.SymmBuffer(mma_type=mma, need_grad=training)
     assert type(buf) is api.SymmBuffer
     assert buf._training_api is None
+
+
+@pytest.mark.parametrize("mode", ["train", "w8a8_train", "flexbal_train", "flexbal_dev", "bf16_train"])
+def test_w8a8_inference_requires_full_wheel(monkeypatch, mode):
+    monkeypatch.setattr(api, "build_mode", lambda: mode)
+    with pytest.raises(RuntimeError, match="inference"):
+        api.SymmBuffer(mma_type="fp8xfp8", need_grad=False)
 
 
 def test_reject_non_boolean_selection():

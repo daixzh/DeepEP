@@ -27,7 +27,7 @@ from protocol import (
     TRAIN_CAPACITY, TRAIN_POLICIES, CURRENT_TRAIN_POLICIES, CURRENT_REPLAY, current_auto_flags,
     CAPACITY, MODEL_SHAPES, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256,
     commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof, workload,
-    validate_reference,
+    validate_reference, validate_sdk_proof,
 )
 from verify import PERFORMANCE_COLUMNS
 
@@ -485,6 +485,7 @@ class Benchmark:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"{kind} release read failed")
         proof = proof_from_bytes(result.stdout)
         validate_proof(proof, self.lock)
+        validate_sdk_proof(proof, self.config.get("build", {}).get("shmem"))
         if "build_mode" in self.config["candidate"]:
             require(proof["build"]["megamoe"]["build_mode"] == self.config["candidate"]["build_mode"],
                     f"{kind} wheel mode differs from candidate.build_mode, check the release directory")

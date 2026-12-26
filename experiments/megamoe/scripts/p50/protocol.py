@@ -105,6 +105,28 @@ def sha_id(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
+SHMEM_FILES = ("deepep-sdk.json", "lib/libshmem.so", "lib/libshmem_utils.so",
+               "lib/aclshmem_bootstrap_config_store.so", "lib/aclshmem_bootstrap_uid.so")
+
+
+def sdk_hashes(sdk):
+    hashes = sdk.get("sha256") if isinstance(sdk, dict) else None
+    require(isinstance(hashes, dict) and set(hashes) == set(SHMEM_FILES)
+            and all(sha_id(value) for value in hashes.values()), "Incomplete SHMEM dependency lock")
+    return hashes
+
+
+def validate_sdk_proof(proof, sdk):
+    # A source commit alone does not identify a binary SDK. Check cached
+    # releases even if the build host and the controller are different.
+    if sdk is not None:
+        hashes = sdk_hashes(sdk)
+        runtime = {Path(name).name: hashes[name] for name in SHMEM_FILES if name.startswith("lib/")}
+        require(proof.get("sdk_manifest_sha256") == hashes["deepep-sdk.json"]
+                and proof["build"].get("shmem_runtime") == runtime,
+                "Wheel differs from the pinned SHMEM SDK")
+
+
 def expected_masks(pipeline):
     return [0, 0] if pipeline == "legacy" else [31, 15]
 
