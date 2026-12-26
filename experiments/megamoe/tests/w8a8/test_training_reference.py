@@ -160,7 +160,7 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight
 
 
 @pytest.mark.parametrize("limit", [0.0, 10.0])
-@pytest.mark.parametrize("device", ["cpu", "npu"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("npu", marks=pytest.mark.device)])
 def test_routed_swiglu_keeps_fp32_h_for_weighting_and_dp(limit, device):
     if device == "npu":
         pytest.importorskip("torch_npu")
@@ -178,6 +178,7 @@ def test_routed_swiglu_keeps_fp32_h_for_weighting_and_dp(limit, device):
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "bf16", "none"])
 @pytest.mark.parametrize("weight_mode", ["1d", "2d"])
+@pytest.mark.device
 def test_npu_training_reference(save_mode, weight_mode):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
@@ -492,11 +493,12 @@ def test_autograd_shared_save_and_native_replay(
 @pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("abi", ["_native._w8a8", "_w8a8"])
 def test_native_autograd_shared_save_and_native_replay(
-    monkeypatch, route_mode, shared_save_type, shared_mode, use_prepared, legacy
+    monkeypatch, route_mode, shared_save_type, shared_mode, use_prepared, legacy, abi
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module(f"deep_ep_experimental.megamoe.{abi}")
     save_shared = shared_save_type != "none"
     framework_backward = shared_mode == "callback"
     prepared_shared = None
@@ -516,7 +518,9 @@ def test_native_autograd_shared_save_and_native_replay(
         w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared):
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared, *layout):
+        # The standalone Native entry receives the weight layout explicitly.
+        assert layout == ((legacy,) if abi == "_native._w8a8" else ())
         assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -965,7 +969,8 @@ def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatc
     ("mask", "standalone"),
     [(0, False), (0, True), (31, True), (15, False)],
 )
-def test_replica_buffers_keep_private_launch_flags(mask, standalone):
+@pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
+def test_replica_buffers_keep_private_launch_flags(mask, standalone, save_mode):
     implementation = _training_module("_w8a8_flexbal")
     def make_descriptor(mapping, ready, push, staged_udma_pull, symmetric_weights):
         assert staged_udma_pull == (standalone and mask == 31)
@@ -974,7 +979,7 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone):
     balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=make_descriptor)
     owner = SimpleNamespace(
         _balance=balance,
-        fuse_shared_and_redispatch=True, gmm1_save_type="mxfp8", _udma_stages=mask,
+        fuse_shared_and_redispatch=True, gmm1_save_type=save_mode, _udma_stages=mask,
         _w8a8_standalone=standalone, _p1_udma_replica_pipeline=standalone and mask == 31,
     )
     mapping = torch.empty((8, 16), dtype=torch.int32)
@@ -1181,6 +1186,7 @@ def test_prepare_weights_per_phase(monkeypatch, mode, legacy):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("mode", ["2d", "1d"])
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.device
 def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available():

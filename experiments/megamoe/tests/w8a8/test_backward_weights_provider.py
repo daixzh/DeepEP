@@ -16,10 +16,17 @@ op = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8")
 H, F = 192, 64
 
 
-@pytest.mark.parametrize("flexbal", [False, True])
+def _gate_up(rows, width, save_mode):
+    if save_mode == "bf16":
+        return torch.zeros(2, rows, width, dtype=torch.bfloat16)
+    return torch.zeros(rows, 2 * width + width // 16, dtype=torch.uint8)
+
+
+@pytest.mark.parametrize("abi,flexbal", [("_native", False), ("_flexbal", False), ("_flexbal", True)])
 @pytest.mark.parametrize("bs,override", [(8, False), (5, False), (5, True)])
-def test_buffered_x_gradient(monkeypatch, flexbal, bs, override):
-    module = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal") if flexbal else op
+def test_buffered_x_gradient(monkeypatch, abi, flexbal, bs, override):
+    api = importlib.import_module(f"deep_ep_experimental.megamoe.{abi}.api")
+    module = importlib.import_module("._w8a8_flexbal" if flexbal else "._w8a8", api.__package__)
     received = []
 
     def capture(y, x, *args, **kwargs):
@@ -36,7 +43,8 @@ def test_buffered_x_gradient(monkeypatch, flexbal, bs, override):
     api.fp8_fp4_mega_moe(torch.empty(bs, H, dtype=x.dtype), None, None, buf, x=supplied)
     source = supplied if override else x
     (value,) = received
-    if bs == len(source):
+    assert value.data_ptr() == source.data_ptr()
+    if bs == len(source) and (override or abi == "_flexbal"):
         assert value is source
     assert value.shape == (bs, H)
     (grad,) = torch.autograd.grad(value, source, torch.ones_like(value))
@@ -67,9 +75,13 @@ def _prepared(stream, shared):
     )
 
 
-@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize("abi", ["_native", "_flexbal"])
+@pytest.mark.parametrize("save_mode", ["bf16", "mxfp8", "none"])
 @pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
-def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_recompute):
+def test_deferred_prepared_weights(monkeypatch, abi, save_mode, with_shared, shared_recompute):
+    api = importlib.import_module(f"deep_ep_experimental.megamoe.{abi}.api")
+    op = importlib.import_module("._w8a8", api.__package__)
+    recompute = save_mode == "none"
     waits, calls = [], []
     stream = SimpleNamespace(wait_event=waits.append, record_event=lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
@@ -84,7 +96,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         return SimpleNamespace(
             counts=torch.tensor([len(x)], dtype=torch.int32),
             routes=torch.zeros(len(x), 8, dtype=torch.int32),
-            gate_up=torch.zeros(len(x), 2 * F + F // 16, dtype=torch.uint8),
+            gate_up=_gate_up(len(x), F, save_mode),
         )
 
     def backward(dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
@@ -116,7 +128,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         topk_idx=torch.zeros(2, 1, dtype=torch.int32), topk_weights=torch.ones(2, 1, dtype=torch.bfloat16),
         shared_precision="mxfp8", num_shared_experts=int(with_shared), shared_forward=None, shared_backward=None,
         shared_gmm1_save_type="none" if shared_recompute else "bf16",
-        save_shared_gate_up=not shared_recompute, gmm1_save_type="none" if recompute else "mxfp8",
+        save_shared_gate_up=not shared_recompute, gmm1_save_type=save_mode,
     )
     x = torch.ones(2, H, dtype=torch.bfloat16, requires_grad=True)
     params = [torch.empty(1, n, k) for n, k in [(2 * F, H), (H, F)] * (1 + int(with_shared))]
@@ -235,7 +247,8 @@ def test_single_block_mx_direction(monkeypatch):
 
 
 @pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
-def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, shared_recompute):
+@pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
+def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, shared_recompute, save_mode):
     symm_buffer_type = api.SymmBuffer
     flex = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal")
     h, f, e = 256, 256, 2
@@ -328,7 +341,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     buf._shared_weight_quant = "2d"
     buf.save_shared_gate_up = not shared_recompute
     buf.shared_gmm1_save_type = "none" if shared_recompute else "bf16"
-    buf.gmm1_save_type = "mxfp8"
+    buf.gmm1_save_type = save_mode
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
     buf.flexbal_owner_push = False
@@ -382,7 +395,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
             counts=torch.tensor([len(x)], dtype=torch.int32),
             routes=torch.zeros((len(x), 8), dtype=torch.int32),
             offsets=torch.zeros(2 * e + 1, dtype=torch.int32),
-            gate_up=torch.zeros((len(x), 2 * f + f // 16), dtype=torch.uint8),
+            gate_up=_gate_up(len(x), f, save_mode),
         )
 
     def backward(dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
@@ -493,7 +506,8 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
         assert all(torch.all(dw == layer_id) for dw in destinations)
 
 
-def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
+@pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
+def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch, save_mode):
     symm_buffer_type = api.SymmBuffer
     flex = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal")
     h, f, e = 256, 256, 2
@@ -555,7 +569,7 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
     buf.shared_precision = "mxfp8"
     buf._shared_weight_quant = "2d"
     buf.save_shared_gate_up = True
-    buf.gmm1_save_type = "mxfp8"
+    buf.gmm1_save_type = save_mode
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
     buf.flexbal_owner_push = False
@@ -609,7 +623,7 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
                 counts=torch.tensor([len(x)], dtype=torch.int32),
                 routes=torch.zeros((len(x), 8), dtype=torch.int32),
                 offsets=torch.zeros(2 * e + 1, dtype=torch.int32),
-                gate_up=torch.zeros((len(x), 2 * f + f // 16), dtype=torch.uint8),
+                gate_up=_gate_up(len(x), f, save_mode),
             ),
         )[1]
     )
