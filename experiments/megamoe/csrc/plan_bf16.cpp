@@ -21,6 +21,7 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 
 namespace {
@@ -372,13 +373,14 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       udma_stages_(udma_stages),
       udma_qps_(udma_qps)
 {
+    const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
 #ifdef DEEPEP_MEGAMOE_BF16_DEV
-    TORCH_CHECK(weight_before_gmm2 && udma_stages == 31U, "bf16_dev requires training with all UDMA stages");
+    TORCH_CHECK(weight_before_gmm2 && stage_bits == 31U, "bf16_dev requires training with all UDMA stages");
 #endif
-    TORCH_CHECK(udma_stages <= 31U && (!udma_stages || (weight_before_gmm2 && udma_qps > 0U)),
+    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || (weight_before_gmm2 && udma_qps > 0U)),
                 "invalid BF16 training transport");
 #ifndef DEEPEP_MEGAMOE_UDMA
-    TORCH_CHECK(udma_stages == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
+    TORCH_CHECK(stage_bits == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
 #endif
     TORCH_CHECK(address != 0 && bytes > 0 && bytes % kDeviceLargePageBytes == 0, "invalid borrowed training window");
     TORCH_CHECK(rank >= 0 && rank < world_size && world_size <= 1024, "invalid training rank/world size");

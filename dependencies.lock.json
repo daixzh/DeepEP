@@ -19,9 +19,10 @@
     },
     "release_patch": {
       "path": "third-party/patches/shmem-udma-port-weighted-qps.patch",
-      "sha256": "2aded78d32cfe859f6964c48a907942235b3901b205d12c0548ec37eca34daba",
+      "sha256": "140b83de83c33a9c31cbee6af032d6933c24e80792149ed45e85d5074c5c2f7c",
       "header_sha256_lf": {
-        "host/shmem_host_def.h": "a70f2d603e962e91cac20f5b226566808665c70354932c3e7adce2e5faf1a52f"
+        "host/shmem_host_def.h": "a70f2d603e962e91cac20f5b226566808665c70354932c3e7adce2e5faf1a52f",
+        "host/init/shmem_host_init.h": "ea460d08fb1c16dbb07cdd2477e732122a070b84c44c0e5f34ec7653a8dfabd5"
       }
     }
   },

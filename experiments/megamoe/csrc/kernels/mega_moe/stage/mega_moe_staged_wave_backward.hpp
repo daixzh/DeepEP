@@ -119,9 +119,11 @@ struct StagedBackwardWavePlan {
     static constexpr uint32_t tileM = TileRows;
     uint32_t rows, tiles, groups, pivot, firstTile, cores;
     uint32_t chunkTiles, chunks, lastChunkTiles;
+    bool allOwners;
 
     MEGAMOE_BWD_WAVE_HD constexpr StagedBackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
-                                                         uint32_t precedingTiles, uint32_t chunkSize = 1)
+                                                         uint32_t precedingTiles, uint32_t chunkSize = 1,
+                                                         bool allCoreOwners = false)
         : rows(m),
           tiles(m / tileM + (m % tileM != 0)),
           groups(MegaMoeImpl::WaveGroups(workers, (uint64_t(n) + 255U) / 256U, 0, 2, false)),
@@ -130,7 +132,8 @@ struct StagedBackwardWavePlan {
           cores(workers),
           chunkTiles(chunkSize),
           chunks(chunkSize > 1 ? 1U + (tiles - 1U) / chunkSize : 1U),
-          lastChunkTiles(chunkSize > 1 ? tiles - (chunks - 1U) * chunkSize : 0U)
+          lastChunkTiles(chunkSize > 1 ? tiles - (chunks - 1U) * chunkSize : 0U),
+          allOwners(allCoreOwners)
     {
     }
 
@@ -197,6 +200,7 @@ struct StagedBackwardWavePlan {
     // Exact AIV0 arrival count published to RowSliceReady word 0 for canonical strip `row`.
     MEGAMOE_BWD_WAVE_HD inline uint32_t ArrivalsForRow(uint32_t row) const
     {
+        if (allOwners) return cores;
         const uint32_t ordinal = VisitOrdinal(row / tileM);
         const uint32_t wave = (firstTile + ordinal) / groups;
         const uint32_t begin = wave * groups > firstTile ? wave * groups - firstTile : 0U;
@@ -237,6 +241,21 @@ struct StagedBackwardWavePlan {
         }
     }
 
+    // Visit every tile in wave order on every core (for sparse peer-owned UDMA).
+    template <class Visit>
+    MEGAMOE_BWD_WAVE_HD inline void ForEachTile(Visit visit) const
+    {
+        for (uint32_t begin = 0; begin < tiles;) {
+            const uint32_t count = SliceTiles(begin);
+            for (uint32_t slot = 0; slot < count; ++slot) {
+                const uint32_t tile = (pivot + TileOffset(begin + slot)) % tiles;
+                const uint32_t row = tile * tileM;
+                visit(row, rows - row < tileM ? rows - row : tileM);
+            }
+            begin += count;
+        }
+    }
+
     // Dispatch and SwiGLUGrad partition the canonical rows between AIVs.
     template <class Visit>
     MEGAMOE_BWD_WAVE_HD inline void ForEach(uint32_t lane, Visit visit) const
@@ -274,7 +293,8 @@ struct StagedBackwardWavePlan {
                 const uint32_t row = ((pivot + TileOffset(begin + slot)) % tiles) * tileM;
                 const uint32_t extent = rows - row < tileM ? rows - row : tileM;
                 const uint32_t dmaOwners = dmaBase + (slot < dmaExtra);
-                visit(row, extent, firstCol, extent < dmaOwners ? extent : dmaOwners);
+                const uint32_t arrivals = allOwners ? cores : (extent < dmaOwners ? extent : dmaOwners);
+                visit(row, extent, firstCol, arrivals);
                 do {
                     task += cores;
                 } while (task < (slot + 1U) * columns);
@@ -322,7 +342,8 @@ struct StagedBackwardWavePlan {
                         hasNext = true;
                     }
                 }
-                visit(row, extent, firstCol, extent < dmaOwners ? extent : dmaOwners, hasNext, nextRow, nextCol);
+                const uint32_t arrivals = allOwners ? cores : (extent < dmaOwners ? extent : dmaOwners);
+                visit(row, extent, firstCol, arrivals, hasNext, nextRow, nextCol);
                 task = nextTask;
             }
             startBlock = nextStartBlock;

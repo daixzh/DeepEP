@@ -80,6 +80,41 @@ def _require_build_mode(mode, bf16_training, w8a8_training, *, bf16_dev=False, f
     )
 
 
+_SPARSE_QP_SHIFT = 30
+_SPARSE_LANES_TO_MODE = {0: 0, 4: 1, 2: 2, 1: 3}
+
+
+def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
+    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4/2/1=sparse)."""
+    if not udma_qps or token_qps != 32:
+        return 0
+    if os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0") == "1":
+        return 0
+    raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
+    if raw is None or not raw.strip():
+        clos_mode = os.environ.get("DEEPEP_CLOS_QP_MODE", "").strip().lower()
+        raw = "on_demand" if clos_mode == "on_demand" else "on_demand"
+    mode = raw.strip().lower()
+    if mode in ("dense", "0", "off", "legacy"):
+        return 0
+    if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
+        return 4
+    if mode in ("sparse2", "sparse_2", "2"):
+        return 2
+    if mode in ("sparse1", "sparse_1", "1"):
+        return 1
+    raise ValueError(
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense/0, on_demand/sparse/sparse4/4, sparse2/2, sparse1/1; "
+        f"got {raw!r}"
+    )
+
+
+def _encode_udma_stages_with_sparse(udma_stages: int, sparse_lanes: int) -> int:
+    if not udma_stages or not sparse_lanes:
+        return int(udma_stages)
+    return int(udma_stages) | (_SPARSE_LANES_TO_MODE[sparse_lanes] << _SPARSE_QP_SHIFT)
+
+
 class _MegaRuntime(Runtime):
     _megamoe = True
 
@@ -93,6 +128,9 @@ class _MegaRuntime(Runtime):
         bf16_training=False,
         w8a8_training=False,
         udma_qps=0,
+        udma_sparse_lanes=0,
+        ranks_per_node=0,
+        udma_token_qps=0,
         weight_arena=None,
         debug_collectives=False,
         **kwargs,
@@ -102,6 +140,9 @@ class _MegaRuntime(Runtime):
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
         self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
+        self._megamoe_udma_sparse_lanes = udma_sparse_lanes if udma_qps > 0 else 0
+        self._megamoe_ranks_per_node = ranks_per_node if self._megamoe_udma_sparse_lanes > 0 else 0
+        self._megamoe_udma_token_qps = udma_token_qps if self._megamoe_udma_sparse_lanes > 0 else 0
         self._use_caller_stream = bf16 or w8a8_training
         self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
@@ -260,7 +301,7 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         error = None
-        udma_qps = token_qps = 0
+        udma_qps = token_qps = udma_sparse_lanes = 0
         try:
             _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                               num_shared_experts, mma_type, activation, size, ranks_per_node, timeout, max_tokens=65536)
@@ -311,6 +352,7 @@ class SymmBuffer:
                 if _reserve_replica_weight_qps and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -335,6 +377,8 @@ class SymmBuffer:
             udma_stages,
             udma_qps,
         )
+        if udma_sparse_lanes:
+            config += (udma_sparse_lanes,)
         if symmetric_weight_layers:
             layer_bytes = _symmetric_weight_layer_bytes or (
                 ((6 * (num_experts // size) * hidden * intermediate_hidden + 511) // 512) * 512
@@ -369,6 +413,8 @@ class SymmBuffer:
         self.ranks_per_node = ranks_per_node
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
+        self._udma_sparse_lanes = udma_sparse_lanes
+        self._launch_udma_stages = _encode_udma_stages_with_sparse(udma_stages, udma_sparse_lanes)
         self._replica_weight_udma = udma_qps > token_qps
         self.redispatch_x = redispatch_x
         self.shared_gmm1_save_type = shared_gmm1_save_type
@@ -401,6 +447,9 @@ class SymmBuffer:
             bf16=bf16,
             bf16_training=bf16 and need_grad,
             udma_qps=udma_qps,
+            udma_sparse_lanes=udma_sparse_lanes,
+            ranks_per_node=ranks_per_node,
+            udma_token_qps=token_qps,
             weight_arena=self._symmetric_weight_arena,
             debug_collectives=debug_collectives,
         )

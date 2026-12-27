@@ -155,6 +155,13 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 }
 
 #ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline bool UseDispatchUdma(const TokenDispatchConfig& context, const Params& params, int32_t peer)
+{
+    return MegaMoeUdmaPlan::UseUdmaForPeer(
+        params.workspaceInfo.trainingRank, static_cast<uint32_t>(peer), params.tilingData->epWorldSize,
+        context.ranksPerNode, params.tilingData->udmaSparseLanes);
+}
+
 // The previous GM-to-UB reads must complete before a physical AIV reuses its receive slots.
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 template <typename ActivationType>
@@ -242,7 +249,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
-    if (params.workspaceInfo.dispatchStaging && remoteRankIdx != static_cast<int32_t>(params.workspaceInfo.trainingRank)) {
+    if (params.workspaceInfo.dispatchStaging && UseDispatchUdma(context, params, remoteRankIdx)) {
         // After quiet the payload already belongs to GMM1. Fetch only the
         // aligned FP32 TopK suffix, keeping its existing offset in the UB slot.
         const auto& ws = params.workspaceInfo;
@@ -281,7 +288,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
             ws.dispatchRevDataPtr + uint64_t(replayRow) * ws.dispatchRowPitch));
         prior.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopy(copyTmpTensor, prior, context.wireBytes);
-    } else if (params.workspaceInfo.dispatchStaging && remoteRankIdx != static_cast<int32_t>(params.workspaceInfo.trainingRank)) {
+    } else if (params.workspaceInfo.dispatchStaging && UseDispatchUdma(context, params, remoteRankIdx)) {
         // After quiet the payload already belongs to GMM1. Fetch only the
         // aligned FP32 TopK suffix, keeping its existing offset in the UB slot.
         const auto& ws = params.workspaceInfo;
@@ -378,11 +385,10 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         // A pending row can belong to the previous peer. Its own slot, not
         // the current issue loop, identifies local rows (which have no GET).
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-        if (scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].GetValue(RANK_ID) ==
-            static_cast<int32_t>(ws.trainingRank)) {
+        if (!UseDispatchUdma(context, params, scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].GetValue(RANK_ID))) {
 #else
-        if (replay || scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].GetValue(RANK_ID) ==
-            static_cast<int32_t>(ws.trainingRank)) {
+        if (replay ||
+            !UseDispatchUdma(context, params, scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].GetValue(RANK_ID))) {
 #endif
             DataCopy(tokenRevGlobalTensor[row * ws.dispatchRowPitch], dataBuffer, context.wireBytes);
         }
@@ -444,7 +450,7 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig& c
 #ifdef DEEPEP_MEGAMOE_UDMA
         stagingRow = issueIdx % context.receiveRows;
         if (params.workspaceInfo.dispatchStaging &&
-            remoteRankIdx != static_cast<int32_t>(params.workspaceInfo.trainingRank) && stagingRow == 0) {
+            UseDispatchUdma(context, params, remoteRankIdx) && stagingRow == 0) {
             const uint32_t left = copyNum - issueIdx;
             PrefetchDispatchRows(context, params, scratch, copyStartIdx + issueIdx,
                                  left < context.receiveRows ? left : context.receiveRows, remoteRankIdx,
@@ -572,7 +578,7 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig& c
 #ifdef DEEPEP_MEGAMOE_UDMA
         stagingRow = issueIdx % context.receiveRows;
         if (params.workspaceInfo.dispatchStaging &&
-            remoteRankIdx != static_cast<int32_t>(params.workspaceInfo.trainingRank) && stagingRow == 0 && replay < 0) {
+            UseDispatchUdma(context, params, remoteRankIdx) && stagingRow == 0 && replay < 0) {
             const uint32_t left = copyNum - issueIdx;
             PrefetchDispatchRows(context, params, scratch, copyStartIdx + issueIdx,
                                  left < context.receiveRows ? left : context.receiveRows, remoteRankIdx,
@@ -697,7 +703,9 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
             for (uint32_t i = 0U; i < batch.count; ++i) {
                 const auto& segment = batch.segments[i];
                 total += uint32_t(segment.rowCount);
-                if (total > context.receiveRows || !UseDispatchMetaBatch(context, params, segment)) {
+                if (total > context.receiveRows ||
+                    !UseDispatchUdma(context, params, static_cast<int32_t>(segment.sourceRank)) ||
+                    !UseDispatchMetaBatch(context, params, segment)) {
                     issued = false;
                     break;
                 }
@@ -716,7 +724,8 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
         const auto& segment = batch.segments[i];
 #ifdef DEEPEP_MEGAMOE_UDMA
         if constexpr (TopkWeightsPrefetch && sizeof(ActivationType) == 1U) {
-            if (UseDispatchMetaBatch(context, params, segment)) {
+            if (UseDispatchUdma(context, params, static_cast<int32_t>(segment.sourceRank)) &&
+                UseDispatchMetaBatch(context, params, segment)) {
                 // A previous local or single-row segment can still own slot 0.
                 if (progress.issuedRows) {
                     DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
@@ -981,6 +990,86 @@ __aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker,
 }
 #endif
 
+// Sparse UDMA dispatch preserving exact canonical or PeerBalanced destination rows.
+template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
+          bool PeerBalanced>
+__aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                                 const BlockJobContext& blockJob,
+                                                 const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
+                                                 GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
+                                                 uint32_t expertIdx, uint32_t expertGlobalRowBegin,
+                                                 uint32_t expertGlobalRowEnd, uint32_t sliceBegin, uint32_t sliceEnd,
+                                                 uint32_t sparseLanes)
+{
+    const uint32_t owner = GetBlockIdx() / GetTaskRation();
+    const uint32_t workers = blockJob.totalJobs;
+    const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
+    const uint32_t rpn = context.ranksPerNode;
+    DispatchRouteBatch batch{};
+    DispatchCopyProgress progress{};
+
+    auto handleSpan = [&](uint32_t sourceRank, uint32_t dstRow, uint32_t ordinalBegin, uint32_t rowCount) __aicore__ {
+        if (!rowCount) return;
+        WorkRange sub{};
+        if (!MegaMoeUdmaPlan::UseUdmaForPeer(common.rankId, sourceRank, common.worldSize, rpn, sparseLanes)) {
+            sub = GetBalancedTokenRange(rowCount, owner, workers);
+        } else {
+            uint32_t lane = 0U;
+            if (MegaMoeUdmaPlan::TokenPeerLane(common.rankId, sourceRank, qp, common.worldSize, rpn, workers,
+                                               sparseLanes, lane)) {
+                sub = GetBalancedTokenRange(rowCount, lane, sparseLanes);
+            }
+        }
+        if (!sub.count) return;
+        const uint32_t outRow = dstRow + sub.start;
+        DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, common, params, winRankAddr, scratch, expertIdx, static_cast<int32_t>(expertGlobalRowBegin),
+            sourceRank, static_cast<int32_t>(outRow), static_cast<int32_t>(ordinalBegin + sub.start),
+            static_cast<int32_t>(ordinalBegin + sub.start + sub.count), batch, progress);
+        FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr,
+                                                                                     scratch, batch, progress);
+        DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
+                                                                                      progress);
+        progress = DispatchCopyProgress{};
+        PublishGmm1TileReady(syncLayout, params, expertIdx, static_cast<int32_t>(PipelineTileM),
+                             static_cast<int32_t>(outRow), static_cast<int32_t>(outRow + sub.count));
+    };
+
+    const bool usePeerBalanced = PeerBalanced && (!TopkWeightsPrefetch || expertGlobalRowEnd <= context.maxOutputSize);
+    if (usePeerBalanced) {
+        DispatchPeerCounts counts{scratch.cumsumInfoTensor, expertIdx * common.worldSize};
+#if MEGAMOE_PREFILL_PEER_FAST_PATH
+        const PeerRowLimits& limits =
+            GetCachedPeerRowLimits(scratch.peerRowLimitsCache, counts, expertIdx, common.worldSize);
+#else
+        const PeerRowLimits limits = GetPeerRowLimits(counts, common.worldSize);
+#endif
+        PeerTransferCursor<DispatchPeerCounts> peers(counts, limits, sliceBegin, sliceEnd, sliceBegin, sliceEnd,
+                                                     common.worldSize, common.rankId, rpn);
+        PeerTransfer transfer{};
+        while (peers.Next(transfer)) {
+            handleSpan(transfer.sourceRank, transfer.destinationRow, transfer.sourceOrdinalBegin, transfer.rowCount);
+        }
+    } else {
+        const uint32_t sliceGlobalBegin = expertGlobalRowBegin + sliceBegin;
+        const uint32_t sliceGlobalEnd = expertGlobalRowBegin + sliceEnd;
+        uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, expertIdx, sliceGlobalBegin);
+        while (sourceRankIdx < common.worldSize) {
+            const uint32_t prefixIndex = expertIdx * common.worldSize + sourceRankIdx;
+            const uint32_t rankGlobalRowEnd = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefixIndex));
+            const uint32_t rankGlobalRowBegin =
+                prefixIndex == 0U ? 0U : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefixIndex - 1U));
+            if (rankGlobalRowBegin >= sliceGlobalEnd) break;
+            const uint32_t lo = sliceGlobalBegin > rankGlobalRowBegin ? sliceGlobalBegin : rankGlobalRowBegin;
+            const uint32_t hi = sliceGlobalEnd < rankGlobalRowEnd ? sliceGlobalEnd : rankGlobalRowEnd;
+            if (lo < hi) {
+                handleSpan(sourceRankIdx, lo - expertGlobalRowBegin, lo - rankGlobalRowBegin, hi - lo);
+            }
+            ++sourceRankIdx;
+        }
+    }
+}
+
 /*
  * Dispatch 唯一执行入口：搬运调用方给定的左闭右开专家 token 范围，并发布 GMM1 tile ready。
  * 调用方负责提前规划范围、推进 WAVE/专家位置以及在必要时恢复 prefix；本函数只做范围裁剪、AIV1 分工、
@@ -1011,6 +1100,34 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
     if (dispatchGlobalRowEnd <= dispatchGlobalRowBegin) {
         return false;
     }
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
+    if (sparseLanes > 0U && (params.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        MegaMoeUdmaPlan::SparseActive(blockJob.totalJobs, sparseLanes)) {
+        if (localOffset != 0U) return false;
+        uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
+        if (lastExpertExclusive > common.moeExpertPerRank) lastExpertExclusive = common.moeExpertPerRank;
+        for (uint32_t expertIdx = range.begin.expertIdx; expertIdx < lastExpertExclusive; ++expertIdx) {
+            const uint32_t expertGlobalRowBegin =
+                expertIdx == 0U
+                    ? 0U
+                    : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expertIdx * common.worldSize - 1U));
+            const uint32_t expertGlobalRowEnd =
+                static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expertIdx + 1U) * common.worldSize - 1U));
+            if (expertGlobalRowEnd <= dispatchGlobalRowBegin || expertGlobalRowBegin >= dispatchGlobalRowEnd) continue;
+            const uint32_t sliceBegin =
+                dispatchGlobalRowBegin > expertGlobalRowBegin ? dispatchGlobalRowBegin - expertGlobalRowBegin : 0U;
+            const uint32_t sliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
+                                          ? dispatchGlobalRowEnd - expertGlobalRowBegin
+                                          : expertGlobalRowEnd - expertGlobalRowBegin;
+            DispatchSparseExpertSlice<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch, PeerBalanced>(
+                context, common, blockJob, syncLayout, params, winRankAddr, scratch, expertIdx, expertGlobalRowBegin,
+                expertGlobalRowEnd, sliceBegin, sliceEnd, sparseLanes);
+        }
+        return false;
+    }
+#endif
 
     const uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
     const auto turn = MegaMoeTransport::GetDispatchTurn(blockJob.jobIndex, dispatchGlobalRowBegin,
@@ -1124,6 +1241,34 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
     if (dispatchGlobalRowEnd <= dispatchGlobalRowBegin) {
         return false;
     }
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
+    if (sparseLanes > 0U && (params.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        MegaMoeUdmaPlan::SparseActive(blockJob.totalJobs, sparseLanes)) {
+        if (localOffset != 0U) return false;
+        uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
+        if (lastExpertExclusive > common.moeExpertPerRank) lastExpertExclusive = common.moeExpertPerRank;
+        for (uint32_t expertIdx = range.begin.expertIdx; expertIdx < lastExpertExclusive; ++expertIdx) {
+            const uint32_t expertGlobalRowBegin =
+                expertIdx == 0U
+                    ? 0U
+                    : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expertIdx * common.worldSize - 1U));
+            const uint32_t expertGlobalRowEnd =
+                static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expertIdx + 1U) * common.worldSize - 1U));
+            if (expertGlobalRowEnd <= dispatchGlobalRowBegin || expertGlobalRowBegin >= dispatchGlobalRowEnd) continue;
+            const uint32_t sliceBegin =
+                dispatchGlobalRowBegin > expertGlobalRowBegin ? dispatchGlobalRowBegin - expertGlobalRowBegin : 0U;
+            const uint32_t sliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
+                                          ? dispatchGlobalRowEnd - expertGlobalRowBegin
+                                          : expertGlobalRowEnd - expertGlobalRowBegin;
+            DispatchSparseExpertSlice<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch, PeerBalanced>(
+                context, common, blockJob, syncLayout, params, winRankAddr, scratch, expertIdx, expertGlobalRowBegin,
+                expertGlobalRowEnd, sliceBegin, sliceEnd, sparseLanes);
+        }
+        return false;
+    }
+#endif
 
     uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
     // 对整个输入范围一次连续均分；按全局起点轮转首 owner，避免余数长期集中在低编号 AIV1。

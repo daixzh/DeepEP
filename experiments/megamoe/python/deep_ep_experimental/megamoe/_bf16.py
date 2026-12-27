@@ -71,7 +71,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
     if b._plan_key != key:
         native = require_native("BF16 MegaMoE")
         address = native.megamoe_workspace_address(b._runtime.native)
-        transport = (dict(udma_stages=b._udma_stages, udma_qps=b._udma_qps)
+        transport = (dict(udma_stages=getattr(b, "_launch_udma_stages", b._udma_stages), udma_qps=b._udma_qps)
                      if getattr(b, "_udma_stages", 0) else {})
         if b._runtime._bf16_context is not None:
             transport["context"] = b._runtime._bf16_context

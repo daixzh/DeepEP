@@ -195,6 +195,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                 "flexbal_dev requires fused registered MXFP8 weights, saved routed Gate/Up and BF16 shared Gate/Up");
 #endif
     tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
+    tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(tiling.udmaStages);
     if (save_dispatched_x && dispatch_bf16) {
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);

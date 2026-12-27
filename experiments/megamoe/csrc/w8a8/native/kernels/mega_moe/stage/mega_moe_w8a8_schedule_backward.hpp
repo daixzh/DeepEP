@@ -253,6 +253,31 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
             return uint32_t(I32(a.maps, uint64_t(base + index) * a.mapStride));
         });
     };
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+    if (sparseLanes > 0U &&
+        (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch : MegaMoeTransport::BackwardRedispatch)) &&
+        MegaMoeUdmaPlan::SparseActive(workers, sparseLanes)) {
+        const uint32_t qp = BackwardUdmaQueue();
+        for (uint32_t peer = 0U; peer < a.world; ++peer) {
+            const auto primary = span(peer);
+            const uint32_t n = primary.end - primary.begin;
+            if (!n) continue;
+            MegaMoeImpl::WorkRange sub{};
+            if (!MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, sparseLanes)) {
+                sub = MegaMoeImpl::GetBalancedTokenRange(n, worker, workers);
+            } else {
+                uint32_t lane = 0U;
+                if (MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, a.ranksPerNode, workers,
+                                                   sparseLanes, lane)) {
+                    sub = MegaMoeImpl::GetBalancedTokenRange(n, lane, sparseLanes);
+                }
+            }
+            if (sub.count) visit(peer, primary.begin + sub.start, primary.begin + sub.start + sub.count);
+        }
+        return;
+    }
+#endif
     for (uint32_t task = worker; task < a.world * parts; task += workers) {
         const uint32_t home = task / parts, member = task % parts;
         const auto primary = span(home);
@@ -374,7 +399,11 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                 transfer(row, first, band.count, remote);
             };
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
+            const uint32_t dySparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+            const bool dySparse = dySparseLanes > 0U &&
+                                  (a.udmaStages & MegaMoeTransport::BackwardDispatch) != 0U &&
+                                  MegaMoeUdmaPlan::SparseActive(workers, dySparseLanes);
+            if (!dySparse && a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
                 (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
                 MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
                 // Keep the physical QP and ready counter. DispatchDy splits
@@ -383,8 +412,11 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                     transferBand(row, first, count, 0U, 1U);
                 });
             } else
+#else
+            constexpr uint32_t dySparseLanes = 0U;
+            constexpr bool dySparse = false;
 #endif
-            if (a.world <= workers) {
+            if (dySparse || a.world <= workers) {
                 ForEachExpertPeerRange<true>(e, firstTask, workers,
                     [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
                     const uint32_t firstTile = first / plan.tileM, lastTile = (last - 1U) / plan.tileM;
@@ -400,7 +432,8 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                         const uint32_t row = tile * plan.tileM;
                         const uint32_t from = row > first ? row : first;
                         const uint32_t to = last - row < plan.tileM ? last : row + plan.tileM;
-                        transfer(row, from, to - from, source != a.rank);
+                        transfer(row, from, to - from,
+                                 MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dySparseLanes));
                     }
                 });
             } else {
@@ -414,8 +447,10 @@ __aicore__ inline void FusedTrain::DispatchTiles()
             precedingTiles += plan.tiles;
         } else {
             MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m);
+            const uint32_t dyLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
             ForEachExpertPeerRange(e, firstTask, workers, [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
-                DispatchDy(e, first, last - first, ping, source != a.rank);
+                DispatchDy(e, first, last - first, ping,
+                           MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dyLanes));
             });
             PublishFlag(DISPATCH_EXPERT_DONE, e, worker, 1);
         }
@@ -571,17 +606,23 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
         const uint32_t row = tile * 256U;
         const uint32_t rows = m - row < 256 ? m - row : 256;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        const uint32_t dxSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+        const bool dxSparse = dxSparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
+                              MegaMoeUdmaPlan::SparseActive(GetBlockNum(), dxSparseLanes);
         // The rotated tile order is identical across workers. Keep its canonical row/ready index.
-        const bool pairDx = (a.udmaStages & MegaMoeTransport::BackwardCombine) &&
+        const bool pairDx = !dxSparse && (a.udmaStages & MegaMoeTransport::BackwardCombine) &&
                             MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) && GetBlockNum() == 32U &&
                             rows == 256U && 16U < shm::UDMA_SQ_BASKBLK_CNT;
 #else
+        constexpr bool dxSparse = false;
         constexpr bool pairDx = false;
 #endif
         const uint32_t team = (sequence + expert + a.rank) & 1U;
-        const auto band = pairDx
-            ? MegaMoeImpl::GetBalancedTokenRange(rows, worker / 16U == team ? worker % 16U : 16U, 16U)
-            : MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum());
+        const auto band = dxSparse
+            ? MegaMoeImpl::WorkRange{0U, rows}
+            : (pairDx
+                ? MegaMoeImpl::GetBalancedTokenRange(rows, worker / 16U == team ? worker % 16U : 16U, 16U)
+                : MegaMoeImpl::GetBalancedTokenRange(rows, worker, GetBlockNum()));
         if (band.count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile));
             const int32_t columns = (a.hidden + 255) / 256;

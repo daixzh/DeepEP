@@ -220,7 +220,8 @@ static W8A8ForwardState PrepareW8A8Forward(
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
 #else
-    tiling.udmaStages = W8A8TrainingTransport(udma_stages);
+    tiling.udmaStages = static_cast<uint8_t>(W8A8TrainingTransport(udma_stages));
+    tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(udma_stages);
 #endif
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveGateUpBf16 = save_bf16;

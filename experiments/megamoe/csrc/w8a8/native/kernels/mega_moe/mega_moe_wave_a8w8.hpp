@@ -764,14 +764,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const bool useAsyncUrma = (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
                               ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
 #ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = params_.tilingData->udmaSparseLanes;
+    const bool sparseCombine =
+        sparseLanes > 0U && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) != 0U &&
+        MegaMoeUdmaPlan::SparseActive(blockNum_, sparseLanes);
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
     // Short peer runs on one node can make all owners post to the same peer
     // at once. Stagger only dense waves with at most two groups per peer on average.
-    const bool spread = useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
+    const bool spread = !sparseCombine && useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
                         MegaMoeTransport::UsePhasedDispatch(*params_.tilingData) &&
                         MegaMoeTransport::IsSmallLocalW8A8Group(commonConfig_.worldSize,
                                                               tokenDispatchConfig_.ranksPerNode) &&
                         mGroupsPerWave_ <= 2U * commonConfig_.worldSize;
+#else
+    constexpr bool sparseCombine = false;
 #endif
     auto flushUrmaCombine = [&]() __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -782,7 +788,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #endif
     };
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const bool pairY = useAsyncUrma && waveCombineScratch_.burst16;
+    const bool pairY = !sparseCombine && useAsyncUrma && waveCombineScratch_.burst16;
 #else
     constexpr bool pairY = false;
 #endif
@@ -840,7 +846,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 (team ? logical >= pending.begin.globalTokenIndex + 256U
                       : (rows - expertRow >= 512U && pending.end.globalTokenIndex - logical >= 512U));
             WorkRange owned;
-            if (paired) {
+            if (sparseCombine) {
+                owned = WorkRange{0U, count};
+            } else if (paired) {
                 // Rotate complete pairs by one 3:1 QP period. Ownership stays
                 // within each team and retries derive the same row interval.
                 constexpr uint32_t teamSize = 16U;
@@ -893,7 +901,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         }
         // Keep the union of dirty peers across the pair. Ring slots are
         // released only after quiet. Never leave the last odd wave pending.
-        if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
+        if (sparseCombine || !twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -928,7 +936,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Full waves repeatedly map each peer node to one slot in every QP quartet.
         // Permute logical bands only. All turns of this wave use the same owner mapping.
-        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        if (!params_.tilingData->udmaSparseLanes &&
+            params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {

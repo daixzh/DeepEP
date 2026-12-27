@@ -234,3 +234,32 @@ def test_legacy_shmem_without_port_weighted_qps(tmp_path_factory):
         "megamoe-uid", "megamoe-train-uid", "megamoe-arena-uid",
     ):
         subprocess.run([binary, mode], check=True, timeout=15)
+
+
+def test_megamoe_udma_plan(tmp_path_factory):
+    root = Path(__file__).resolve().parents[2]
+    compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not compiler or not (root / "csrc").is_dir():
+        pytest.skip("MegaMoE UDMA plan verification requires a C++17 compiler and source tree")
+    binary = tmp_path_factory.mktemp("megamoe-udma-plan") / ("plan_test.exe" if sys.platform == "win32" else "plan_test")
+    compile_res = subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-I" + str(root / "csrc"),
+            str(root / "tests/runtime/megamoe_udma_plan_test.cpp"),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert compile_res.returncode == 0, compile_res.stdout + compile_res.stderr
+    run_res = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert "OK world=128 totalQps=56 lanes=4" in run_res.stdout

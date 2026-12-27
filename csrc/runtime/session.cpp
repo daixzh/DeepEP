@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 
+#include "runtime/megamoe_udma_plan.hpp"
 #include "runtime/session.hpp"
 #include "runtime/instances.hpp"
 #include "runtime/instance_endpoint.hpp"
@@ -217,6 +218,10 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     weight_arena_ = options.weight_arena;
     const auto megamoe_udma_qps = options.megamoe_udma_qps;
     const bool udma_port_weighted_qps = options.udma_port_weighted_qps;
+    const auto megamoe_udma_sparse_lanes = options.megamoe_udma_sparse_lanes;
+    const auto megamoe_ranks_per_node = options.megamoe_ranks_per_node;
+    const auto megamoe_udma_token_qps = options.megamoe_udma_token_qps ? options.megamoe_udma_token_qps
+                                                                       : std::min<uint32_t>(megamoe_udma_qps, 32U);
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
     const bool megamoe_train = options.megamoe_train;
@@ -229,9 +234,20 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
     if (udma_port_weighted_qps && (!megamoe_train || !megamoe_udma_qps))
         throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
+    if (megamoe_udma_sparse_lanes && (!megamoe_train || !megamoe_udma_qps))
+        throw std::invalid_argument("Sparse MegaMoE QPs require a MegaMoE training Session with UDMA");
+    if (megamoe_udma_sparse_lanes != 0U && megamoe_udma_sparse_lanes != 1U &&
+        megamoe_udma_sparse_lanes != 2U && megamoe_udma_sparse_lanes != 4U)
+        throw std::invalid_argument("megamoe_udma_sparse_lanes must be 0, 1, 2, or 4");
 #ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
     if (udma_port_weighted_qps)
         throw std::runtime_error("MegaMoE training UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
+#endif
+#if !defined(ACLSHMEM_HAS_UDMA_ON_DEMAND_QP0) || !defined(ACLSHMEM_HAS_UDMA_SPARSE_PORT_WEIGHTED_QPS)
+    if (megamoe_udma_sparse_lanes)
+        throw std::runtime_error(
+            "MegaMoE sparse UDMA QPs require the updated SHMEM SDK (on-demand QP0 + sparse port-weighted QPs); "
+            "rebuild SHMEM with scripts/build_shmem.py --rebuild");
 #endif
     if (megamoe_udma_qps && !megamoe_train)
         throw std::invalid_argument("Training QPs require a MegaMoE training Session");
@@ -317,7 +333,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp
+           << ':' << megamoe_udma_qps << ':' << udma_port_weighted_qps << ':' << megamoe_udma_sparse_lanes
+           << ':' << megamoe_ranks_per_node;
     if (!shared_jetty_)
         for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
@@ -332,8 +350,24 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             if (udma_port_weighted_qps) attr.runtime_config.udma_port_weighted_qps = ACLSHMEM_CONFIG_ENABLED;
 #endif
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, megamoe_udma_qps), "aclshmemx_set_qp_num");
+            const bool megamoe_sparse =
+                megamoe_udma_sparse_lanes > 0U && dense != "1" &&
+                MegaMoeUdmaPlan::SparseActive(megamoe_udma_token_qps, megamoe_udma_sparse_lanes);
+            sparse_qp_enabled_ = megamoe_sparse;
+            if (megamoe_sparse) {
+                std::vector<uint64_t> masks(static_cast<size_t>(size), 0ULL);
+                for (int peer = 0; peer < size; ++peer) {
+                    masks[static_cast<size_t>(peer)] = MegaMoeUdmaPlan::FullPeerMask(
+                        static_cast<uint32_t>(rank), static_cast<uint32_t>(peer), static_cast<uint32_t>(size),
+                        megamoe_ranks_per_node, megamoe_udma_token_qps, megamoe_udma_qps, megamoe_udma_sparse_lanes);
+                }
+                check(aclshmemx_set_udma_peer_qp_masks(masks.data(), static_cast<uint32_t>(masks.size())),
+                      "aclshmemx_set_udma_peer_qp_masks");
+            }
         }
-        sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
+        if (udma) {
+            sparse_qp_enabled_ = !options.dedicated_peer_qp && dense != "1";
+        }
         if (udma && first) {
             // MegaMoE dedicated mode uses one independent QP per remote peer.
             const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;

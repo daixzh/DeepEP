@@ -361,6 +361,7 @@ private:
     {
         const auto qp = MegaMoeImpl::W8A8UdmaQueueForOwner(
             VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        if (MegaMoeTransport::SparseQpLanes(a.udmaStages) > 0U) return qp;
         return BackwardTokenQueue(qp, a.backwardTransportFlags);
     }
 #endif
@@ -1093,7 +1094,9 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
         auto sourceRow = [&](uint32_t row)
                              __aicore__ -> uint32_t { return records.GetValue((first + row) * a.mapStride + 1); };
 #ifdef DEEPEP_MEGAMOE_UDMA
-        if ((a.udmaStages & stage) && rank != a.rank) {
+        if ((a.udmaStages & stage) &&
+            MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, rank, a.world, a.ranksPerNode,
+                                            MegaMoeTransport::SparseQpLanes(a.udmaStages))) {
             RetireDxPutForPeer(rank);
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 16 * 64};
             MegaMoeUrma::GetIndexedRows<16, WaitForCompletion>(
@@ -1222,7 +1225,9 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
             MegaMoeTransport::W8A8GetSourceWorker(a, worker, workers, MegaMoeTransport::BackwardRedispatch);
         ForEachExpertPeerRange(expert, owner, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (wideRemote && !DispatchBf16() && source != a.rank &&
+            if (wideRemote && !DispatchBf16() &&
+                MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode,
+                                                MegaMoeTransport::SparseQpLanes(a.udmaStages)) &&
                 (a.udmaStages & MegaMoeTransport::BackwardRedispatch)) {
                 if constexpr (Prefetch) {
                     if (initial->pending) {

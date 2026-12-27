@@ -995,7 +995,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     targetX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
 
 #ifdef DEEPEP_MEGAMOE_UDMA
-    if (inputPeer != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
+    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
+    if (MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, inputPeer, worldSize_, params_.tilingData->dispatchRanksPerNode,
+                                        sparseLanes) &&
+        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
         auto* dst = waveX + uint64_t(localRow) * k_ * sizeof(bfloat16_t);
         auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, inputOffset);
         const auto qp = ForwardQueue();
@@ -1185,34 +1188,73 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
                  (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ && tiling.forwardSchedule == 1U &&
                  tiling.routeWeightBeforeGmm2 && (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
 #endif
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
+    const bool sparseDispatch = sparseLanes > 0U &&
+                                (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) != 0U &&
+                                MegaMoeUdmaPlan::SparseActive(blockNum_, sparseLanes);
+#else
+    constexpr uint32_t sparseLanes = 0U;
+    constexpr bool sparseDispatch = false;
+#endif
     auto cursor = range.begin;
     uint32_t groups = waveGroups_;
     WaveSlice slice{};
     while (Next(cursor, groups, expertPerRank_, maxOutputSize_, counts, slice)) {
         const uint64_t expertBase = slice.packed - slice.row;
-        uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
-        uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
-        if (firstPeers && slice.row == 0U && slice.rows <= 64U && slice.rows == counts(slice.expert)) {
-            const PeerCounts<UbPeerPrefix> peerCounts{{waveCumsum_}, expertPerRank_, slice.expert, slice.fullRows};
-            const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_, worldSize_,
-                                                  params_.tilingData->dispatchRanksPerNode, blockNum_);
-            begin = slice.packed + band.begin;
-            end = begin + band.rows;
-        }
-        if (begin < end) {
+        if (sparseDispatch) {
             MegaMoeTrainTimerPassiveScope dispatch(timer_, MegaMoeTrainTimer::AIV_DISPATCH, slice.expert,
-                                                   static_cast<uint32_t>(begin - expertBase), end - begin);
+                                                   slice.row, slice.rows);
             PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
                                                      worldSize_,    expertPerRank_,
                                                      rankId_,       params_.tilingData->dispatchRanksPerNode};
             layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
+            const uint32_t rpn = params_.tilingData->dispatchRanksPerNode;
+            const uint32_t qp = ForwardQueue();
             layout.ForEachSpan(
-                slice, begin, end, dispatchPeerLimits_, [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
-                    CopyWavePayload(t.sourceRank, layout.SourceRow(slice, t),
+                slice, slice.packed, slice.packed + slice.rows, dispatchPeerLimits_,
+                [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
+                    WorkRange sub{};
+                    if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, t.sourceRank, worldSize_, rpn, sparseLanes)) {
+                        sub = GetBalancedTokenRange(t.rowCount, blockIdx_, blockNum_);
+                    } else {
+                        uint32_t lane = 0U;
+                        if (MegaMoeUdmaPlan::TokenPeerLane(rankId_, t.sourceRank, qp, worldSize_, rpn, blockNum_,
+                                                           sparseLanes, lane)) {
+                            sub = GetBalancedTokenRange(t.rowCount, lane, sparseLanes);
+                        }
+                    }
+                    if (!sub.count) return;
+                    CopyWavePayload(t.sourceRank, layout.SourceRow(slice, t) + sub.start,
                                     SliceOutput(scratch_.Row(range.begin.wave, range.begin.packed, slice.packed)),
-                                    packed - slice.packed, packed,
-                                    params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) : 0, t.rowCount);
+                                    (packed - slice.packed) + sub.start, packed + sub.start,
+                                    params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) + sub.start : 0, sub.count);
                 });
+        } else {
+            uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;
+            uint64_t end = ownEnd < slice.packed + slice.rows ? ownEnd : slice.packed + slice.rows;
+            if (firstPeers && slice.row == 0U && slice.rows <= 64U && slice.rows == counts(slice.expert)) {
+                const PeerCounts<UbPeerPrefix> peerCounts{{waveCumsum_}, expertPerRank_, slice.expert, slice.fullRows};
+                const auto band = SelectFirstPeerBand(peerCounts, slice.expert, blockIdx_, rankId_, worldSize_,
+                                                      params_.tilingData->dispatchRanksPerNode, blockNum_);
+                begin = slice.packed + band.begin;
+                end = begin + band.rows;
+            }
+            if (begin < end) {
+                MegaMoeTrainTimerPassiveScope dispatch(timer_, MegaMoeTrainTimer::AIV_DISPATCH, slice.expert,
+                                                       static_cast<uint32_t>(begin - expertBase), end - begin);
+                PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {waveSourcePrefix_},
+                                                         worldSize_,    expertPerRank_,
+                                                         rankId_,       params_.tilingData->dispatchRanksPerNode};
+                layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
+                layout.ForEachSpan(
+                    slice, begin, end, dispatchPeerLimits_, [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
+                        CopyWavePayload(t.sourceRank, layout.SourceRow(slice, t),
+                                        SliceOutput(scratch_.Row(range.begin.wave, range.begin.packed, slice.packed)),
+                                        packed - slice.packed, packed,
+                                        params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) : 0, t.rowCount);
+                    });
+            }
         }
         // All workers retire each slice, including empty intersections.
         // Publish only after both X and p writes have completed.
@@ -1363,7 +1405,17 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
                                                                     ForwardCombinePendingPeers& pending)
 {
     SyncFunc<HardEvent::S_MTE2>();
-    const auto owned = GetBalancedTokenRange(slice.rows, blockIdx_, blockNum_);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
+    const bool sparseCombine = sparseLanes > 0U &&
+                               (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) != 0U &&
+                               MegaMoeUdmaPlan::SparseActive(blockNum_, sparseLanes);
+#else
+    constexpr uint32_t sparseLanes = 0U;
+    constexpr bool sparseCombine = false;
+#endif
+    const auto owned = sparseCombine ? WorkRange{0U, slice.rows}
+                                     : GetBalancedTokenRange(slice.rows, blockIdx_, blockNum_);
     const uint64_t begin = slice.packed + owned.start;
     const uint64_t end = begin + owned.count;
     MegaMoeTrainTimerPassiveScope combine(timer_, MegaMoeTrainTimer::AIV_COMBINE, slice.expert,
@@ -1377,19 +1429,37 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
                                              rankId_,       params_.tilingData->dispatchRanksPerNode};
     layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
     auto* sliceOutput = reinterpret_cast<__gm__ bfloat16_t*>(SliceOutput(scratchRow));
+    const uint32_t rpn = params_.tilingData->dispatchRanksPerNode;
     layout.ForEachSpan(
         slice, begin, end, combinePeerLimits_, [&](const PeerTransfer& t, uint64_t packedRow) __aicore__ {
-            const uint32_t source = t.sourceRank, rows = t.rowCount;
-            const uint64_t remoteRow = layout.SourceRow(slice, t);
+            const uint32_t source = t.sourceRank;
+            uint32_t subStart = 0U, rows = t.rowCount;
+            const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, source, worldSize_, rpn, sparseLanes);
+            if (sparseCombine) {
+                WorkRange sub{};
+                if (!useUdma) {
+                    sub = GetBalancedTokenRange(t.rowCount, blockIdx_, blockNum_);
+                } else {
+                    uint32_t lane = 0U;
+                    if (MegaMoeUdmaPlan::TokenPeerLane(rankId_, source, ForwardQueue(), worldSize_, rpn, blockNum_,
+                                                       sparseLanes, lane)) {
+                        sub = GetBalancedTokenRange(t.rowCount, lane, sparseLanes);
+                    }
+                }
+                if (!sub.count) return;
+                subStart = sub.start;
+                rows = sub.count;
+            }
+            const uint64_t remoteRow = layout.SourceRow(slice, t) + subStart;
             GlobalTensor<bfloat16_t> input, output;
-            input.SetGlobalBuffer(sliceOutput + (packedRow - slice.packed) * k_);
+            input.SetGlobalBuffer(sliceOutput + (packedRow + subStart - slice.packed) * k_);
             input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             const uint64_t returnOffset = params_.peermemInfo.ptrD - params_.peermemInfo.ptrBase;
 #ifdef DEEPEP_MEGAMOE_UDMA
-            if (source != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
+            if (useUdma && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
                 const auto rowBytes = k_ * sizeof(bfloat16_t);
                 auto* target = params_.peermemInfo.ptrD + remoteRow * rowBytes;
-                auto* payload = reinterpret_cast<GM_ADDR>(sliceOutput + (packedRow - slice.packed) * k_);
+                auto* payload = reinterpret_cast<GM_ADDR>(sliceOutput + (packedRow + subStart - slice.packed) * k_);
                 MegaMoeUrma::PutSpan<!Defer>(target, payload, rows * rowBytes, source, ForwardQueue());
                 if constexpr (Defer) pending.Mark<Wide>(source);
                 PollDownCompletion();
@@ -1501,7 +1571,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
 #ifdef DEEPEP_MEGAMOE_UDMA
             MegaMoeReplicaForward::AsyncGetService asyncWeights(
                 params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers,
-                waveFirst_.expert, params_.tilingData->replicaWeightOffset, timer_);
+                waveFirst_.expert, params_.tilingData->replicaWeightOffset, timer_,
+                worldSize_, params_.tilingData->dispatchRanksPerNode,
+                MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages));
 #endif
             const auto weightsPending = [&]() __aicore__ {
                 if (weightWorkers == 0U) return replicaCopies.Pending() || downWeights.Pending() || push.Pending();

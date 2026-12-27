@@ -37,7 +37,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     operands.CheckDispatch(device, e, h, k, world_, max_tokens_, window_bytes_, source_replay, recompute,
                            route_weights_from_maps ? 0 : r);
     const auto mapStride = maps.size(1);
-    const bool replicaPipeline = udma_stages == MegaMoeTransport::kW8A8Default && balance_map &&
+    const bool replicaPipeline = MegaMoeTransport::W8A8StageMask(udma_stages) == MegaMoeTransport::kW8A8Default && balance_map &&
                                  source_replay && !dispatch_bf16 && !recompute && !recompute_shared &&
                                  home_weights.size() == 4 && !shared.empty() &&
                                  n % 64 == 0 && h % 256 == 0 && f % 256 == 0;

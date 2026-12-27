@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include "runtime/megamoe_udma_plan.hpp"
 #include "mega_moe_bf16_wave_plan.hpp"
 #include "mega_moe_peer_slots.hpp"
 
@@ -470,9 +471,10 @@ class AsyncGetService {
 public:
     __aicore__ inline AsyncGetService(GM_ADDR address, uint32_t rank, uint32_t hidden, uint32_t ffn,
                                       uint32_t block, uint32_t blocks, uint32_t workers, uint32_t firstExpert,
-                                      uint32_t offset, MegaMoeTrainTimerDevice* timer)
-        : desc_(address), rank_(rank), block_(block), qp_(blocks + block), workers_(workers),
-          offset_(offset), timer_(timer),
+                                      uint32_t offset, MegaMoeTrainTimerDevice* timer,
+                                      uint32_t world = 0, uint32_t ranksPerNode = 0, uint32_t sparseLanes = 0)
+        : desc_(address), rank_(rank), block_(block), blocks_(blocks), qp_(blocks + block), workers_(workers),
+          offset_(offset), world_(world), ranksPerNode_(ranksPerNode), sparseLanes_(sparseLanes), timer_(timer),
           w1_(desc_.physical, firstExpert, block, workers, hidden, ffn, 0),
           w2_(desc_.physical, firstExpert, block, workers, hidden, ffn, 1)
     {}
@@ -501,6 +503,19 @@ public:
             return true;
         }
         peer_ = uint32_t(expert) / desc_.home;
+        activeUdma_ = MegaMoeUdmaPlan::UseUdmaForPeer(rank_, peer_, world_, ranksPerNode_, sparseLanes_);
+        activeLane_ = block_;
+        activeLanes_ = workers_;
+        if (sparseLanes_ > 0U && activeUdma_) {
+            uint32_t lane = 0U;
+            if (!MegaMoeUdmaPlan::WeightPeerLane(rank_, peer_, qp_, world_, ranksPerNode_,
+                                                 blocks_, blocks_ + workers_, sparseLanes_, lane)) {
+                cursor.AdvanceStripe();
+                return true;
+            }
+            activeLane_ = lane;
+            activeLanes_ = sparseLanes_;
+        }
         timerStage_ = cursor.matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         if (timer_ != nullptr && timer_->Enabled()) {
             timer_->SetSlice(slot, 0, 1);
@@ -529,13 +544,13 @@ private:
                               : (localWindow + desc_.baseOffset + desc_.weightOffset[cursor.matrix]);
         auto* src = symBase + expert * expertBytes;
         auto* dst = weights + uint64_t(cursor.Slot() - offset_) * expertBytes;
-        const auto part = SplitWeightGet(cursor.Width() * cursor.Depth() * elementBytes, block_, workers_);
+        const auto part = SplitWeightGet(cursor.Width() * cursor.Depth() * elementBytes, activeLane_, activeLanes_);
         for (uint32_t half = 0; half < (cursor.matrix ? 1U : 2U); ++half) {
             const uint64_t begin = half * plane + stripeOffset + part.offset;
             if (part.bytes == 0U) continue;
-            if (peer_ == rank_) {
-                GM_ADDR localSrc = (desc_.peerHomeWeights != nullptr)
-                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(src, static_cast<int>(rank_)))
+            if (!activeUdma_) {
+                GM_ADDR localSrc = (desc_.peerHomeWeights != nullptr || peer_ != rank_)
+                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(src, static_cast<int>(peer_)))
                                        : src;
                 AscendC::LocalTensor<uint8_t> scratch{AscendC::TPosition::VECIN,
                     static_cast<uint32_t>(CopyUbBase(cursor.hidden)), kCopyElements * elementBytes};
@@ -549,7 +564,7 @@ private:
     __aicore__ inline void PublishForwardReplicaGet(const CopyCursor& cursor)
     {
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-        for (uint32_t line = block_; line < desc_.workers; line += workers_)
+        for (uint32_t line = activeLane_; line < desc_.workers; line += activeLanes_)
             AscendC::WriteGmByPassDCache(desc_.Ready(cursor.matrix, cursor.Slot(), line),
                                           static_cast<int32_t>(cursor.stripe + 1));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -557,7 +572,7 @@ private:
 
     __aicore__ inline void retireReplica(CopyCursor& cursor)
     {
-        if (peer_ != rank_) aclshmemx_udma_qp_quiet(peer_, qp_);
+        if (activeUdma_) aclshmemx_udma_qp_quiet(peer_, qp_);
         PublishForwardReplicaGet(cursor);
         if (timer_ != nullptr && timerIndex_ >= 0) timer_->EndPassiveInterval(timerStage_, timerIndex_);
         timerIndex_ = -1;
@@ -566,7 +581,9 @@ private:
     }
 
     Descriptor desc_;
-    uint32_t rank_, block_, qp_, workers_, offset_, peer_ = 0;
+    uint32_t rank_, block_, blocks_, qp_, workers_, offset_, world_, ranksPerNode_, sparseLanes_, peer_ = 0;
+    uint32_t activeLane_ = 0, activeLanes_ = 1;
+    bool activeUdma_ = false;
     MegaMoeTrainTimerDevice* timer_;
     CopyCursor w1_, w2_;
     bool inFlight_ = false;

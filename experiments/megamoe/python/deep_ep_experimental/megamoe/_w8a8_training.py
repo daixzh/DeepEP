@@ -348,7 +348,7 @@ class TrainingOps:
             allocations,
             shared,
             owner.dispatch_bf16,
-            owner._udma_stages,
+            getattr(owner, "_launch_udma_stages", owner._udma_stages),
         )
         return state, q1, allocations
 
@@ -675,7 +675,7 @@ class TrainingOps:
                 ctx.source_replay,
                 token_pair,
                 ctx.dispatch_bf16,
-                owner._udma_stages,
+                getattr(owner, "_launch_udma_stages", owner._udma_stages),
                 ctx.legacy_weights,
                 fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
                 weight_grad_out=destinations[:2],

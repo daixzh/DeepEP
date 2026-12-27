@@ -760,36 +760,63 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                 // All dX source rows are immutable until this band retires.
                 // Queue distinct peers first, then drain only peers touched by this worker.
                 const auto& tiling = *params.tilingData;
-                const bool deferDx = MegaMoeImpl::K3Bf16Transport(tiling) ||
+                const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(tiling.udmaStages);
+                const bool sparseDx = sparseLanes > 0U && MegaMoeUdmaPlan::SparseActive(mm.blockNum, sparseLanes);
+                const bool deferDx = sparseDx || MegaMoeImpl::K3Bf16Transport(tiling) ||
                     MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, mm.blockNum);
                 MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
-                const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
+                const auto band = sparseDx ? MegaMoeImpl::WorkRange{0U, m}
+                                           : MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
                                                    band.start, band.count);
                 const uint32_t rank = params.tilingData->rankId, world = params.tilingData->epWorldSize;
                 const uint32_t experts = params.tilingData->expertPerRank;
+                const uint32_t rpn = params.tilingData->dispatchRanksPerNode;
                 const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                     reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
                 auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
                 const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
-                    mm.blockIdx, rank, world, params.tilingData->dispatchRanksPerNode, mm.blockNum);
+                    mm.blockIdx, rank, world, rpn, mm.blockNum);
                 const uint32_t rowBytes = n * sizeof(bfloat16_t);
                 MegaMoeBF16Impl::VisitCanonicalPeerRows(
                     prefix, world, experts, expertIdx, band.start, band.start + band.count,
                     [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
+                        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(rank, peer, world, rpn, sparseLanes);
+                        uint32_t subStart = 0U, subCount = count;
+                        if (sparseDx) {
+                            MegaMoeImpl::WorkRange sub{};
+                            if (!useUdma) {
+                                sub = MegaMoeImpl::GetBalancedTokenRange(count, mm.blockIdx, mm.blockNum);
+                            } else {
+                                uint32_t lane = 0U;
+                                if (MegaMoeUdmaPlan::TokenPeerLane(rank, peer, qp, world, rpn, mm.blockNum,
+                                                                   sparseLanes, lane)) {
+                                    sub = MegaMoeImpl::GetBalancedTokenRange(count, lane, sparseLanes);
+                                }
+                            }
+                            if (!sub.count) return;
+                            subStart = sub.start;
+                            subCount = sub.count;
+                        }
                         const uint64_t dstRow =
-                            uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;
-                        auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
-                        auto* src = dxBase + uint64_t(row) * rowBytes;
-                        if (peer != rank) {
+                            uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) +
+                            ordinal + subStart;
+                        auto* src = dxBase + uint64_t(row + subStart) * rowBytes;
+                        if (useUdma) {
+                            auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
                             if (deferDx) {
-                                MegaMoeUrma::PutSpan<false>(dst, src, count * rowBytes, peer, qp);
+                                MegaMoeUrma::PutSpan<false>(dst, src, subCount * rowBytes, peer, qp);
                                 dxPeers.Mark<true>(peer);
                             } else {
-                                MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                                MegaMoeUrma::PutSpan(dst, src, subCount * rowBytes, peer, qp);
                             }
                         } else {
-                            MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
+                            auto* baseD = (peer == rank)
+                                              ? params.peermemInfo.ptrD
+                                              : reinterpret_cast<GM_ADDR>(
+                                                    aclshmem_ptr(params.peermemInfo.ptrD, static_cast<int>(peer)));
+                            auto* dst = baseD + dstRow * rowBytes;
+                            MegaMoeImpl::CopyContiguous(dst, src, uint64_t(subCount) * rowBytes, 0, 1,
                                                         mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
                         }
                     });
