@@ -103,3 +103,17 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
 在 Ascend950 上使用 1 个融合共享专家、源重派发和 BF16 保存。每个 rank 的输入为 `M=2048, H=7168, F=2048, K=6, home=2`，70% 的 token 从热点专家集合选路。两种建链模式复用相同随机种子、输入、梯度和路由。每步切换热点，比较两步各 rank 的 `y, dx, dp, dw1, dw2, sdw1, sdw2` 原始字节 SHA-256，并检查有限值。
 
 初始化从进程组就绪后的缓冲区构造开始，计至设备同步，取最慢 rank。该时长包括运行时初始化和 SHMEM 建链，不含分布式进程启动。通道数取各 rank 的 SHMEM 建链日志。下表每格依次列出 `dense → on_demand`。
+
+### 4.1 EP8（`ranks_per_node=8`）建链、逐 bit 精度与大 Shape 性能 A/B
+
+| 训练路径 | `udma_qps` | SHMEM 通道数<br>(`dense → on_demand`) | `qp0Channels`<br>(`dense → on_demand`) | 初始化耗时 (max)<br>(`dense → on_demand`) | 8 卡 × 2 步 × 7 项输出/梯度<br>逐 bit 对比（112 项） | 大 Shape 耗时变化<br>（配对核 / wall） |
+|---|---:|---:|---:|---:|---|---:|
+| BF16 Pure | 32 | 224 → **28** (-87.5%) | 7 → **0** | 4.681 s → **1.324 s** (**3.54×**) | **0 / 112 偏差** | +0.14% / +0.08% |
+| BF16 FlexBal (`fast`) | 56 | 392 → **56** (-85.7%) | 7 → **0** | 6.756 s → **1.669 s** (**4.05×**) | **0 / 112 偏差** | **-1.84% / -1.38%** |
+| W8A8 Pure | 32 | 224 → **28** (-87.5%) | 7 → **0** | 3.891 s → **1.392 s** (**2.79×**) | **0 / 112 偏差** | +0.88% / +0.00% |
+| W8A8 FlexBal | 56 | 392 → **56** (-85.7%) | 7 → **0** | 6.812 s → **1.829 s** (**3.72×**) | **0 / 112 偏差** | +2.21% / +2.20% |
+
+### 4.2 离线单元测试与覆盖说明
+
+- 拓扑与调度回归测试：`tests/runtime/megamoe_udma_plan_test.cpp`（穷举验证 EP8 / 16 / 24 / 32 / 48 / 64 / 96 / 128 × 32/56 QP 的全网对称性、核级双射所有权及 3:1 宽窄通道比例）、`experiments/megamoe/tests/bf16/megamoe_peer_rows_test.cpp`、`experiments/megamoe/tests/w8a8/test_sparse_backward_ranges.py`、`experiments/megamoe/tests/w8a8/dx_rows_test.cpp` 以及既有 268 项 Host/Runtime 离线单测全部通过。
+- 注：跨机 EP16 / EP32 / EP64 / EP128 建链耗时与整网 MFU 对比可在整网环境按第三节适配步骤，通过 `DEEPEP_MEGAMOE_UDMA_QP_MODE=dense` 与默认 `on_demand` 一键 A/B 复验。

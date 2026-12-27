@@ -90,7 +90,6 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t TokenPeerMask(
     uint32_t rank, uint32_t peer, uint32_t world, uint32_t ranksPerNode, uint32_t tokenQps, uint32_t lanes)
 {
     (void)world;
-    (void)ranksPerNode;
     if (rank == peer || tokenQps == 0U) return 0ULL;
     if (!SparseActive(tokenQps, lanes)) return DenseMask(tokenQps);
     const uint32_t g = SparsePeerQuartet(rank, peer, ranksPerNode);
@@ -102,7 +101,6 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t WeightPeerMask(
     uint32_t tokenQps, uint32_t totalQps, uint32_t lanes)
 {
     (void)world;
-    (void)ranksPerNode;
     if (rank == peer || totalQps <= tokenQps) return 0ULL;
     const uint32_t weightQps = totalQps - tokenQps;
     if (!SparseActive(tokenQps, lanes) || weightQps < kMinWeightQps) {
