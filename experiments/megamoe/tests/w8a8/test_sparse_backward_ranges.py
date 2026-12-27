@@ -1,0 +1,147 @@
+"""Exercise the W8A8 peer iterator and its unsaved dY caller without a device."""
+
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from experiments.megamoe.tests.w8a8._compile import compile_harness
+
+
+CSRC = Path(__file__).resolve().parents[2] / "csrc"
+
+
+@pytest.mark.parametrize("variant", ["native", "flexbal"])
+def test_replay_continuation_skips_all_synchronous_peers(variant):
+    root = CSRC / "w8a8" / variant / "kernels/mega_moe"
+    replay = (root / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
+    start = replay.index("FusedTrain::ReplaySourceRows(")
+    # A second remote span can require a continuation after all same-node
+    # spans (including non-self peers) have already published their counts.
+    remote = replay.index("initial->more = true;", start)
+    guard = replay.index("if (!Prefetch && initial) return;", remote)
+    copy = replay.index("copyBatch(base + row,", remote)
+    publish = replay.index("PublishReplayRows(expert, first, end - first)", remote)
+    assert guard < copy < publish
+
+
+@pytest.mark.parametrize("variant", ["native", "flexbal"])
+def test_sparse_backward_stage_ownership(tmp_path, variant):
+    root = CSRC / "w8a8" / variant / "kernels/mega_moe"
+    schedule = (root / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    start = schedule.index("template <bool Dy, class Visit>")
+    end = schedule.index("\n}", start) + 2
+    (tmp_path / "iterator.inc").write_text(schedule[start:end], encoding="utf-8")
+    start = schedule.index("const uint32_t dyLanes =", end)
+    end = schedule.index("PublishFlag(DISPATCH_EXPERT_DONE", start)
+    (tmp_path / "unsaved.inc").write_text(schedule[start:end], encoding="utf-8")
+    if variant == "native":
+        raw = schedule[:schedule.index("QuantizeRawRows(worker, GetBlockNum());")]
+    else:
+        raw = (root / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
+        raw = raw[:raw.index("if (!a.replayRows ||", raw.index("FusedTrain::PrepareRawRows("))]
+    raw = raw[raw.rindex("if (a.replaySourceX) {"):]
+    if variant == "flexbal":
+        # Only whole-rank copies may fall through to the separate quantization loop.
+        raw += "\nassert(replayed.size() == 1 && replayed[0] == UINT32_MAX);\n"
+    (tmp_path / "raw_replay.inc").write_text(raw, encoding="utf-8")
+    send = (root / "stage/mega_moe_w8a8_send_backward.hpp").read_text(encoding="utf-8")
+    start = send.index("const uint32_t sparseLanes =", send.index("FusedTrain::SendDxRows("))
+    start = send.rindex("#ifdef DEEPEP_MEGAMOE_UDMA", 0, start)
+    end = send.index("const uint32_t gFirst =", start)
+    (tmp_path / "dx_ranges.inc").write_text(send[start:end], encoding="utf-8")
+    source = r'''
+#include <cassert>
+#include <vector>
+#if defined(_MSC_VER) && !defined(__clang__)
+#define __attribute__(x)
+#endif
+#define __aicore__
+#define DEEPEP_MEGAMOE_UDMA 1
+#include "csrc/kernels/common/mega_moe_wave_math.hpp"
+#include "mega_moe_transport.hpp"
+#include "w8a8/common/kernels/mega_moe/common/mega_moe_udma_qp.hpp"
+#include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
+
+using namespace MegaMoeTransport;
+using U = uint32_t;
+namespace MegaMoeTrainTimer { constexpr U AIV_BW_REDISPATCH_X = 0; }
+struct MegaMoeTrainTimerFixedScope { MegaMoeTrainTimerFixedScope(void*, U) {} };
+struct FusedTrain {
+    struct { U world, udmaStages, rank = 0, ranksPerNode = 8, maps = 0, mapStride = 1, saveMode = 0,
+               experts = 3, replaySourceX = 1; } a;
+    U worker = 0;
+    static constexpr U workers = 32, perPeer = 65;
+    std::vector<U> count, replayed;
+    U GetBlockNum() const { return workers; }
+    bool HasSavedGateUp(U) const { return false; }
+    U Begin(U) const { return 0; }
+    U Rows(U e) const { return e == 1 ? 0 : a.world * perPeer; }
+    U I32(U, uint64_t row) const { return row / perPeer; }
+    U BackwardUdmaQueue() const { return MegaMoeImpl::W8A8UdmaQueueForOwner(worker, a.rank, a.world, 8, workers); }
+    template<bool Dy = false, class Visit> void ForEachExpertPeerRange(U, U, U, const Visit&) const;
+    void DispatchDy(U, U first, U n, U&, bool remote) {
+        const U p = first / perPeer, lanes = SparseQpLanes(a.udmaStages);
+        if (lanes && (a.udmaStages & BackwardDispatch)) {
+            if (remote) {
+                auto mask = MegaMoeUdmaPlan::TokenPeerMask(a.rank, p, a.world, 8, workers, lanes);
+                assert(mask & (1ULL << BackwardUdmaQueue()));
+            }
+        } else {
+            const U parts = workers / a.world, share = (perPeer + parts - 1) / parts;
+            assert(worker == p * parts + (first % perPeer) / share);
+            assert(first % perPeer == (worker % parts) * share);
+        }
+        for (U i = first; i < first + n; ++i) assert(++count.at(i) == 1);
+    }
+    void ReplaySourceRows(U w, U size, U e, bool wide = false) {
+        assert(w == worker && size == workers && wide == (e != UINT32_MAX));
+        replayed.push_back(e);
+    }
+    void replay() {
+        void* timer_ = nullptr;
+#include "raw_replay.inc"
+    }
+    void checkDx(U chunkRows, U group) {
+        count.assign(chunkRows, 0);
+        auto rec = [&](U row, U) { assert(row < chunkRows); return row / group; };
+        const bool sparse = SparseQpLanes(a.udmaStages) && (a.udmaStages & BackwardCombine);
+        for (worker = 0; worker < (sparse ? workers : 1U); ++worker) {
+#include "dx_ranges.inc"
+                assert(end == chunkRows || rec(end, 0) != target);
+                for (U i = first + subStart; i < first + subStart + span; ++i) {
+                    assert(rec(i, 0) == target && ++count.at(i) == 1);
+                }
+                first = end;
+            }
+        }
+        for (U n : count) assert(n == 1);
+    }
+    void run() {
+        count.resize(Rows(0));
+        for (; worker < workers; ++worker) {
+            U e = 0, ping = 0, firstTask = W8A8GetSourceWorker(a, worker, workers, BackwardDispatch);
+#include "unsaved.inc"
+            replayed.clear();
+            replay();
+            const bool sparse = SparseQpLanes(a.udmaStages) && (a.udmaStages & BackwardRedispatch);
+            assert(replayed == (sparse ? std::vector<U>{0, 2} : std::vector<U>{UINT32_MAX}));
+        }
+        for (U n : count) assert(n == 1);
+        a.udmaStages |= BackwardCombine;
+        for (U n : {1U, 65U, 127U, 128U, 255U, 256U})
+            for (U group : {1U, 7U, 32U, 65U, 127U, 256U})
+                if ((n - 1U) / group < a.world) checkDx(n, group);
+    }
+};
+#include "iterator.inc"
+int main() {
+    for (U ep : {8U, 16U, 32U})
+        for (U lanes : {0U, 4U})
+            for (U stages : {0U, 4U, 8U, 12U})
+                FusedTrain{{ep, WithSparseQpLanes(stages, lanes)}}.run();
+}
+'''
+    includes = [root / "common", CSRC / "kernels/mega_moe/common", CSRC, CSRC.parents[2] / "csrc"]
+    exe = compile_harness(tmp_path, "sparse_dy", source, includes)
+    subprocess.run([str(exe)], check=True, timeout=15)

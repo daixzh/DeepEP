@@ -40,8 +40,9 @@ def test_replica_dy_dispatch(tmp_path, w8a8_includes, product):
     """Run the actual W2/dY scheduler with host event and publication checks."""
     stage = FLEX / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
     source = stage.read_text(encoding="utf-8")
-    start = source.index("__aicore__ inline uint32_t FusedTrain::DispatchTiles(")
-    end = source.index("\n}", start) + 2
+    start = source.index("template <bool Dy, class Visit>")
+    dispatch = source.index("__aicore__ inline uint32_t FusedTrain::DispatchTiles(", start)
+    end = source.index("\n}", dispatch) + 2
     (tmp_path / "dispatch_tiles.inc").write_text(source[start:end], encoding="utf-8")
     start = source.rindex("const uint32_t home =", 0, source.index("const bool interleaveW2 ="))
     # Bound both slices by W2/dY operations, independent of surrounding replay and AIV0 work.

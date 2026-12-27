@@ -21,7 +21,7 @@ def w8a8_includes(tmp_path_factory):
         'include("${MEGAMOE}/cmake/W8A8.cmake")\n'
         'foreach(variant IN ITEMS native flexbal)\n'
         '    megamoe_w8a8_include_dirs("${variant}" dirs)\n'
-        '    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${variant}.txt" "${dirs}")\n'
+        '    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${variant}.txt" "${dirs};${MEGAMOE}/../../csrc")\n'
         'endforeach()\n',
         encoding="utf-8",
     )

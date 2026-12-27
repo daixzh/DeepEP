@@ -44,7 +44,7 @@ constexpr uint32_t kFlexGmm2Lag2 = 1U << 26;
 constexpr uint32_t kFlexRouteSplit = 1U << 27;
 constexpr uint32_t kFlexBurst8 = 1U << 28;
 constexpr uint32_t kFlexSharedEarly = 1U << 29;
-// Bits [30..31] encode the MegaMoE sparse peer-QP mode (0=dense, 1=sparse4, 2=sparse2, 3=sparse1).
+// Bits [30..31] encode the MegaMoE sparse peer-QP mode (0=dense, 1=on_demand/sparse4).
 constexpr uint32_t kSparseQpShift = 30U;
 constexpr uint32_t kSparseQpMask = 3U << kSparseQpShift;
 
@@ -63,8 +63,7 @@ __aicore__
 #endif
 constexpr uint32_t SparseQpLanes(uint32_t stages)
 {
-    const uint32_t mode = SparseQpMode(stages);
-    return mode == 1U ? 4U : (mode == 2U ? 2U : (mode == 3U ? 1U : 0U));
+    return SparseQpMode(stages) == 1U ? 4U : 0U;
 }
 
 inline __attribute__((always_inline))
@@ -73,7 +72,7 @@ __aicore__
 #endif
 constexpr uint32_t WithSparseQpLanes(uint32_t stages, uint32_t lanes)
 {
-    const uint32_t mode = lanes == 4U ? 1U : (lanes == 2U ? 2U : (lanes == 1U ? 3U : 0U));
+    const uint32_t mode = lanes == 4U ? 1U : 0U;
     return (stages & ~kSparseQpMask) | (mode << kSparseQpShift);
 }
 

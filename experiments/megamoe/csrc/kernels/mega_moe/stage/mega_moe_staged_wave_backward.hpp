@@ -197,10 +197,10 @@ struct StagedBackwardWavePlan {
         return (firstTile + VisitOrdinal(row / tileM)) / groups;
     }
 
-    // Exact AIV0 arrival count published to RowSliceReady word 0 for canonical strip `row`.
+    // Sparse owners count completed rows. Dense owners count nonempty workers.
     MEGAMOE_BWD_WAVE_HD inline uint32_t ArrivalsForRow(uint32_t row) const
     {
-        if (allOwners) return cores;
+        if (allOwners) return rows - row < tileM ? rows - row : tileM;
         const uint32_t ordinal = VisitOrdinal(row / tileM);
         const uint32_t wave = (firstTile + ordinal) / groups;
         const uint32_t begin = wave * groups > firstTile ? wave * groups - firstTile : 0U;
@@ -293,7 +293,7 @@ struct StagedBackwardWavePlan {
                 const uint32_t row = ((pivot + TileOffset(begin + slot)) % tiles) * tileM;
                 const uint32_t extent = rows - row < tileM ? rows - row : tileM;
                 const uint32_t dmaOwners = dmaBase + (slot < dmaExtra);
-                const uint32_t arrivals = allOwners ? cores : (extent < dmaOwners ? extent : dmaOwners);
+                const uint32_t arrivals = allOwners ? extent : (extent < dmaOwners ? extent : dmaOwners);
                 visit(row, extent, firstCol, arrivals);
                 do {
                     task += cores;
@@ -342,7 +342,7 @@ struct StagedBackwardWavePlan {
                         hasNext = true;
                     }
                 }
-                const uint32_t arrivals = allOwners ? cores : (extent < dmaOwners ? extent : dmaOwners);
+                const uint32_t arrivals = allOwners ? extent : (extent < dmaOwners ? extent : dmaOwners);
                 visit(row, extent, firstCol, arrivals, hasNext, nextRow, nextCol);
                 task = nextTask;
             }

@@ -93,7 +93,19 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
         for (uint32_t first = 0U; first < chunkRows;) {
             const uint32_t target = rec(first, 0U);
             uint32_t end = first + 1U;
-            while (end < chunkRows && rec(end, 0U) == target) ++end;
+            // Sparse workers see the entire tile. Source ranks are grouped
+            // within an expert, just as for the X and dY peer spans.
+            if (sparseDx) {
+                uint32_t limit = chunkRows;
+                if (rec(chunkRows - 1U, 0U) == target) end = limit;
+                while (end < limit) {
+                    const uint32_t mid = (end + limit) / 2U;
+                    if (rec(mid, 0U) == target) end = mid + 1U;
+                    else limit = mid;
+                }
+            } else {
+                while (end < chunkRows && rec(end, 0U) == target) ++end;
+            }
             const uint32_t runLen = end - first;
             const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, target, a.world, a.ranksPerNode, sparseLanes);
             uint32_t subStart = 0U, span = runLen;

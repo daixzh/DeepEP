@@ -2,22 +2,19 @@
 #include <cassert>
 #include <cstdint>
 #include <iostream>
-#include <vector>
 
 #include "runtime/megamoe_udma_plan.hpp"
+#include "../../experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 
 namespace {
 
-constexpr uint32_t InterleavedUdmaQueue(uint32_t owner, uint32_t rank)
-{
-    return (owner & ~3U) | ((owner + 3U - rank % 4U) % 4U);
-}
-
-constexpr uint32_t QueueForOwner(uint32_t owner, uint32_t rank, uint32_t world, uint32_t rpn)
-{
-    if (rpn != 8U || world < 16U || world % rpn != 0U) return owner;
-    return InterleavedUdmaQueue(owner, rank);
-}
+static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(0U) == 0U);
+static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(1U) == 4U);
+static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(2U) == 0U);
+static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(3U) == 0U);
+static_assert(!MegaMoeUdmaPlan::SparseActive(32U, 1U));
+static_assert(!MegaMoeUdmaPlan::SparseActive(32U, 2U));
+static_assert(!MegaMoeUdmaPlan::SparseActive(36U, 4U));
 
 uint32_t PopCount(uint64_t x)
 {
@@ -29,85 +26,82 @@ uint32_t PopCount(uint64_t x)
     return c;
 }
 
-void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps, uint32_t lanes)
+void VerifyQuartet(uint64_t mask)
 {
-    constexpr uint32_t tokenQps = 32U;
-    uint32_t channelsRank0 = 0U;
-    uint32_t wideRank0 = 0U;
-    uint32_t narrowRank0 = 0U;
+    // A complete aligned quartet contains three wide QPs and one narrow QP.
+    const uint64_t narrow = mask & 0x8888888888888888ULL;
+    assert(PopCount(narrow) == 1U);
+    assert(mask == (narrow >> 3U) * 15U);
+}
+
+void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps)
+{
+    using namespace MegaMoeUdmaPlan;
+    constexpr uint32_t tokenQps = 32U, lanes = 4U;
+    const bool multiNode = rpn && world > rpn && world % rpn == 0U;
+    const uint32_t anchors = 0U;
+    const uint32_t remote = world - 1U - anchors;
+    const bool weights = totalQps > tokenQps;
+    const uint32_t channels = remote * (weights ? 8U : 4U);
     for (uint32_t r = 0; r < world; ++r) {
         uint32_t rankChannels = 0U;
+        uint64_t nodeTokens = 0ULL;
         for (uint32_t p = 0; p < world; ++p) {
-            const uint64_t m_rp = MegaMoeUdmaPlan::FullPeerMask(r, p, world, rpn, tokenQps, totalQps, lanes);
-            const uint64_t m_pr = MegaMoeUdmaPlan::FullPeerMask(p, r, world, rpn, tokenQps, totalQps, lanes);
+            const uint64_t dense = FullPeerMask(r, p, world, rpn, tokenQps, totalQps, 0U);
+            assert(dense == (r == p ? 0ULL : (1ULL << totalQps) - 1ULL));
+            assert(UseUdmaForPeer(r, p, world, rpn, 0U) == (r != p));
+            const uint64_t m_rp = FullPeerMask(r, p, world, rpn, tokenQps, totalQps, lanes);
+            const uint64_t m_pr = FullPeerMask(p, r, world, rpn, tokenQps, totalQps, lanes);
             assert(m_rp == m_pr);
-            if (r == p) {
-                assert(m_rp == 0ULL);
-                continue;
-            }
-            assert(m_rp != 0ULL);
-            assert(totalQps == 64U || (m_rp >> totalQps) == 0ULL);
+            assert((m_rp & ~dense) == 0ULL);
             rankChannels += PopCount(m_rp);
 
-            // Check bijective lane partition on token QPs across all 32 owners.
-            const bool udmaPeer = MegaMoeUdmaPlan::UseUdmaForPeer(r, p, world, rpn, lanes);
-            if (udmaPeer && lanes > 0U) {
-                uint32_t seenLanes = 0U;
-                uint32_t hitCount = 0U;
-                for (uint32_t owner = 0; owner < tokenQps; ++owner) {
-                    const uint32_t qp = QueueForOwner(owner, r, world, rpn);
-                    uint32_t lane = 99U;
-                    if (MegaMoeUdmaPlan::TokenPeerLane(r, p, qp, world, rpn, tokenQps, lanes, lane)) {
-                        assert(lane < lanes);
-                        assert(((m_rp >> qp) & 1ULL) != 0ULL);
-                        assert(((seenLanes >> lane) & 1U) == 0U);
-                        seenLanes |= (1U << lane);
-                        ++hitCount;
-                    }
-                }
-                assert(hitCount == lanes);
-                assert(seenLanes == ((1U << lanes) - 1U));
-
-                // Check bijective lane partition on weight QPs when present.
-                if (totalQps > tokenQps) {
-                    uint32_t seenW = 0U;
-                    uint32_t hitW = 0U;
-                    for (uint32_t w = 0; w < totalQps - tokenQps; ++w) {
-                        const uint32_t qp = tokenQps + w;
-                        uint32_t lane = 99U;
-                        if (MegaMoeUdmaPlan::WeightPeerLane(r, p, qp, world, rpn, tokenQps, totalQps, lanes, lane)) {
-                            assert(lane < lanes);
-                            assert(((m_rp >> qp) & 1ULL) != 0ULL);
-                            assert(((seenW >> lane) & 1U) == 0U);
-                            seenW |= (1U << lane);
-                            ++hitW;
-                        }
-                    }
-                    assert(hitW == lanes);
-                    assert(seenW == ((1U << lanes) - 1U));
-                }
+            const bool intra = multiNode && r / rpn == p / rpn;
+            const bool udmaPeer = r != p;
+            assert(UseUdmaForPeer(r, p, world, rpn, lanes) == udmaPeer);
+            const uint64_t tokens = TokenPeerMask(r, p, world, rpn, tokenQps, lanes);
+            const uint64_t replicas = WeightPeerMask(r, p, world, rpn, tokenQps, totalQps, lanes);
+            assert((tokens >> tokenQps) == 0ULL && (replicas & 0xffffffffULL) == 0ULL);
+            assert(m_rp == (tokens | replicas));
+            if (udmaPeer) {
+                VerifyQuartet(tokens);
+                if (weights) VerifyQuartet(replicas);
+            } else {
+                // Every sparse peer owns a complete quartet, including same-node peers.
+                assert(PopCount(tokens) == (r == p ? 0U : 1U));
+                assert(replicas == 0ULL);
             }
 
-            if (r == 0U && udmaPeer) {
-                const uint64_t tm = MegaMoeUdmaPlan::TokenPeerMask(r, p, world, rpn, tokenQps, lanes);
-                for (uint32_t q = 0; q < tokenQps; ++q) {
-                    if ((tm >> q) & 1ULL) {
-                        if ((q & 3U) == 3U) ++narrowRank0;
-                        else ++wideRank0;
-                    }
+            if (rpn == 8U && multiNode && !intra) {
+                assert((nodeTokens & tokens) == 0ULL);
+                nodeTokens |= tokens;
+                if (p % rpn == rpn - 1U) {
+                    assert(nodeTokens == 0xffffffffULL);
+                    nodeTokens = 0ULL;
                 }
             }
+            uint32_t tokenLanes = 0U, weightLanes = 0U;
+            for (uint32_t owner = 0; owner < totalQps; ++owner) {
+                const bool token = owner < tokenQps;
+                const uint32_t qp = token ? MegaMoeImpl::TrainingUdmaQueueForOwner(owner, r, world, rpn, tokenQps)
+                                          : owner;
+                assert(qp < (token ? tokenQps : totalQps));
+                uint32_t lane = 99U;
+                const bool selected = token ? TokenPeerLane(r, p, qp, world, rpn, tokenQps, lanes, lane)
+                                            : WeightPeerLane(r, p, qp, world, rpn, tokenQps, totalQps, lanes, lane);
+                assert(selected == (udmaPeer && ((m_rp >> qp) & 1ULL)));
+                if (!selected) continue;
+                uint32_t& seen = token ? tokenLanes : weightLanes;
+                assert(lane < lanes && (seen & (1U << lane)) == 0U);
+                seen |= 1U << lane;
+            }
+            assert(tokenLanes == (udmaPeer ? 15U : 0U));
+            assert(weightLanes == (udmaPeer && weights ? 15U : 0U));
         }
-        if (r == 0U) channelsRank0 = rankChannels;
-    }
-
-    // For every multi-node world size with ranksPerNode == 8, cross-node token QPs
-    // must keep an exact 3:1 wide:narrow ratio.
-    if (lanes > 0U && rpn == 8U && world > 8U && (world % 8U) == 0U) {
-        assert(wideRank0 == 3U * narrowRank0);
+        assert(rankChannels == channels);
     }
     std::cout << "OK world=" << world << " totalQps=" << totalQps << " lanes=" << lanes
-              << " ch/rank=" << channelsRank0 << " cross_token_W:N=" << wideRank0 << ":" << narrowRank0 << "\n";
+              << " ch/rank=" << channels << "\n";
 }
 
 }  // namespace
@@ -116,13 +110,13 @@ int main()
 {
     for (uint32_t world : {8U, 16U, 24U, 32U, 48U, 64U, 96U, 128U}) {
         for (uint32_t totalQps : {32U, 56U}) {
-            for (uint32_t lanes : {4U, 2U, 1U}) {
-                VerifyWorld(world, 8U, totalQps, lanes);
-            }
+            VerifyWorld(world, 8U, totalQps);
         }
     }
-    // Non-8 ranksPerNode fallback check
-    VerifyWorld(4U, 4U, 32U, 4U);
-    VerifyWorld(16U, 4U, 56U, 2U);
+    for (uint32_t totalQps : {32U, 56U}) {
+        VerifyWorld(4U, 4U, totalQps);
+        VerifyWorld(16U, 4U, totalQps);
+        VerifyWorld(32U, 0U, totalQps);
+    }
     return 0;
 }

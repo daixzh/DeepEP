@@ -990,7 +990,9 @@ __aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker,
 }
 #endif
 
-// Sparse UDMA dispatch preserving exact canonical or PeerBalanced destination rows.
+// Sparse UDMA dispatch preserving exact canonical or PeerBalanced destination rows,
+// batching all peer spans per turn into a single flush/drain/publish and keeping
+// intra-quartet lane rotation from blockJob.jobIndex.
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced>
 __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
@@ -998,15 +1000,45 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
                                                  const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
                                                  GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
                                                  uint32_t expertIdx, uint32_t expertGlobalRowBegin,
-                                                 uint32_t expertGlobalRowEnd, uint32_t sliceBegin, uint32_t sliceEnd,
+                                                 uint32_t expertGlobalRowEnd, uint32_t waveSliceBegin,
+                                                 uint32_t waveSliceEnd, uint32_t turnSliceBegin, uint32_t turnSliceEnd,
                                                  uint32_t sparseLanes)
 {
     const uint32_t owner = GetBlockIdx() / GetTaskRation();
     const uint32_t workers = blockJob.totalJobs;
     const uint32_t qp = ForwardUdmaQueueForOwner(params, owner);
     const uint32_t rpn = context.ranksPerNode;
+    const uint32_t lanePhase = ((blockJob.jobIndex & 3U) + 4U - (owner & 3U)) & 3U;
     DispatchRouteBatch batch{};
     DispatchCopyProgress progress{};
+
+    constexpr uint32_t kTileWindow = 32U;
+    uint32_t tileCounts[kTileWindow] = {};
+    uint32_t tileBase = turnSliceBegin / PipelineTileM;
+    bool hasPending = false;
+
+    auto flushAndPublish = [&]() __aicore__ {
+        if (!hasPending) return;
+        FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr,
+                                                                                     scratch, batch, progress);
+        DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
+                                                                                      progress);
+        progress = DispatchCopyProgress{};
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID5>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        __gm__ int32_t* gmm1TileReadyCount =
+            reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagDispatchToGmm1Ptr) +
+            static_cast<uint64_t>(expertIdx) * syncLayout.dispatchFlagSlotCountPerExpert;
+        for (uint32_t t = 0U; t < kTileWindow; ++t) {
+            if (tileCounts[t] != 0U) {
+                AscendC::AtomicAdd(gmm1TileReadyCount + static_cast<int64_t>(tileBase + t) * INT_CACHELINE,
+                                   static_cast<int32_t>(tileCounts[t]));
+                tileCounts[t] = 0U;
+            }
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        hasPending = false;
+    };
 
     auto handleSpan = [&](uint32_t sourceRank, uint32_t dstRow, uint32_t ordinalBegin, uint32_t rowCount) __aicore__ {
         if (!rowCount) return;
@@ -1017,22 +1049,30 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
             uint32_t lane = 0U;
             if (MegaMoeUdmaPlan::TokenPeerLane(common.rankId, sourceRank, qp, common.worldSize, rpn, workers,
                                                sparseLanes, lane)) {
-                sub = GetBalancedTokenRange(rowCount, lane, sparseLanes);
+                sub = GetBalancedTokenRange(rowCount, (lane + lanePhase) & 3U, sparseLanes);
             }
         }
         if (!sub.count) return;
-        const uint32_t outRow = dstRow + sub.start;
+        const uint32_t outBegin = dstRow + sub.start;
+        const uint32_t outEnd = outBegin + sub.count;
+        const uint32_t firstTile = outBegin / PipelineTileM;
+        const uint32_t lastTile = (outEnd - 1U) / PipelineTileM;
+        if (firstTile < tileBase || lastTile >= tileBase + kTileWindow) {
+            flushAndPublish();
+            tileBase = firstTile;
+        }
         DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, common, params, winRankAddr, scratch, expertIdx, static_cast<int32_t>(expertGlobalRowBegin),
-            sourceRank, static_cast<int32_t>(outRow), static_cast<int32_t>(ordinalBegin + sub.start),
+            sourceRank, static_cast<int32_t>(outBegin), static_cast<int32_t>(ordinalBegin + sub.start),
             static_cast<int32_t>(ordinalBegin + sub.start + sub.count), batch, progress);
-        FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr,
-                                                                                     scratch, batch, progress);
-        DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
-                                                                                      progress);
-        progress = DispatchCopyProgress{};
-        PublishGmm1TileReady(syncLayout, params, expertIdx, static_cast<int32_t>(PipelineTileM),
-                             static_cast<int32_t>(outRow), static_cast<int32_t>(outRow + sub.count));
+        for (uint32_t tileIdx = firstTile; tileIdx <= lastTile; ++tileIdx) {
+            const uint32_t tileRowBegin = tileIdx * PipelineTileM;
+            const uint32_t tileRowEnd = tileRowBegin + PipelineTileM;
+            const uint32_t lo = outBegin > tileRowBegin ? outBegin : tileRowBegin;
+            const uint32_t hi = outEnd < tileRowEnd ? outEnd : tileRowEnd;
+            tileCounts[tileIdx - tileBase] += hi - lo;
+        }
+        hasPending = true;
     };
 
     const bool usePeerBalanced = PeerBalanced && (!TopkWeightsPrefetch || expertGlobalRowEnd <= context.maxOutputSize);
@@ -1044,15 +1084,15 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
 #else
         const PeerRowLimits limits = GetPeerRowLimits(counts, common.worldSize);
 #endif
-        PeerTransferCursor<DispatchPeerCounts> peers(counts, limits, sliceBegin, sliceEnd, sliceBegin, sliceEnd,
-                                                     common.worldSize, common.rankId, rpn);
+        PeerTransferCursor<DispatchPeerCounts> peers(counts, limits, waveSliceBegin, waveSliceEnd, turnSliceBegin,
+                                                     turnSliceEnd, common.worldSize, common.rankId, rpn);
         PeerTransfer transfer{};
         while (peers.Next(transfer)) {
             handleSpan(transfer.sourceRank, transfer.destinationRow, transfer.sourceOrdinalBegin, transfer.rowCount);
         }
     } else {
-        const uint32_t sliceGlobalBegin = expertGlobalRowBegin + sliceBegin;
-        const uint32_t sliceGlobalEnd = expertGlobalRowBegin + sliceEnd;
+        const uint32_t sliceGlobalBegin = expertGlobalRowBegin + turnSliceBegin;
+        const uint32_t sliceGlobalEnd = expertGlobalRowBegin + turnSliceEnd;
         uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, expertIdx, sliceGlobalBegin);
         while (sourceRankIdx < common.worldSize) {
             const uint32_t prefixIndex = expertIdx * common.worldSize + sourceRankIdx;
@@ -1068,6 +1108,7 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
             ++sourceRankIdx;
         }
     }
+    flushAndPublish();
 }
 
 /*
@@ -1105,7 +1146,15 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
     const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
     if (sparseLanes > 0U && (params.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
         MegaMoeUdmaPlan::SparseActive(blockJob.totalJobs, sparseLanes)) {
-        if (localOffset != 0U) return false;
+        const uint64_t turnGlobalBegin64 =
+            uint64_t(dispatchGlobalRowBegin) + uint64_t(localOffset) * blockJob.totalJobs;
+        if (turnGlobalBegin64 >= dispatchGlobalRowEnd) return false;
+        const uint32_t turnGlobalBegin = static_cast<uint32_t>(turnGlobalBegin64);
+        const uint64_t turnGlobalEnd64 =
+            (localLimit == UINT32_MAX) ? uint64_t(dispatchGlobalRowEnd)
+                                       : (turnGlobalBegin64 + uint64_t(localLimit) * blockJob.totalJobs);
+        const uint32_t turnGlobalEnd =
+            turnGlobalEnd64 < dispatchGlobalRowEnd ? static_cast<uint32_t>(turnGlobalEnd64) : dispatchGlobalRowEnd;
         uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
         if (lastExpertExclusive > common.moeExpertPerRank) lastExpertExclusive = common.moeExpertPerRank;
         for (uint32_t expertIdx = range.begin.expertIdx; expertIdx < lastExpertExclusive; ++expertIdx) {
@@ -1115,17 +1164,22 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                     : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expertIdx * common.worldSize - 1U));
             const uint32_t expertGlobalRowEnd =
                 static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expertIdx + 1U) * common.worldSize - 1U));
-            if (expertGlobalRowEnd <= dispatchGlobalRowBegin || expertGlobalRowBegin >= dispatchGlobalRowEnd) continue;
-            const uint32_t sliceBegin =
+            if (expertGlobalRowEnd <= turnGlobalBegin || expertGlobalRowBegin >= turnGlobalEnd) continue;
+            const uint32_t waveSliceBegin =
                 dispatchGlobalRowBegin > expertGlobalRowBegin ? dispatchGlobalRowBegin - expertGlobalRowBegin : 0U;
-            const uint32_t sliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
-                                          ? dispatchGlobalRowEnd - expertGlobalRowBegin
-                                          : expertGlobalRowEnd - expertGlobalRowBegin;
+            const uint32_t waveSliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
+                                              ? dispatchGlobalRowEnd - expertGlobalRowBegin
+                                              : expertGlobalRowEnd - expertGlobalRowBegin;
+            const uint32_t turnSliceBegin =
+                turnGlobalBegin > expertGlobalRowBegin ? turnGlobalBegin - expertGlobalRowBegin : 0U;
+            const uint32_t turnSliceEnd = turnGlobalEnd < expertGlobalRowEnd
+                                              ? turnGlobalEnd - expertGlobalRowBegin
+                                              : expertGlobalRowEnd - expertGlobalRowBegin;
             DispatchSparseExpertSlice<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch, PeerBalanced>(
                 context, common, blockJob, syncLayout, params, winRankAddr, scratch, expertIdx, expertGlobalRowBegin,
-                expertGlobalRowEnd, sliceBegin, sliceEnd, sparseLanes);
+                expertGlobalRowEnd, waveSliceBegin, waveSliceEnd, turnSliceBegin, turnSliceEnd, sparseLanes);
         }
-        return false;
+        return turnGlobalEnd < dispatchGlobalRowEnd;
     }
 #endif
 
@@ -1246,7 +1300,15 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
     const uint32_t sparseLanes = params.tilingData->udmaSparseLanes;
     if (sparseLanes > 0U && (params.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
         MegaMoeUdmaPlan::SparseActive(blockJob.totalJobs, sparseLanes)) {
-        if (localOffset != 0U) return false;
+        const uint64_t turnGlobalBegin64 =
+            uint64_t(dispatchGlobalRowBegin) + uint64_t(localOffset) * blockJob.totalJobs;
+        if (turnGlobalBegin64 >= dispatchGlobalRowEnd) return false;
+        const uint32_t turnGlobalBegin = static_cast<uint32_t>(turnGlobalBegin64);
+        const uint64_t turnGlobalEnd64 =
+            (localLimit == UINT32_MAX) ? uint64_t(dispatchGlobalRowEnd)
+                                       : (turnGlobalBegin64 + uint64_t(localLimit) * blockJob.totalJobs);
+        const uint32_t turnGlobalEnd =
+            turnGlobalEnd64 < dispatchGlobalRowEnd ? static_cast<uint32_t>(turnGlobalEnd64) : dispatchGlobalRowEnd;
         uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
         if (lastExpertExclusive > common.moeExpertPerRank) lastExpertExclusive = common.moeExpertPerRank;
         for (uint32_t expertIdx = range.begin.expertIdx; expertIdx < lastExpertExclusive; ++expertIdx) {
@@ -1256,17 +1318,22 @@ __aicore__ inline bool DispatchTokenRange(const TokenDispatchConfig& context, co
                     : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expertIdx * common.worldSize - 1U));
             const uint32_t expertGlobalRowEnd =
                 static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expertIdx + 1U) * common.worldSize - 1U));
-            if (expertGlobalRowEnd <= dispatchGlobalRowBegin || expertGlobalRowBegin >= dispatchGlobalRowEnd) continue;
-            const uint32_t sliceBegin =
+            if (expertGlobalRowEnd <= turnGlobalBegin || expertGlobalRowBegin >= turnGlobalEnd) continue;
+            const uint32_t waveSliceBegin =
                 dispatchGlobalRowBegin > expertGlobalRowBegin ? dispatchGlobalRowBegin - expertGlobalRowBegin : 0U;
-            const uint32_t sliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
-                                          ? dispatchGlobalRowEnd - expertGlobalRowBegin
-                                          : expertGlobalRowEnd - expertGlobalRowBegin;
+            const uint32_t waveSliceEnd = dispatchGlobalRowEnd < expertGlobalRowEnd
+                                              ? dispatchGlobalRowEnd - expertGlobalRowBegin
+                                              : expertGlobalRowEnd - expertGlobalRowBegin;
+            const uint32_t turnSliceBegin =
+                turnGlobalBegin > expertGlobalRowBegin ? turnGlobalBegin - expertGlobalRowBegin : 0U;
+            const uint32_t turnSliceEnd = turnGlobalEnd < expertGlobalRowEnd
+                                              ? turnGlobalEnd - expertGlobalRowBegin
+                                              : expertGlobalRowEnd - expertGlobalRowBegin;
             DispatchSparseExpertSlice<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch, PeerBalanced>(
                 context, common, blockJob, syncLayout, params, winRankAddr, scratch, expertIdx, expertGlobalRowBegin,
-                expertGlobalRowEnd, sliceBegin, sliceEnd, sparseLanes);
+                expertGlobalRowEnd, waveSliceBegin, waveSliceEnd, turnSliceBegin, turnSliceEnd, sparseLanes);
         }
-        return false;
+        return turnGlobalEnd < dispatchGlobalRowEnd;
     }
 #endif
 

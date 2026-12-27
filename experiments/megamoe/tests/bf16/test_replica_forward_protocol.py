@@ -19,6 +19,7 @@ def test_replica_copy_protocol(tmp_path):
             "-std=c++17",
             "-O2",
             f"-iquote{root}",
+            f"-iquote{root / 'csrc'}",
             str(Path(__file__).with_name("replica_forward_protocol_test.cpp")),
             "-o",
             str(output),

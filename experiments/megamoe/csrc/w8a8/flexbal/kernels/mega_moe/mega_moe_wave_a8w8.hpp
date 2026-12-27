@@ -891,7 +891,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // plus a single Dispatch window before quiet, with no ring reuse.
     constexpr uint32_t maxInFlight = noticeCapacity +
                                      MegaMoeTransport::kLegacyDispatchWindowRows;
-    pipelineCombine = !sparseCombine && MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexCombine) &&
+    pipelineCombine = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexCombine) &&
                       useAsyncUrma && MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData) &&
                       MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) ==
                           MegaMoeTransport::kW8A8Default &&
@@ -1020,7 +1020,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const bool pairCombine = pipelineCombine && blockNum_ == 32U && GMM1_TILE_M == L1_TILE_M_256 &&
+    const bool pairCombine = !sparseCombine && pipelineCombine && blockNum_ == 32U && GMM1_TILE_M == L1_TILE_M_256 &&
                              !slots && !fold && FinalPacked() && waveCombineScratch_.burst16;
 #else
     constexpr bool pairCombine = false;
@@ -1216,8 +1216,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Full waves repeatedly map each peer node to one slot in every QP quartet.
         // Permute logical bands only. All turns of this wave use the same owner mapping.
-        if (!params_.tilingData->udmaSparseLanes &&
-            params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
@@ -1406,23 +1405,21 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     const auto source = replica_.WeightSource(matrix, expert, plane);
     const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
     if (!useUdma) {
-        GM_ADDR localData = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.data, static_cast<int>(owner)));
-        GM_ADDR localScale = reinterpret_cast<GM_ADDR>(aclshmem_ptr(source.scale, static_cast<int>(owner)));
-        LocalTensor<uint8_t> ubBuf{TPosition::VECIN, tokenDispatchScratch_.copyTmpBaseAddr, 32U * 1024U};
+        // The dispatch ring only lends one slot. Drain both planes before
+        // the window can publish this local replica as ready.
+        const auto local = replica_.WeightSource(matrix, expert, plane, static_cast<int32_t>(owner));
+        const uint32_t ub = tokenDispatchScratch_.copyTmpBaseAddr;
+        const uint32_t bytes = (end - begin) * depth;
         for (uint32_t half = 0; half < halves; ++half) {
             const uint64_t offset = uint64_t(half * rows + begin) * depth;
-            const uint32_t dataBytes = (end - begin) * depth;
-            const auto dseg = MegaMoeBalance::ForwardReplicaSlice(dataBytes, blockIdx_, workers);
-            if (dseg.bytes) {
-                MegaMoeImpl::CopyContiguous(data + dstOffset + offset + dseg.offset,
-                                            localData + offset + dseg.offset, dseg.bytes, 0, 1, ubBuf);
-            }
-            const auto sseg = MegaMoeBalance::ForwardReplicaSlice(dataBytes / 32U, blockIdx_, workers);
-            if (sseg.bytes) {
-                MegaMoeImpl::CopyContiguous(scale + (dstOffset + offset) / 32U + sseg.offset,
-                                            localScale + offset / 32U + sseg.offset, sseg.bytes, 0, 1, ubBuf);
-            }
+            replica_.Move(data + dstOffset + offset, local.data + offset, bytes,
+                          ub, blockIdx_, workers, false, ReplicaCopyBytes());
+            replica_.Move(scale + (dstOffset + offset) / 32U, local.scale + offset / 32U, bytes / 32U,
+                          ub, blockIdx_, workers, false, ReplicaCopyBytes());
         }
+        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        DataSyncBarrier<MemDsbT::ALL>();
         return false;
     }
     const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(activeLanes, k_, f, matrix);

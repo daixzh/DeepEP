@@ -544,20 +544,20 @@ private:
                               : (localWindow + desc_.baseOffset + desc_.weightOffset[cursor.matrix]);
         auto* src = symBase + expert * expertBytes;
         auto* dst = weights + uint64_t(cursor.Slot() - offset_) * expertBytes;
+        if (!activeUdma_) {
+            // The shared MTE implementation bounds both UB slots and fences
+            // the final store before any worker publishes stripe readiness.
+            GM_ADDR localSrc = peer_ == rank_ ? src : reinterpret_cast<GM_ADDR>(aclshmem_ptr(src, static_cast<int>(peer_)));
+            CopyStripePingPong(dst, localSrc, cursor.Plane(), stripeOffset / elementBytes, cursor.HalfElements(),
+                               cursor.matrix ? 1U : 2U, activeLane_, activeLanes_, cursor.hidden, world_,
+                               desc_.physical, peer_ == rank_);
+            return;
+        }
         const auto part = SplitWeightGet(cursor.Width() * cursor.Depth() * elementBytes, activeLane_, activeLanes_);
         for (uint32_t half = 0; half < (cursor.matrix ? 1U : 2U); ++half) {
             const uint64_t begin = half * plane + stripeOffset + part.offset;
             if (part.bytes == 0U) continue;
-            if (!activeUdma_) {
-                GM_ADDR localSrc = (desc_.peerHomeWeights != nullptr || peer_ != rank_)
-                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(src, static_cast<int>(peer_)))
-                                       : src;
-                AscendC::LocalTensor<uint8_t> scratch{AscendC::TPosition::VECIN,
-                    static_cast<uint32_t>(CopyUbBase(cursor.hidden)), kCopyElements * elementBytes};
-                MegaMoeImpl::CopyContiguous(dst + begin, localSrc + begin, part.bytes, 0, 1, scratch);
-            } else {
-                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst + begin, src + begin, nullptr, part.bytes, peer_, qp_);
-            }
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst + begin, src + begin, nullptr, part.bytes, peer_, qp_);
         }
     }
 

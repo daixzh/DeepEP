@@ -24,7 +24,7 @@ constexpr uint32_t kW8A8PhasedDispatch = 1U << 6;
 constexpr uint32_t kW8A8UdmaSchedule = 1U << 7;
 constexpr uint32_t kLegacyDispatchWindowRows = 24U;
 constexpr uint32_t kMaxDispatchRows = 128U;
-// Bits [30..31] encode the MegaMoE sparse peer-QP mode (0=dense, 1=sparse4, 2=sparse2, 3=sparse1).
+// Bits [30..31] encode the MegaMoE sparse peer-QP mode (0=dense, 1=on_demand/sparse4).
 constexpr uint32_t kSparseQpShift = 30U;
 constexpr uint32_t kSparseQpMask = 3U << kSparseQpShift;
 
@@ -43,8 +43,7 @@ __aicore__
 #endif
 constexpr uint32_t SparseQpLanes(uint32_t stages)
 {
-    const uint32_t mode = SparseQpMode(stages);
-    return mode == 1U ? 4U : (mode == 2U ? 2U : (mode == 3U ? 1U : 0U));
+    return SparseQpMode(stages) == 1U ? 4U : 0U;
 }
 
 inline __attribute__((always_inline))
@@ -53,7 +52,7 @@ __aicore__
 #endif
 constexpr uint32_t WithSparseQpLanes(uint32_t stages, uint32_t lanes)
 {
-    const uint32_t mode = lanes == 4U ? 1U : (lanes == 2U ? 2U : (lanes == 1U ? 3U : 0U));
+    const uint32_t mode = lanes == 4U ? 1U : 0U;
     return (stages & ~kSparseQpMask) | (mode << kSparseQpShift);
 }
 inline __attribute__((always_inline))

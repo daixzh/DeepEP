@@ -618,7 +618,7 @@ private:
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
         return MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
-               UsesSplitDxRows(a.hidden) && UsesReplicaSchedule();
+               !MegaMoeTransport::SparseQpLanes(a.udmaStages) && UsesSplitDxRows(a.hidden) && UsesReplicaSchedule();
 #else
         return false;
 #endif
@@ -1295,8 +1295,8 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 return;
             }
 #endif
-            // Local ranges already completed synchronously during the first pass.
-            if (!Prefetch && initial && source == a.rank) return;
+            // Prefetch copied and published every synchronous range, including same-node peers.
+            if (!Prefetch && initial) return;
             for (uint32_t row = first; row < end; row += batchRows) {
                 copyBatch(base + row, end - row < batchRows ? end - row : batchRows);
                 if (sendVisit && *sendVisit < visit && OwnsDxCombine()) {
@@ -1336,6 +1336,14 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
 {
     if (a.replaySourceX) {
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
+        // Whole-rank batches can cross a sparse QP boundary. Keep each
+        // source and any feature quantization on its owning producer.
+        if ((a.udmaStages & MegaMoeTransport::BackwardRedispatch) &&
+            MegaMoeUdmaPlan::SparseActive(workers, MegaMoeTransport::SparseQpLanes(a.udmaStages))) {
+            for (uint32_t e = 0; e < a.experts; ++e)
+                if (Rows(e)) ReplaySourceRows(worker, workers, e, true);
+            return;
+        }
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
     if (!a.replayRows || (HasSavedGateUp(SaveMode()) && DispatchBf16())) return;

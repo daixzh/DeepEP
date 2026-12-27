@@ -81,30 +81,23 @@ def _require_build_mode(mode, bf16_training, w8a8_training, *, bf16_dev=False, f
 
 
 _SPARSE_QP_SHIFT = 30
-_SPARSE_LANES_TO_MODE = {0: 0, 4: 1, 2: 2, 1: 3}
+_SPARSE_LANES_TO_MODE = {0: 0, 4: 1}
 
 
 def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
-    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4/2/1=sparse)."""
+    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand)."""
     if not udma_qps or token_qps != 32:
         return 0
     if os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0") == "1":
         return 0
     raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
-    if raw is None or not raw.strip():
-        clos_mode = os.environ.get("DEEPEP_CLOS_QP_MODE", "").strip().lower()
-        raw = "on_demand" if clos_mode == "on_demand" else "on_demand"
-    mode = raw.strip().lower()
+    mode = (raw or "").strip().lower() or "on_demand"
     if mode in ("dense", "0", "off", "legacy"):
         return 0
     if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
         return 4
-    if mode in ("sparse2", "sparse_2", "2"):
-        return 2
-    if mode in ("sparse1", "sparse_1", "1"):
-        return 1
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense/0, on_demand/sparse/sparse4/4, sparse2/2, sparse1/1; "
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default) or dense; "
         f"got {raw!r}"
     )
 

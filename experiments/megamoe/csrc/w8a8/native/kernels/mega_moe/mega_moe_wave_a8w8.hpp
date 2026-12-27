@@ -771,7 +771,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
     // Short peer runs on one node can make all owners post to the same peer
     // at once. Stagger only dense waves with at most two groups per peer on average.
-    const bool spread = !sparseCombine && useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
+    const bool spread = useAsyncUrma && params_.workspaceInfo.savedRoutesPtr &&
                         MegaMoeTransport::UsePhasedDispatch(*params_.tilingData) &&
                         MegaMoeTransport::IsSmallLocalW8A8Group(commonConfig_.worldSize,
                                                               tokenDispatchConfig_.ranksPerNode) &&
@@ -797,7 +797,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // Each worker submits 16 rows per full pair and at most eight for a
     // singleton. Bound two Waves plus one GET window on the same QP.
     const auto& plan = *params_.tilingData;
-    const bool twoWaves = pairY && !spread && !slots &&
+    const bool twoWaves = (pairY || (sparseCombine && useAsyncUrma && waveCombineScratch_.burst16)) && !spread && !slots &&
                           MegaMoeTransport::UseTunedDispatchWindow(plan) &&
                           uint64_t(mGroupsPerWave_) * 16U + MegaMoeTransport::TunedDispatchWindowRows(plan) <
                               shm::UDMA_SQ_BASKBLK_CNT / 4U;
@@ -901,7 +901,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         }
         // Keep the union of dirty peers across the pair. Ring slots are
         // released only after quiet. Never leave the last odd wave pending.
-        if (sparseCombine || !twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
+        if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -936,8 +936,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Full waves repeatedly map each peer node to one slot in every QP quartet.
         // Permute logical bands only. All turns of this wave use the same owner mapping.
-        if (!params_.tilingData->udmaSparseLanes &&
-            params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {

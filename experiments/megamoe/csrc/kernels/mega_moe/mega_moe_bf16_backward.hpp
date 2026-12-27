@@ -1220,6 +1220,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
                 timer_->SetSlice(expert, row, rows);
             }
             MegaMoeTrainTimerSpanScope span(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH);
+            // Sparse peer ownership varies by tile. Publish only completed rows,
+            // so a tile never waits for workers with no matching peer.
+            uint32_t completedRows = 0;
             ForwardCombinePendingPeers dyPeers{};
             ForwardCombinePendingPeers* pending = &dyPeers;
             MegaMoeBF16Impl::VisitCanonicalPeerRows(
@@ -1236,18 +1239,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
                         }
                     }
                     if (!sub.count) return;
+                    completedRows += sub.count;
                     const uint32_t source = preSumBeforeRankWorkSpace_(peer * expertPerRank_ + expert);
                     CopyDispatchedGradRows(output[uint64_t(target + sub.start) * k_], peer,
                                            source + ordinal + sub.start, sub.count, ping,
                                            MegaMoeTransport::BackwardDispatch, pending);
                 });
+            if (!completedRows) return;
             if (!dyPeers.Empty<true>()) {
                 MegaMoeUrma::DrainForwardPeers<true>(dyPeers, qp);
             }
             SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-            AtomicAdd(ready.Slot(row), int32_t(1));
+            AtomicAdd(ready.Slot(row), static_cast<int32_t>(completedRows));
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         });
         if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);

@@ -812,8 +812,8 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 return;
             }
 #endif
-            // Local ranges already completed synchronously during the first pass.
-            if (!Prefetch && initial && source == a.rank) return;
+            // Prefetch copied and published every synchronous range, including same-node peers.
+            if (!Prefetch && initial) return;
             for (uint32_t row = first; row < end; row += batchRows) {
                 copyBatch(base + row, end - row < batchRows ? end - row : batchRows);
                 if (sendExpert && *sendExpert < expert && OwnsDxCombine()) {

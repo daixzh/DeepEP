@@ -235,11 +235,11 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
 {
     const uint32_t parts = (workers + a.world - 1U) / a.world;
     const uint32_t rows = Rows(expert);
+    const bool saved = HasSavedGateUp(a.saveMode);
 #ifdef DEEPEP_MEGAMOE_UDMA
     // Only complete teams can lend lanes. Keep self copies and the
     // unsaved/recompute path on their original source ownership.
-    const bool lend = HasSavedGateUp(a.saveMode) &&
-                      MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+    const bool lend = saved && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
                       (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch :
                                           MegaMoeTransport::BackwardRedispatch)) &&
                       a.ranksPerNode && !(a.ranksPerNode % 8U) && !(a.world % 8U) &&
@@ -259,20 +259,30 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch : MegaMoeTransport::BackwardRedispatch)) &&
         MegaMoeUdmaPlan::SparseActive(workers, sparseLanes)) {
         const uint32_t qp = BackwardUdmaQueue();
+        // On full nodes the XOR quartet is a permutation. Invert it once
+        // per node, including local MTE rows, before searching the row map.
+        if (a.ranksPerNode == 8U && a.world % 8U == 0U) {
+            for (uint32_t node = 0; node < a.world; node += 8U) {
+                const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
+                const auto peer = node + (group ^ (qp >> 2U));
+                const auto range = span(peer);
+                const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, qp & 3U, sparseLanes);
+                if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
+            }
+            return;
+        }
         for (uint32_t peer = 0U; peer < a.world; ++peer) {
+            const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, sparseLanes);
+            uint32_t lane = 0U;
+            if (useUdma &&
+                !MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, a.ranksPerNode, workers, sparseLanes, lane)) {
+                continue;
+            }
             const auto primary = span(peer);
             const uint32_t n = primary.end - primary.begin;
             if (!n) continue;
-            MegaMoeImpl::WorkRange sub{};
-            if (!MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, sparseLanes)) {
-                sub = MegaMoeImpl::GetBalancedTokenRange(n, worker, workers);
-            } else {
-                uint32_t lane = 0U;
-                if (MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, a.ranksPerNode, workers,
-                                                   sparseLanes, lane)) {
-                    sub = MegaMoeImpl::GetBalancedTokenRange(n, lane, sparseLanes);
-                }
-            }
+            const auto sub = useUdma ? MegaMoeImpl::GetBalancedTokenRange(n, lane, sparseLanes)
+                                     : MegaMoeImpl::GetBalancedTokenRange(n, worker, workers);
             if (sub.count) visit(peer, primary.begin + sub.start, primary.begin + sub.start + sub.count);
         }
         return;
@@ -347,7 +357,8 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
             const uint32_t from = piece ? extraEnd - extraCount : begin;
             const uint32_t to = piece ? extraEnd : keep;
             uint32_t first, last;
-            if constexpr (Dy) {
+            // Unsaved dY uses the dispatch QPs but keeps the original dense row partition.
+            if (Dy && saved) {
                 const auto band = MegaMoeImpl::GetBalancedTokenRange(to - from, member, parts);
                 first = from + band.start;
                 last = first + band.count;
@@ -403,7 +414,42 @@ __aicore__ inline void FusedTrain::DispatchTiles()
             const bool dySparse = dySparseLanes > 0U &&
                                   (a.udmaStages & MegaMoeTransport::BackwardDispatch) != 0U &&
                                   MegaMoeUdmaPlan::SparseActive(workers, dySparseLanes);
-            if (!dySparse && a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
+            if (dySparse) {
+                // Pre-collect only this worker's owned peer ranges (O(log M) binary search,
+                // zero per-row GM bypass reads), then issue transfers in exact GMM tile order.
+                struct OwnedDySpan {
+                    uint32_t first;
+                    uint32_t last;
+                    bool useUdma;
+                };
+                constexpr uint32_t kMaxOwnedSpans = 64U;
+                OwnedDySpan ownedSpans[kMaxOwnedSpans];
+                uint32_t ownedCount = 0U;
+                auto flushSpans = [&]() __aicore__ {
+                    if (!ownedCount) return;
+                    for (uint32_t tileVisit = 0U; tileVisit < plan.tiles; ++tileVisit) {
+                        const uint32_t tile = (plan.pivot + plan.TileOffset(tileVisit)) % plan.tiles;
+                        const uint32_t row = tile * plan.tileM;
+                        const uint32_t tileEnd = m - row < plan.tileM ? m : row + plan.tileM;
+                        for (uint32_t k = 0U; k < ownedCount; ++k) {
+                            const auto& s = ownedSpans[k];
+                            if (s.last <= row || s.first >= tileEnd) continue;
+                            const uint32_t from = row > s.first ? row : s.first;
+                            const uint32_t to = tileEnd < s.last ? tileEnd : s.last;
+                            transfer(row, from, to - from, s.useUdma);
+                        }
+                    }
+                    ownedCount = 0U;
+                };
+                ForEachExpertPeerRange<true>(e, firstTask, workers,
+                    [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
+                        if (ownedCount == kMaxOwnedSpans) flushSpans();
+                        ownedSpans[ownedCount++] = OwnedDySpan{
+                            first, last,
+                            MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dySparseLanes)};
+                    });
+                flushSpans();
+            } else if (a.ranksPerNode && a.world > a.ranksPerNode && workers >= a.world && !a.dispatchBf16 &&
                 (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
                 MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
                 // Keep the physical QP and ready counter. DispatchDy splits
@@ -416,7 +462,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
             constexpr uint32_t dySparseLanes = 0U;
             constexpr bool dySparse = false;
 #endif
-            if (dySparse || a.world <= workers) {
+            if (a.world <= workers) {
                 ForEachExpertPeerRange<true>(e, firstTask, workers,
                     [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
                     const uint32_t firstTile = first / plan.tileM, lastTile = (last - 1U) / plan.tileM;
@@ -448,10 +494,11 @@ __aicore__ inline void FusedTrain::DispatchTiles()
         } else {
             MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m);
             const uint32_t dyLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-            ForEachExpertPeerRange(e, firstTask, workers, [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
-                DispatchDy(e, first, last - first, ping,
-                           MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dyLanes));
-            });
+            ForEachExpertPeerRange<true>(e, firstTask, workers,
+                [&](uint32_t source, uint32_t first, uint32_t last) __aicore__ {
+                    DispatchDy(e, first, last - first, ping,
+                               MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, source, a.world, a.ranksPerNode, dyLanes));
+                });
             PublishFlag(DISPATCH_EXPERT_DONE, e, worker, 1);
         }
     }
@@ -1534,7 +1581,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             } else if (!shared) {
                 if (a.replaySourceX) {
                     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
-                    ReplaySourceRows(worker, GetBlockNum(), UINT32_MAX);
+                    // Whole-rank batches can cross a sparse QP boundary.
+                    if ((a.udmaStages & MegaMoeTransport::BackwardRedispatch) &&
+                        MegaMoeUdmaPlan::SparseActive(GetBlockNum(), MegaMoeTransport::SparseQpLanes(a.udmaStages))) {
+                        for (uint32_t e = 0; e < a.experts; ++e)
+                            if (Rows(e)) ReplaySourceRows(worker, GetBlockNum(), e, true);
+                    } else {
+                        ReplaySourceRows(worker, GetBlockNum(), UINT32_MAX);
+                    }
                 }
                 QuantizeRawRows(worker, GetBlockNum());
             }

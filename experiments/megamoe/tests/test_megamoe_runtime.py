@@ -331,8 +331,6 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
         ("on_demand", "0", 4),
         ("sparse", "0", 4),
         ("sparse4", "0", 4),
-        ("sparse2", "0", 2),
-        ("sparse1", "0", 1),
         ("dense", "0", 0),
         ("0", "0", 0),
         ("on_demand", "1", 0),
@@ -353,4 +351,14 @@ def test_megamoe_udma_sparse_qp_mode_resolution(monkeypatch, env, dense, expecte
     assert _resolve_megamoe_udma_sparse_lanes(36, 36) == 0
     encoded = _encode_udma_stages_with_sparse(31, expected)
     assert (encoded & 31) == 31
-    assert (encoded >> 30) == {0: 0, 4: 1, 2: 2, 1: 3}[expected]
+    assert (encoded >> 30) == {0: 0, 4: 1}[expected]
+
+
+@pytest.mark.parametrize("removed", ["sparse2", "sparse1", "2", "1", "sparse8"])
+def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
+    from deep_ep_experimental.megamoe.api import _resolve_megamoe_udma_sparse_lanes
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", removed)
+    monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", "0")
+    with pytest.raises(ValueError, match="on_demand"):
+        _resolve_megamoe_udma_sparse_lanes(32, 32)

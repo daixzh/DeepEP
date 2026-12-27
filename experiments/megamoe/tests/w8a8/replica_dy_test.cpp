@@ -11,18 +11,18 @@
 #define __aicore__
 #define __gm__
 #define DEEPEP_MEGAMOE_UDMA 1
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
+#include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
 namespace {
 using U = uint32_t;
 struct Params {
     U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8;
-    U udmaStages = 1;
+    U udmaStages = MegaMoeTransport::kW8A8Default | MegaMoeTransport::kW8A8UdmaTuning |
+                   MegaMoeTransport::kW8A8UdmaSchedule;
+    U saveMode = 1;
     bool balanceMap = true, flexbalFastPath = true;
 };
-namespace MegaMoeTransport {
-constexpr U BackwardDispatch = 1;
-bool UseW8A8UdmaSchedule(U) { return true; }
-U W8A8GetSourceWorker(const Params&, U worker, U, U) { return worker; }
-}
 namespace AscendC {
 void AtomicAdd(int32_t* ptr, int32_t count) { *ptr += count; }
 }
@@ -57,12 +57,15 @@ struct FusedTrain {
     U Total() const { return Begin(a.experts); }
     U I32(U ptr, uint64_t i) const {
         assert(ptr == a.maps && i < Total());
-        return ptr ? (a.rank + 1) % a.world : a.rank;
+        return ptr == 2 ? a.ranksPerNode : ptr;  // Self, local peer or next node.
     }
     void PrepareWavePlans() { assert(++plans == 1); }
     void ReplayBeforeDispatch() { assert(false); }
     void PublishFlag(...) { assert(false); }
-    template <bool Interleaved = false, class Fn> void ForEachExpertPeerRange(U, U, U, Fn) { assert(false); }
+    U BackwardUdmaQueue() const {
+        return MegaMoeImpl::W8A8UdmaQueueForOwner(lane, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+    }
+    template <bool Dy = false, class Visit> void ForEachExpertPeerRange(U, U, U, const Visit&) const;
     int32_t* FlagAddress(U section, U e, U tile) {
         assert(section == DISPATCH_ROW_READY);
         return &ready.at(e).at(tile);
@@ -82,7 +85,13 @@ struct FusedTrain {
         return {m, a.ffn, GetBlockNum(), m / 3, preceding};
     }
     void DispatchDy(U e, U first, U count, U&, bool remote) {
-        assert(remote == bool(a.maps));
+        const U lanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+        const U peer = I32(a.maps, Begin(e) + first);
+        assert(remote == MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, lanes));
+        if (lanes && remote) {
+            const auto mask = MegaMoeUdmaPlan::TokenPeerMask(a.rank, peer, a.world, a.ranksPerNode, GetBlockNum(), lanes);
+            assert(mask & (1ULL << BackwardUdmaQueue()));
+        }
         assert(credits == 3 && count && first + count <= Rows(e));
         for (U i = 0; i < count; ++i) assert(++covered.at(Begin(e) + first + i) == 1);
     }
@@ -111,7 +120,7 @@ struct FusedTrain {
 void Run(U world, U ffn, std::vector<U> guests, bool pair)
 {
     const U home = 256 / world;
-    for (U remote : {0U, 1U}) {
+    for (U remote : {0U, 1U, 2U}) {
         FusedTrain op{{world, 2 * home, ffn}};
         op.a.maps = remote;
         op.rows.resize(2 * home);
@@ -119,6 +128,11 @@ void Run(U world, U ffn, std::vector<U> guests, bool pair)
         std::copy(guests.begin(), guests.end(), op.rows.begin() + home);
         op.firstBackwardExpert_ = op.Total() > op.Begin(home) ? home : 0;
         op.Check(pair);
+        FusedTrain sparse{op.a};
+        sparse.a.udmaStages = MegaMoeTransport::WithSparseQpLanes(op.a.udmaStages, 4U);
+        sparse.rows = op.rows;
+        sparse.firstBackwardExpert_ = op.firstBackwardExpert_;
+        sparse.Check(pair);
         if (!MegaMoeFlexTrain::kOnly && pair) {
             FusedTrain fallback{op.a};
             fallback.compatible = false;

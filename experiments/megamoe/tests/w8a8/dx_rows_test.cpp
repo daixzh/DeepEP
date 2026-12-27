@@ -7,6 +7,7 @@
 #define DEEPEP_MEGAMOE_UDMA 1
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "flexbal_train_policy.hpp"
+#include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 #include "kernels/mega_moe/common/mega_moe_flexbal_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
@@ -48,7 +49,23 @@ struct FusedTrain {
     bool SendFlexDxGroup(uint32_t, uint32_t, uint32_t&, bool);
     void SendDxRows(uint32_t e, uint32_t first, uint32_t count, uint32_t col, uint32_t width, bool) {
         assert(e == 1 && count && first + count <= rows);
-        if (UsesDxTeams() && first / 256U < rows / 256U) {
+        const auto sparse = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+        if (sparse) {
+            // All lanes see the full group. Alternate remote and local peer runs.
+            assert(first % 256U == 0 && count == (rows - first < 256U ? rows - first : 256U));
+            assert(col == 0 && width == a.hidden);
+            const auto peer = a.rank ^ ((first / 256U) % 2U ? 1U : 9U);
+            uint32_t lane = worker, lanes = GetBlockNum();
+            if (MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, 8, sparse)) {
+                const auto qp = MegaMoeImpl::W8A8UdmaQueueForOwner(worker, a.rank, a.world, 8, lanes);
+                if (!MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, 8, lanes, sparse, lane)) return;
+                lanes = sparse;
+            }
+            const auto sub = MegaMoeImpl::GetBalancedTokenRange(count, lane, lanes);
+            if (!sub.count) return;
+            first += sub.start;
+            count = sub.count;
+        } else if (UsesDxTeams() && first / 256U < rows / 256U) {
             const uint32_t lanes = UsesDxTeam16() ? 16U : 8U;
             assert(count == 256U / lanes && first % count == 0U && col == 0U && width == a.hidden);
             assert(worker / lanes == first / 256U % (kFlexWorkers / lanes) && worker % lanes == first % 256U / count);
@@ -57,11 +74,12 @@ struct FusedTrain {
         }
         assert(col % kDxHalfColumns == 0 && width % kDxHalfColumns == 0 && width && col + width <= a.hidden);
         if (width == 2 * kDxHalfColumns) ++paired;
-        if (a.hidden == 2 * kDxHalfColumns && ready[first / 256][col ? 1 : 2] < int32_t(kDxHalfTiles)) ++early;
+        if (UsesUdmaDxHalves() && ready[first / 256][col ? 1 : 2] < int32_t(kDxHalfTiles)) ++early;
         for (uint32_t i = first; i < first + count; ++i) {
             for (uint32_t j = col; j < col + width; j += kDxHalfColumns) {
                 const uint32_t half = j / kDxHalfColumns;
-                assert(ready[i / 256][1 + half] == int32_t(kDxHalfTiles));
+                if (UsesUdmaDxHalves()) assert(ready[i / 256][1 + half] == int32_t(kDxHalfTiles));
+                else assert(ready[i / 256][1] == int32_t(a.hidden / 256));
                 assert(!(sent[i] & (1U << half)));
                 sent[i] |= 1U << half;
             }
@@ -72,18 +90,19 @@ struct FusedTrain {
 #include "dx_rows_device.hpp"
 }  // namespace MegaMoeTrainW8A8
 
-void CheckRows(uint32_t world, bool fp32, bool external = false)
+void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = false)
 {
     using namespace MegaMoeTrainW8A8;
     using namespace deepep::megamoe_flexbal::flexbal;
-    for (const bool split : {false, true}) {
+    for (const bool wide : {false, true}) {
+        const bool split = wide && !sparse;
         for (uint32_t rank : {0U, 1U, 2U, world - 1U}) {
             if (rank >= world) continue;
             for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 1025U, 1945U}) {
                 FusedTrain op;
                 auto& a = op.a;
                 a.world = world; a.rank = rank; a.experts = 512 / world; a.tokens = 4096; a.topk = 8;
-                a.hidden = split ? 7168 : 3584; a.ffn = a.shared.f = split ? 2560 : 1792;
+                a.hidden = wide ? 7168 : 3584; a.ffn = a.shared.f = wide ? 2560 : 1792;
                 a.saveMode = fp32 ? kSaveBf16 : kSaveMxFp8; a.mapStride = 8;
                 a.topkWeightType = a.fp32WeightGrad = a.shared.fp32WeightGrad = fp32;
                 a.limit = fp32 ? 10.f : 0.f;
@@ -96,11 +115,15 @@ void CheckRows(uint32_t world, bool fp32, bool external = false)
                     a.shared.mxXToken = a.shared.mxDyToken = a.shared.mxDy;
                 }
                 a.udmaStages = kW8A8Default | kW8A8UdmaTuning | kW8A8UdmaSchedule | kBackwardPipeline;
+                if (sparse) {
+                    a.udmaStages = WithSparseQpLanes(a.udmaStages, 4);
+                    a.ffn = a.shared.f = 3072;  // Exceed the dP page budget to select FP32 owner GET.
+                }
                 a.backwardTransportFlags = EligibleBackwardFlags(a, DefaultBackwardFlags(a));
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
-                const bool burst = !split;
-                const bool pair = false;  // default full-row replay uses W1.T MTE for either input layout
+                const bool pair = !split && sparse;
+                const bool burst = !split && !pair;
                 if (burst && external && fp32) {
                     assert(a.backwardTransportFlags == 2732815U);
                     assert((a.backwardTransportFlags & kOwnerGetMask) == kOwnerAllPeerGet);
@@ -144,17 +167,21 @@ void CheckRows(uint32_t world, bool fp32, bool external = false)
                     uint32_t visit = 0, sequence = 0;
                     op.flexDx_ = {};
                     // Leave alternating halves and complete groups pending.
+                    const auto columns = split ? kDxHalfTiles : a.hidden / 256U;
                     for (uint32_t i = 0; i < 8; ++i) {
-                        op.ready[i][1] = kDxHalfTiles - (i % 3 == 1);
-                        op.ready[i][2] = kDxHalfTiles - (i % 3 == 0);
+                        op.ready[i][1] = columns - (i % 3 == 1);
+                        op.ready[i][2] = split ? kDxHalfTiles - (i % 3 == 0) : 0;
                     }
                     while (op.SendNextDx(visit, sequence, false)) {}
-                    for (auto& tile : op.ready) tile[1] = tile[2] = kDxHalfTiles;
+                    for (auto& tile : op.ready) {
+                        tile[1] = columns;
+                        tile[2] = split ? kDxHalfTiles : 0;
+                    }
                     while (op.SendNextDx(visit, sequence, true)) {}
                     assert(visit == a.experts && !sequence && !op.dxSentHalf_ && !op.flexDx_.sent);
                     assert(op.flexDx_.fullBefore == (pair || burst ? rows / 256U : 0U));
                 }
-                for (auto mask : op.sent) assert(mask == (split ? 3 : 1));
+                for (auto mask : op.sent) assert(mask == (wide ? 3 : 1));
                 // At least one lane owns the first staggered tile. Probe
                 // lower-first, upper-first, and already complete cases.
                 if (split && rows > rank * 256 && rank < 3)
@@ -173,6 +200,7 @@ int main()
     }
 #endif
     CheckRows(32, true, true);  // External 200B replay keeps the W1.T MTE schedule.
+    CheckRows(32, true, false, true);
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {
         CheckRows(world, false);
         CheckRows(world, true);
