@@ -362,3 +362,39 @@ def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
     monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", "0")
     with pytest.raises(ValueError, match="on_demand"):
         _resolve_megamoe_udma_sparse_lanes(32, 32)
+
+@pytest.mark.parametrize("flexbal", [False, True])
+def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
+    pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe._flexbal import api as balanced
+    from deep_ep_experimental.megamoe._native import api as native
+
+    class Preflight(Exception):
+        pass
+
+    api = balanced if flexbal else native
+    group = SimpleNamespace(size=lambda: 8)
+    ext = SimpleNamespace(training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5)
+    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+
+    def check(group, stage, error, config):
+        assert stage == "configuration"
+        raise Preflight(error, config)
+
+    monkeypatch.setattr(api, "collective_check", check)
+
+    def preflight(mode, dense="0"):
+        monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", dense)
+        monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", mode)
+        with pytest.raises(Preflight) as caught:
+            api.SymmBuffer(group, 32, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True,
+                           flexbal=flexbal, ranks_per_node=8)
+        return caught.value.args
+
+    error, config = preflight("")
+    assert not error and config[-3:] == (32, 56 if flexbal else 32, 4)
+    assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config)
+    assert preflight("dense") == preflight("on_demand", "1") == (error, config[:-1] + (0,))
+    assert "DEEPEP_MEGAMOE_UDMA_QP_MODE" in preflight("invalid")[0]
+    assert "DEEPEP_SHMEM_DENSE_QPS" in preflight("", "bad")[0]

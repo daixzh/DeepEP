@@ -78,8 +78,31 @@ struct FusedTrain {
     U Begin(U) const { return 0; }
     U Rows(U e) const { return e == 1 ? 0 : a.world * perPeer; }
     U I32(U, uint64_t row) const { return row / perPeer; }
-    U BackwardUdmaQueue() const { return MegaMoeImpl::W8A8UdmaQueueForOwner(worker, a.rank, a.world, 8, workers); }
+    U BackwardUdmaQueue() const {
+        return MegaMoeImpl::W8A8UdmaQueueForOwner(worker, a.rank, a.world, a.ranksPerNode, workers);
+    }
     template<bool Dy = false, class Visit> void ForEachExpertPeerRange(U, U, U, const Visit&) const;
+    template<bool Dy> void checkSparsePeers() {
+        count.assign(Rows(0), 0);
+        for (worker = 0; worker < workers; ++worker) {
+            const U owner = W8A8GetSourceWorker(a, worker, workers, Dy ? BackwardDispatch : BackwardRedispatch);
+            U selfVisits = 0;
+            ForEachExpertPeerRange<Dy>(0, owner, workers, [&](U p, U first, U end) {
+                assert(first < end && first / perPeer == p && (end - 1U) / perPeer == p);
+                if (p == a.rank) {
+                    const auto band = MegaMoeImpl::GetBalancedTokenRange(perPeer, owner, workers);
+                    assert(first == p * perPeer + band.start && end - first == band.count);
+                    ++selfVisits;
+                } else {
+                    const auto mask = MegaMoeUdmaPlan::TokenPeerMask(a.rank, p, a.world, a.ranksPerNode, workers, 4U);
+                    assert(mask & (1ULL << BackwardUdmaQueue()));
+                }
+                for (U i = first; i < end; ++i) assert(++count.at(i) == 1);
+            });
+            assert(selfVisits == 1);
+        }
+        for (U n : count) assert(n == 1);
+    }
     void DispatchDy(U, U first, U n, U&, bool remote) {
         const U p = first / perPeer, lanes = SparseQpLanes(a.udmaStages);
         if (lanes && (a.udmaStages & BackwardDispatch)) {
@@ -136,6 +159,14 @@ struct FusedTrain {
 };
 #include "iterator.inc"
 int main() {
+    const U sparse = WithSparseQpLanes(kW8A8Default | kW8A8UdmaTuning | kW8A8UdmaSchedule, 4U);
+    for (U ep : {8U, 16U, 24U, 32U, 64U, 128U})
+        for (U rank : {0U, ep / 2, ep - 1})
+            for (U local : {4U, 8U}) {
+                FusedTrain f{{ep, sparse, rank, local}};
+                f.checkSparsePeers<true>();
+                f.checkSparsePeers<false>();
+            }
     for (U ep : {8U, 16U, 32U})
         for (U lanes : {0U, 4U})
             for (U stages : {0U, 4U, 8U, 12U})

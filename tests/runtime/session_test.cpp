@@ -167,7 +167,7 @@ int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, cons
 #ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
         assert(attr->runtime_config.udma_port_weighted_qps == ACLSHMEM_CONFIG_ENABLED);
 #endif
-        assert(qp_count == 32 && !mask_calls);
+        assert(qp_count == 32 && mask_calls == 1 && peer_masks.empty());
         aclshmemx_instance_ctx_set(attr->instance_id);
         initialized = 2;
         return 0;
@@ -198,15 +198,15 @@ int aclshmemx_init_status()
 {
     return initialized;
 }
-bool test_megamoe_sparse = false;
+bool test_weighted_training = false;
 int aclshmemx_init_attr(int mode, aclshmemx_init_attr_t* attr)
 {
     if (test_uid) check_uid(mode, *attr);
-    if (qp_count && !mask_calls && !test_uid) assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT);
+    if (test_weighted_training && !test_uid) assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT);
     aclshmemx_instance_ctx_set(attr->instance_id);
     shared_jetty = attr->runtime_config.udma_shared_jetty;
 #ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
-    bool expect_weighted = qp_count && (!mask_calls || test_megamoe_sparse);
+    bool expect_weighted = qp_count && test_weighted_training;
     assert(attr->runtime_config.udma_port_weighted_qps ==
            (expect_weighted ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
 #endif
@@ -709,6 +709,7 @@ int main(int argc, char** argv)
             return deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 32, true);
         };
 #ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        test_weighted_training = true;
         auto session = create_weighted();
         assert(qp_count == 32 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && allocations == 1);
         assert(!session->sparse_qp_enabled());
@@ -719,21 +720,31 @@ int main(int argc, char** argv)
         auto dense_override = deepep::megamoe::create_runtime(
             0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
         assert(qp_count == 56 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && !dense_override->sparse_qp_enabled());
-        assert(mask_calls == 0);
+        assert(mask_calls == 2 && peer_masks.empty());
         dense_override->close();
         assert(frees == 2 && finalized == 2 && !deepep::Session::busy());
 
         // Sparse MegaMoE training UDMA selects per-peer XOR quartet masks while preserving 24:8.
         unsetenv("DEEPEP_SHMEM_DENSE_QPS");
-        test_megamoe_sparse = true;
         auto sparse = deepep::megamoe::create_runtime(
             0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
         assert(qp_count == 56 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && sparse->sparse_qp_enabled());
         assert(peer_masks.size() == 2 && peer_masks[0] == 0ULL && peer_masks[1] != 0ULL &&
                (peer_masks[1] >> 56) == 0ULL);
         sparse->close();
-        test_megamoe_sparse = false;
         assert(frees == 3 && finalized == 3 && !deepep::Session::busy());
+
+        // Failed setup installs the mask before SHMEM initialization.
+        fault = "masks";
+        fails([&]() {
+            deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
+        });
+        assert(!peer_masks.empty() && !deepep::Session::busy());
+        fault.clear();
+        auto retry = create_weighted();
+        assert(mask_calls == 5 && peer_masks.empty() && !retry->sparse_qp_enabled());
+        retry->close();
+        test_weighted_training = false;
 #endif
 #else
         fails(create_weighted);

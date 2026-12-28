@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from typing import TYPE_CHECKING, Literal
 
@@ -122,7 +121,7 @@ class W8A8Buffer(SymmBuffer):
                 # Incomplete or non-node-major groups can use generic peer order.
                 ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
-        udma_stages = 0
+        udma_stages = token_qps = udma_qps = udma_sparse_lanes = 0
         if gmm1_save_type is None:
             gmm1_save_type = "bf16"
         error = None
@@ -279,6 +278,13 @@ class W8A8Buffer(SymmBuffer):
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
+            token_qps = api._extension().training_udma_qps() if udma_stages else 0
+            udma_qps = token_qps
+            if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
+                # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
+                # Preserve every original token QP and use spare IDs for forward weights.
+                udma_qps = max(udma_qps, min(2 * udma_qps, 56))
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -312,7 +318,7 @@ class W8A8Buffer(SymmBuffer):
                            flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
                            fuse_shared_and_redispatch, placement_cost)
         if udma_stages:
-            config += (os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE", ""), os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0"))
+            config += (token_qps, udma_qps, udma_sparse_lanes)
         api.collective_check(group, "configuration", error, config)
         ext = api._extension()
         if bf16:
@@ -392,13 +398,6 @@ class W8A8Buffer(SymmBuffer):
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         api.collective_check(group, "input allocation", error)
-        token_qps = ext.training_udma_qps() if udma_stages else 0
-        udma_qps = token_qps
-        if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
-            # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
-            # Preserve every original token QP and use spare IDs for forward weights.
-            udma_qps = max(udma_qps, min(2 * udma_qps, 56))
-        udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
         self._udma_sparse_lanes = udma_sparse_lanes
         self._launch_udma_stages = _encode_udma_stages_with_sparse(udma_stages, udma_sparse_lanes)
         self._runtime = api._MegaRuntime(

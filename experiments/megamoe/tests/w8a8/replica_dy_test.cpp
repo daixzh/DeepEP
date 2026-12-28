@@ -57,6 +57,7 @@ struct FusedTrain {
     U Total() const { return Begin(a.experts); }
     U I32(U ptr, uint64_t i) const {
         assert(ptr == a.maps && i < Total());
+        if (ptr == 3) return static_cast<U>(i / 32U);  // One full self stripe per worker.
         return ptr == 2 ? a.ranksPerNode : ptr;  // Self, local peer or next node.
     }
     void PrepareWavePlans() { assert(++plans == 1); }
@@ -146,6 +147,13 @@ void Run(U world, U ffn, std::vector<U> guests, bool pair)
 
 int main()
 {
+    // Synthetic 64-node map: one span per node plus self takes nonzero
+    // quartets past the 64-entry collection buffer. Verify both flushes.
+    FusedTrain many{{512U, 2U, 2048U}};
+    many.a.maps = 3U;
+    many.a.udmaStages = MegaMoeTransport::WithSparseQpLanes(many.a.udmaStages, 4U);
+    many.rows = {many.a.world * 32U, 0U};
+    many.Check(false);
     for (U ffn : {1792U, 2560U}) {
         for (U world : {16U, 32U, 64U, 128U}) {
             Run(world, ffn, {}, false);

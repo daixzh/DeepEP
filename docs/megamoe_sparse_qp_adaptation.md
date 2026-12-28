@@ -27,11 +27,11 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
    - 合入 `udma-on-demand-qp0`：支持通过既有两参接口 `aclshmemx_set_udma_peer_qp_masks(masks, count)` 按 peer 省略不必要的 QP0，并保留未建链 QP 的设备侧安全断言（访问未建链 slot 立即报错）。
    - **解除稀疏 mask 与 24:8 端口加权选路（`udma_port_weighted_qps`）的互斥**：先按逻辑 QP ID 分配宽/窄平面（保持 3:1 端口配额并做全网双端路由校验），再按 `peer_qp_masks` 仅创建选中通道。
 2. **Host/Device 统一稀疏通信计划（`csrc/runtime/megamoe_udma_plan.hpp`）**：
-   - 基于对称异或分组 `d = rank ^ peer`，将每个跨机 peer 固定映射到对称的逻辑 QP 子集，确保全网满足 `masks[a][b] == masks[b][a]` 与共享 Jetty 单生产者独占 SQ 约束。
-   - 多机场景下默认仍为每个 `peer != rank` 保留一个对称四元组，避免 Token/Combine 与反向梯度在同机 MTE、跨机 UDMA 混用时产生可见顺序差异；`ranks_per_node=8` 是 8 卡物理机主测口径。仅在无法可靠提供同机编排时才使用 `ranks_per_node=0`，它属于诊断/保守模式，会把所有非本 rank peer 视为远端 UDMA。
+   - 基于对称异或分组 `d = rank ^ peer`，将每个非自身 peer 固定映射到对称的逻辑 QP 子集，确保全网满足 `masks[a][b] == masks[b][a]` 与共享 Jetty 单生产者独占 SQ 约束。
+   - 同机和跨机的非自身 peer 均建立 Token 四元组。启用权重 UDMA 时，每个非自身 peer 另建权重四元组。本卡不自连，直接走本地搬运。
    - **通道数降幅**（对比原 32 / 56 QP 稠密模式，多机主测 `ranks_per_node=8`）：
 
-| 模式（`DEEPEP_MEGAMOE_UDMA_QP_MODE`） | 每个 peer Token QP（+权重 QP） | EP32 每卡通道<br>（纯 Token / 含权重） | EP64 每卡通道<br>（纯 Token / 含权重） | EP128 每卡通道<br>（纯 Token / 含权重） | 相对对应稠密通道降幅（EP64 / EP128） |
+| 模式（`DEEPEP_MEGAMOE_UDMA_QP_MODE`） | 每个 peer Token QP（+权重 QP） | EP32 每卡通道<br>（纯 Token / 含权重） | EP64 每卡通道<br>（纯 Token / 含权重） | EP128 每卡通道<br>（纯 Token / 含权重） | 相对稠密通道降幅（纯 Token / 含权重） |
 |---|---:|---:|---:|---:|---:|
 | `dense`（历史默认） | 32 (+24) | 992 / 1,736 | 2,016 / 3,528 | 4,064 / 7,112 | 0% |
 | `on_demand` / `sparse4`（**当前默认**） | 4 (+4) | **124 / 248** | **252 / 504** | **508 / 1,016** | **87.50% / 85.71%** |
@@ -68,11 +68,9 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
 
 ### 3.2 正确传入 EP 通信域与 `ranks_per_node`（必须）
 
-- 创建 `SymmBuffer` / `BalancedBF16Buffer` 时：
-  - `group` 必须对应真实的 EP 通信域（`world_size` 与 `rank` 为该 EP 组内的大小与编号）；
-  - **`ranks_per_node` 必须准确反映该 EP 通信域在单台物理机上连续排列的卡数**（典型 8 卡机连续 EP 传 `ranks_per_node=8`）。
-- **重要边界**：
-  - 若当前部署中单个 EP 通信域在同一台机器上并非连续 8 卡（例如每机仅占 4 卡、或采用交错/跨机非连续 EP 编排），**请勿硬编码传 `ranks_per_node=8`**，应传入该 EP 组在单机上的实际连续卡数。无法保证同机映射时可传 `ranks_per_node=0`，此时系统将所有 `peer != rank` 均按远端 UDMA 处理，作为保守诊断口径。
+- `group` 使用实际 EP 通信域，按组内 rank 编号。连续编排时，`ranks_per_node` 传该组在一台物理机上连续的 rank 数。每机 8 卡传 `8`，每机 4 卡传 `4`，各节点连续 rank 数必须相同且能整除 EP 大小。交错编排或无法确认连续性时用 `0` 选择通用遍历。
+- 该参数参与 peer 遍历、工作分配和权重 QP 映射。无论取值如何，稀疏模式都为同机其他 rank 和跨机 rank 建链。建链表示已具备 UDMA 通道，具体搬运方式仍由各阶段与传输配置决定。
+- W8A8 反向 dY 派发和 X 重派发中，本卡数据由全部 32 个 worker 均分，非自身 peer 使用对称映射的四条 Token QP。Owner 回收梯度时，稀疏模式使用对应权重四元组，不再叠加稠密模式的同机 worker 上限。
 
 ### 3.3 跨层复用 `SymmBuffer` / SHMEM Session（强烈建议）
 
@@ -81,9 +79,9 @@ SHMEM 建链阶段需为每条 `(peer, qp)` 创建并等待 HCOMM Channel 就绪
 
 ### 3.4 统一环境变量配置与超时参数（建议核对）
 
-1. **稀疏模式环境变量**（**所有 rank 必须保持一致**）：
+1. **稀疏模式环境变量**（**所有 rank 解析后的配置必须一致**）：
    - `DEEPEP_MEGAMOE_UDMA_QP_MODE`：
-     - 未设置或 `on_demand` / `sparse` / `sparse4` / `4`：**默认模式**，跨机每 peer 4 条 QP（1 个完整 3:1 quartet，推荐首选）；
+     - 未设置或 `on_demand` / `sparse` / `sparse4` / `4`：**默认模式**，每个非自身 peer 有 4 条 Token QP（1 个完整 3:1 quartet，推荐首选）；
      - `dense` / `0`：回退历史全量稠密模式（用于排查定位或 A/B 对比）。
    - `DEEPEP_SHMEM_DENSE_QPS=1`：全局强制回退稠密模式（优先级高于 `DEEPEP_MEGAMOE_UDMA_QP_MODE`）。
    - `DEEPEP_CLOS_QP_MODE` 只控制 Direct Global Clos。MegaMoE 自行选择模式，只有启用 UDMA 且 Token QP 为 32 时才启用稀疏计划。

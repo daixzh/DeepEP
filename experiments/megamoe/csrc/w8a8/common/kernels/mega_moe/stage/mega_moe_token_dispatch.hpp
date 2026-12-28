@@ -990,9 +990,8 @@ __aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker,
 }
 #endif
 
-// Sparse UDMA dispatch preserving exact canonical or PeerBalanced destination rows,
-// batching all peer spans per turn into a single flush/drain/publish and keeping
-// intra-quartet lane rotation from blockJob.jobIndex.
+// Keep the original lane split and destination rows. Batch spans within a GMM1
+// tile, then publish it before issuing the next tile, even on an unlimited turn.
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced>
 __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
@@ -1012,13 +1011,11 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
     DispatchRouteBatch batch{};
     DispatchCopyProgress progress{};
 
-    constexpr uint32_t kTileWindow = 32U;
-    uint32_t tileCounts[kTileWindow] = {};
-    uint32_t tileBase = turnSliceBegin / PipelineTileM;
-    bool hasPending = false;
+    uint32_t pendingTile = 0U;
+    uint32_t pendingRows = 0U;
 
     auto flushAndPublish = [&]() __aicore__ {
-        if (!hasPending) return;
+        if (!pendingRows) return;
         FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr,
                                                                                      scratch, batch, progress);
         DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
@@ -1029,15 +1026,10 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
         __gm__ int32_t* gmm1TileReadyCount =
             reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagDispatchToGmm1Ptr) +
             static_cast<uint64_t>(expertIdx) * syncLayout.dispatchFlagSlotCountPerExpert;
-        for (uint32_t t = 0U; t < kTileWindow; ++t) {
-            if (tileCounts[t] != 0U) {
-                AscendC::AtomicAdd(gmm1TileReadyCount + static_cast<int64_t>(tileBase + t) * INT_CACHELINE,
-                                   static_cast<int32_t>(tileCounts[t]));
-                tileCounts[t] = 0U;
-            }
-        }
+        AscendC::AtomicAdd(gmm1TileReadyCount + static_cast<int64_t>(pendingTile) * INT_CACHELINE,
+                           static_cast<int32_t>(pendingRows));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-        hasPending = false;
+        pendingRows = 0U;
     };
 
     auto handleSpan = [&](uint32_t sourceRank, uint32_t dstRow, uint32_t ordinalBegin, uint32_t rowCount) __aicore__ {
@@ -1053,26 +1045,21 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
             }
         }
         if (!sub.count) return;
-        const uint32_t outBegin = dstRow + sub.start;
-        const uint32_t outEnd = outBegin + sub.count;
-        const uint32_t firstTile = outBegin / PipelineTileM;
-        const uint32_t lastTile = (outEnd - 1U) / PipelineTileM;
-        if (firstTile < tileBase || lastTile >= tileBase + kTileWindow) {
-            flushAndPublish();
-            tileBase = firstTile;
+        for (uint32_t done = 0U; done < sub.count;) {
+            const uint32_t row = dstRow + sub.start + done;
+            const uint32_t tile = row / PipelineTileM;
+            if (tile != pendingTile) flushAndPublish();
+            pendingTile = tile;
+            const uint32_t room = PipelineTileM - row % PipelineTileM;
+            const uint32_t take = sub.count - done < room ? sub.count - done : room;
+            const uint32_t ordinal = ordinalBegin + sub.start + done;
+            DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                context, common, params, winRankAddr, scratch, expertIdx, static_cast<int32_t>(expertGlobalRowBegin),
+                sourceRank, static_cast<int32_t>(row), static_cast<int32_t>(ordinal),
+                static_cast<int32_t>(ordinal + take), batch, progress);
+            pendingRows += take;
+            done += take;
         }
-        DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
-            context, common, params, winRankAddr, scratch, expertIdx, static_cast<int32_t>(expertGlobalRowBegin),
-            sourceRank, static_cast<int32_t>(outBegin), static_cast<int32_t>(ordinalBegin + sub.start),
-            static_cast<int32_t>(ordinalBegin + sub.start + sub.count), batch, progress);
-        for (uint32_t tileIdx = firstTile; tileIdx <= lastTile; ++tileIdx) {
-            const uint32_t tileRowBegin = tileIdx * PipelineTileM;
-            const uint32_t tileRowEnd = tileRowBegin + PipelineTileM;
-            const uint32_t lo = outBegin > tileRowBegin ? outBegin : tileRowBegin;
-            const uint32_t hi = outEnd < tileRowEnd ? outEnd : tileRowEnd;
-            tileCounts[tileIdx - tileBase] += hi - lo;
-        }
-        hasPending = true;
     };
 
     const bool usePeerBalanced = PeerBalanced && (!TopkWeightsPrefetch || expertGlobalRowEnd <= context.maxOutputSize);

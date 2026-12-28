@@ -315,16 +315,20 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         (a.udmaStages & (Dy ? MegaMoeTransport::BackwardDispatch : MegaMoeTransport::BackwardRedispatch)) &&
         MegaMoeUdmaPlan::SparseActive(workers, sparseLanes)) {
         const uint32_t qp = BackwardUdmaQueue();
-        // On full nodes the XOR quartet is a permutation. Invert it once
-        // per node, including local MTE rows, before searching the row map.
+        // Invert the XOR permutation once per full node for remote GETs.
         if (a.ranksPerNode == 8U && a.world % 8U == 0U) {
             for (uint32_t node = 0; node < a.world; node += 8U) {
                 const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
                 const auto peer = node + (group ^ (qp >> 2U));
+                if (peer == a.rank) continue;
                 const auto range = span(peer);
                 const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, qp & 3U, sparseLanes);
                 if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
             }
+            // Self copies use MTE and can overlap a prefetched remote window on every worker.
+            const auto self = span(a.rank);
+            const auto local = MegaMoeImpl::GetBalancedTokenRange(self.end - self.begin, worker, workers);
+            if (local.count) visit(a.rank, self.begin + local.start, self.begin + local.start + local.count);
             return;
         }
         for (uint32_t peer = 0U; peer < a.world; ++peer) {

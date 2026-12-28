@@ -86,9 +86,12 @@ _SPARSE_LANES_TO_MODE = {0: 0, 4: 1}
 
 def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
     """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand)."""
-    if not udma_qps or token_qps != 32:
+    if not udma_qps:
         return 0
-    if os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0") == "1":
+    dense = os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0")
+    if dense not in ("0", "1"):
+        raise ValueError("DEEPEP_SHMEM_DENSE_QPS must be 0 or 1")
+    if token_qps != 32 or dense == "1":
         return 0
     raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
     mode = (raw or "").strip().lower() or "on_demand"

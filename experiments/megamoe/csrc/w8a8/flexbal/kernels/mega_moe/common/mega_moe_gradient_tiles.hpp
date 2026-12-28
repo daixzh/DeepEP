@@ -210,10 +210,11 @@ struct GradientTiles {
     __aicore__ inline bool CanPullOwner(uint32_t peer) const
     {
         if (peer == rank) return false;
-        if (ownerSparseLanes > 0U &&
-            !MegaMoeUdmaPlan::WeightQpSelected(rank, peer, udmaQp, world, ownerNodeRanks,
-                                               ownerWorkers, ownerTotalQps, ownerSparseLanes)) {
-            return false;
+        if (ownerSparseLanes > 0U) {
+            // The peer mask already limits local GETs. Applying the dense
+            // worker cap as well would exclude entire weight quartets.
+            return MegaMoeUdmaPlan::WeightQpSelected(rank, peer, udmaQp, world, ownerNodeRanks,
+                                                     ownerWorkers, ownerTotalQps, ownerSparseLanes);
         }
         return ownerWorker < localGetLanes || !ownerNodeRanks ||
                world <= ownerNodeRanks || peer / ownerNodeRanks != rank / ownerNodeRanks;

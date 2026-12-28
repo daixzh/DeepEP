@@ -362,6 +362,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                 }
                 check(aclshmemx_set_udma_peer_qp_masks(masks.data(), static_cast<uint32_t>(masks.size())),
                       "aclshmemx_set_udma_peer_qp_masks");
+            } else if (first) {
+                // A failed initialization can leave a mask installed for the next attempt.
+                check(aclshmemx_set_udma_peer_qp_masks(nullptr, 0), "aclshmemx_set_udma_peer_qp_masks");
             }
         }
         if (udma) {

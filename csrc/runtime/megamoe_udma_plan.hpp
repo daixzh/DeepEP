@@ -38,38 +38,19 @@ MEGA_MOE_UDMA_PLAN_HD constexpr bool SparseActive(uint32_t workers, uint32_t lan
     return workers == kTokenWorkers && lanes == kSparseLanes;
 }
 
-// Sparse mode keeps a symmetric UDMA quartet for every non-self peer. The
-// same policy is used for multi-node and single-node EP so routing order stays
-// identical across the dense and on-demand modes.
-MEGA_MOE_UDMA_PLAN_HD constexpr bool IsIntraNodePeer(
-    uint32_t rank, uint32_t peer, uint32_t world, uint32_t ranksPerNode)
-{
-    return ranksPerNode > 0U && world > ranksPerNode && (world % ranksPerNode) == 0U &&
-           (rank / ranksPerNode) == (peer / ranksPerNode);
-}
-
+// Every non-self peer has a UDMA quartet, including same-node peers.
 MEGA_MOE_UDMA_PLAN_HD constexpr bool UseUdmaForPeer(
-    uint32_t rank, uint32_t peer, uint32_t world, uint32_t ranksPerNode, uint32_t lanes)
+    uint32_t rank, uint32_t peer, uint32_t, uint32_t, uint32_t)
 {
-    if (peer == rank) return false;
-    if (lanes == 0U) return true;
-    (void)world;
-    (void)ranksPerNode;
-    // Sparse mode keeps one symmetric quartet for every peer, including
-    // same-node peers. This preserves dense ordering and bitwise results
-    // when FlexBal mixes local and remote contributors.
-    return true;
+    return peer != rank;
 }
 
 // Symmetric XOR quartet in [0, 7]. For ranksPerNode == 8, every remote node's
 // 8 ranks map bijectively onto all 8 quartets for any multiple-of-8 world size.
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerQuartet(
-    uint32_t rank, uint32_t peer, uint32_t ranksPerNode)
+    uint32_t rank, uint32_t peer, uint32_t)
 {
     const uint32_t d = rank ^ peer;
-    if (ranksPerNode == 8U) {
-        return ((d & 7U) ^ (d >> 3U)) & 7U;
-    }
     return (d ^ (d >> 3U)) & 7U;
 }
 
