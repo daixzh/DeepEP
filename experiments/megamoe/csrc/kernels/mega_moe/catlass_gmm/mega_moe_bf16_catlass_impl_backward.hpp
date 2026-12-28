@@ -38,7 +38,7 @@
 #include <new>
 
 #include "kernel_operator.h"
-#include "../common/mega_moe_gradient_tiles.hpp"
+#include "../common/mega_moe_bf16_gradient_tiles.hpp"
 #include "../common/mega_moe_backward_restore.hpp"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass/arch/arch.hpp"

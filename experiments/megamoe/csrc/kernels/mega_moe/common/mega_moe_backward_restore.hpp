@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <type_traits>
 #include "mega_moe_balance_layout.hpp"
+#include "csrc/runtime/megamoe_udma_plan.hpp"
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
@@ -147,7 +148,8 @@ __aicore__ inline void WaitPanel(GM_ADDR ready, uint32_t replicaSlot, uint32_t p
             }
         }
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-        AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
     }
 }
 
@@ -455,7 +457,8 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
                                             uint32_t hidden, uint32_t ffn, GM_ADDR dstBase,
                                             uint32_t replicaWeightOffset, uint32_t projection, uint32_t weightWorkers,
                                             GM_ADDR peerHomeWeights, UdmaGetState& state,
-                                            MegaMoeTrainTimerDevice* timer = nullptr)
+                                            MegaMoeTrainTimerDevice* timer = nullptr, uint32_t ranksPerNode = 0U,
+                                            uint32_t sparseLanes = 0U)
 {
     if constexpr (g_coreType == AscendC::AIV) {
         if (state.submitted || physicalMap == nullptr || replicas == 0U || weightWorkers == 0U) return;
@@ -500,10 +503,14 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
             const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
             GM_ADDR srcExpert = symBase + static_cast<uint64_t>(expert) * plane * sizeof(bfloat16_t);
             GM_ADDR dstExpert = dstBase + dstSlot * plane * sizeof(bfloat16_t);
-            if (owner == rankId) {
-                GM_ADDR localSrc = (peerWeights != nullptr)
-                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(srcExpert, static_cast<int>(rankId)))
-                                       : srcExpert;
+            const bool useUdma =
+                MegaMoeUdmaPlan::UseUdmaForPeer(rankId, owner, worldSize, ranksPerNode, sparseLanes);
+            if (!useUdma) {
+                GM_ADDR peerSrc =
+                    (peerWeights != nullptr)
+                        ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(srcExpert, static_cast<int>(owner)))
+                        : (peerWindows[owner] + balanceOffset + srcWeightOffset +
+                           static_cast<uint64_t>(expert) * plane * sizeof(bfloat16_t));
                 CopyPingPong copy(CopyUbRegion::kLowLarge);
                 const uint64_t blocks = (plane * sizeof(bfloat16_t)) / 32ULL;
                 const uint64_t base = blocks / weightWorkers, extra = blocks % weightWorkers;
@@ -514,7 +521,7 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
                 for (uint64_t pos = 0ULL; pos < cntElems; pos += chunkElems) {
                     const uint32_t n = static_cast<uint32_t>(
                         (cntElems - pos < chunkElems) ? (cntElems - pos) : chunkElems);
-                    copy.Push(localSrc + offBytes + pos * sizeof(bfloat16_t),
+                    copy.Push(peerSrc + offBytes + pos * sizeof(bfloat16_t),
                               dstExpert + offBytes + pos * sizeof(bfloat16_t), n);
                 }
                 copy.Drain();
@@ -522,13 +529,24 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                 continue;
             }
+            uint32_t activeLane = worker;
+            uint32_t activeWorkers = weightWorkers;
+            if (sparseLanes > 0U) {
+                uint32_t lane = 0U;
+                if (!MegaMoeUdmaPlan::WeightPeerLane(rankId, owner, qp, worldSize, ranksPerNode, blockNum,
+                                                     blockNum + weightWorkers, sparseLanes, lane)) {
+                    continue;
+                }
+                activeLane = lane;
+                activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes);
+            }
             for (uint64_t firstRow = 0ULL; firstRow < width; firstRow += rowsPerWqe) {
                 const uint64_t rows = (width - firstRow < rowsPerWqe) ? (width - firstRow) : rowsPerWqe;
                 const uint64_t chunkBytes = rows * rowWidth * sizeof(bfloat16_t);
                 const uint64_t blocks = chunkBytes / 32ULL;
-                const uint64_t base = blocks / weightWorkers, extra = blocks % weightWorkers;
-                const uint64_t off = (uint64_t(worker) * base + (worker < extra ? worker : extra)) * 32ULL;
-                const uint32_t cnt = static_cast<uint32_t>((base + uint64_t(worker < extra)) * 32ULL);
+                const uint64_t base = blocks / activeWorkers, extra = blocks % activeWorkers;
+                const uint64_t off = (uint64_t(activeLane) * base + (activeLane < extra ? activeLane : extra)) * 32ULL;
+                const uint32_t cnt = static_cast<uint32_t>((base + uint64_t(activeLane < extra)) * 32ULL);
                 if (cnt == 0U) continue;
                 const uint64_t rowOffBytes = firstRow * rowWidth * sizeof(bfloat16_t);
                 MegaMoeTrainTimerPassiveScope timerScope(

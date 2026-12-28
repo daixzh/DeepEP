@@ -13,28 +13,14 @@ if(NOT DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE MATCHES "^[01]$")
     message(FATAL_ERROR "DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
 endif()
 
-set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "MegaMoE entry points to build")
-set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full train w8a8_train bf16_train bf16_dev flexbal_train flexbal_dev)
-if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|train|w8a8_train|bf16_train|bf16_dev|flexbal_train|flexbal_dev)$")
-    message(FATAL_ERROR "Invalid DEEPEP_MEGAMOE_BUILD_MODE")
+set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "MegaMoE entry points to build (full, w8a8_train, bf16_train)")
+set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full w8a8_train bf16_train)
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|w8a8_train|bf16_train)$")
+    message(FATAL_ERROR "DEEPEP_MEGAMOE_BUILD_MODE must be one of: full, w8a8_train, bf16_train")
 endif()
 
 set(megamoe_definitions CATLASS_ARCH=3510)
 option(DEEPEP_MEGAMOE_UDMA "Use UDMA for remote MegaMoE training payloads" OFF)
-if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_dev")
-    if(NOT DEEPEP_MEGAMOE_UDMA)
-        message(FATAL_ERROR "bf16_dev requires UDMA")
-    endif()
-    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_BF16_DEV=1)
-elseif(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_(train|dev)$")
-    if(NOT DEEPEP_MEGAMOE_UDMA)
-        message(FATAL_ERROR "${DEEPEP_MEGAMOE_BUILD_MODE} requires UDMA")
-    endif()
-    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_MOONEP_ONLY=1)
-    if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "flexbal_dev")
-        list(APPEND megamoe_definitions DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1)
-    endif()
-endif()
 if(DEEPEP_MEGAMOE_UDMA)
     list(APPEND megamoe_definitions DEEPEP_MEGAMOE_UDMA=1)
 endif()
@@ -48,6 +34,7 @@ if(DEEPEP_MEGAMOE_TIMER_DETAIL)
     endif()
     list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER_DETAIL=1)
 endif()
+
 set(quantized_include_dirs
     "${PROJECT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/csrc"
@@ -85,9 +72,8 @@ set(bf16_include_dirs "${CMAKE_CURRENT_SOURCE_DIR}"
 # at its original default so changing this Host option preserves device caches.
 set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE})
 
-# One compile configuration for every entry: the training kernels align to
-# the quantized regime (auto-sync off, static compile, tensor API), keeping
-# only the BF16 schedule macros the code consumes.
+# One compile configuration for every entry: all kernels align to the same
+# regime (auto-sync off, static compile, tensor API).
 set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
     --cce-auto-infer-kernel-type=false --cce-auto-sync=off -DL2_CACHE_HINT
     -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1
@@ -122,39 +108,32 @@ function(megamoe_device_object object source)
         DEPFILE "${object}.d" VERBATIM)
 endfunction()
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/W8A8.cmake")
-# W8A8-only wheels use the FlexBal ABI for the public _C module. Do not
-# compile BF16 just to answer build_mode() or Timer queries.
-set(w8a8_primary OFF)
-if(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(w8a8_train|flexbal_train|flexbal_dev)$")
-    set(w8a8_primary ON)
-endif()
-if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^bf16_(train|dev)$")
-    # Keep the original developer targets. A multi-provider wheel checks
-    # both ABIs with their own include order and symbol definitions.
-    foreach(action IN ITEMS check objects)
-        add_custom_target(megamoe_${action}_w8a8)
-        foreach(direction IN ITEMS forward backward)
-            add_custom_target(megamoe_${action}_w8a8_${direction})
-            add_dependencies(megamoe_${action}_w8a8 megamoe_${action}_w8a8_${direction})
-        endforeach()
-    endforeach()
-    if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_")
-        megamoe_w8a8_variant(native)
-    endif()
-    megamoe_w8a8_variant(flexbal)
-endif()
-if(w8a8_primary)
-    return()
-endif()
-
 set(build_inference 0)
-set(build_bf16_train 1)
 set(build_w8a8_train 0)
-set(megamoe_entries mega_moe_bf16_forward mega_moe_bf16_backward mega_moe_balance moonep_rank)
+set(build_bf16_train 0)
+set(megamoe_entries moonep_rank)
+set(megamoe_host_sources csrc/bindings.cpp csrc/balance.cpp)
+
 if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "full")
     set(build_inference 1)
-    list(APPEND megamoe_entries mega_moe)
+    set(build_w8a8_train 1)
+    set(build_bf16_train 1)
+elseif(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "w8a8_train")
+    set(build_w8a8_train 1)
+elseif(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_train")
+    set(build_bf16_train 1)
+endif()
+
+if(build_w8a8_train)
+    list(APPEND megamoe_entries mega_moe_w8a8_forward mega_moe_w8a8_backward)
+    list(APPEND megamoe_host_sources csrc/plan_w8a8.cpp csrc/forward_w8a8.cpp csrc/backward_w8a8.cpp)
+endif()
+if(build_inference)
+    list(APPEND megamoe_entries mega_moe mega_moe_w8a8_inference)
+endif()
+if(build_bf16_train)
+    list(APPEND megamoe_entries mega_moe_bf16_forward mega_moe_bf16_backward mega_moe_balance)
+    list(APPEND megamoe_host_sources csrc/plan_bf16.cpp csrc/forward.cpp csrc/backward.cpp)
 endif()
 
 set(megamoe_objects)
@@ -179,13 +158,7 @@ add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/backward.cpp)
-if(build_inference)
-    target_sources(megamoe_ext PRIVATE csrc/plan_quantized.cpp)
-endif()
-if(build_bf16_train)
-    target_sources(megamoe_ext PRIVATE csrc/plan_bf16.cpp csrc/balance.cpp)
-endif()
+pybind11_add_module(megamoe_ext ${megamoe_host_sources})
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}

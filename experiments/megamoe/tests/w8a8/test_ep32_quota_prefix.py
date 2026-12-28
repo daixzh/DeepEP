@@ -7,7 +7,7 @@ and run separately, supply --build-only LIB with --flags, then --library LIB.
 
 import numpy as np
 
-from deep_ep_experimental.megamoe._flexbal.balancing_plan import _proportional_source_quota
+from deep_ep_experimental.megamoe.balancing_plan import _proportional_source_quota
 
 
 def _inputs():

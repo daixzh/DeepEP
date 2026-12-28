@@ -514,7 +514,7 @@ public:
                 return true;
             }
             activeLane_ = lane;
-            activeLanes_ = sparseLanes_;
+            activeLanes_ = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes_);
         }
         timerStage_ = cursor.matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         if (timer_ != nullptr && timer_->Enabled()) {

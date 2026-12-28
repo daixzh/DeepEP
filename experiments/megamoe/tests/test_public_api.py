@@ -66,14 +66,12 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
 @pytest.mark.parametrize("row_major", [False, True])
 @pytest.mark.parametrize("shared_precision", [None, "bf16", "mxfp8"])
 def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_major, shared_precision):
-    from deep_ep_experimental.megamoe._flexbal import api as flex
+    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api
 
-    for name in ("npu_api", "require_native", "_MegaRuntime"):
-        monkeypatch.setattr(flex, name, getattr(api, name))
     monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
     shared_mx = tuple(object() for _ in range(4))
     quantize = Mock(side_effect=[shared_mx[:2], shared_mx[2:]])
-    monkeypatch.setitem(sys.modules, flex.__package__ + "._w8a8", SimpleNamespace(_shared_operand=quantize))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", SimpleNamespace(_shared_operand=quantize))
     x = Tensor(np.zeros((17, 1024)), "bfloat16")
     y = Tensor(np.empty_like(x.data), x.dtype)
     counts = Tensor([12, 22], "int32")
@@ -81,12 +79,14 @@ def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_m
     plan.forward.return_value = (y, counts)
     ext = SimpleNamespace(build_mode="full", buffer_size=Mock(return_value=2 << 20),
                           training_udma_qps=lambda: 32, ffts_config=lambda: 123, Plan=Mock(return_value=plan))
-    monkeypatch.setattr(flex, "_extension", lambda: ext)
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "npu_api", api.npu_api)
     options = dict(num_shared_experts=1, shared_precision=shared_precision) if shared_precision else {}
     b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8",
                        forward_dispatch="udma", forward_combine="udma", **options)
     try:
-        assert type(b) is flex.SymmBuffer and b._training_api is None
+        assert type(b) is w8a8_api.W8A8Buffer and b._training_api is None
         ext.buffer_size.assert_called_once_with(2, 2, 17, 2, 1024, False)
         b.prepare(17)
         assert ext.Plan.call_args.args[1:8] == (256, 2, 2, 2, 17, False, int(bool(shared_precision)))

@@ -5,11 +5,7 @@
 #include "version/asc_devkit_version.h"
 #endif
 #include "basic_api/kernel_basic_intf.h"
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-#include "common/mega_moe_balance_layout.hpp"
-#else
 #include "common/mega_moe_peer_slots.hpp"
-#endif
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
@@ -17,7 +13,6 @@
 #include "common/moonep_rank_barrier.hpp"
 #include "mc2_common/mc2_moe_context.hpp"
 
-#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 namespace MegaMoeBalance {
 using namespace AscendC;
 
@@ -131,11 +126,9 @@ __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float
 
 }  // namespace MegaMoeBalance
 #endif
-#endif
 
 using namespace AscendC;
 
-#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
     GM_ADDR context, GM_ADDR first, GM_ADDR second, GM_ADDR mapping, GM_ADDR output1, GM_ADDR output2,
     MegaMoeBalance::KernelConfig cfg, bool reduce)
@@ -240,7 +233,6 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_balance_kernel_d
     mega_moe_balance<<<block_dim, nullptr, stream>>>(context, first, second, mapping, output1, output2, *config,
                                                     reduce);
 }
-#endif
 
 __mix__(1, 2) __global__ __aicore__ void mega_moe_moonep_placement(
     GM_ADDR countsAddress, GM_ADDR destinationsAddress, GM_ADDR copiesAddress, int32_t home, int32_t capacity)

@@ -12,7 +12,7 @@ from experiments.megamoe.tests.w8a8._sources import read_source
 
 HERE = Path(__file__).resolve().parent
 MEGAMOE = HERE.parents[1]
-FLEX = MEGAMOE / "csrc/w8a8/flexbal"
+FLEX = MEGAMOE / "csrc"
 
 
 @pytest.fixture
@@ -25,11 +25,9 @@ def run_fixture(w8a8_includes, tmp_path):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
 
     def run(fixture, detail=False, product=False):
-        flags = ["-DDEEPEP_MEGAMOE_W8A8_FLEXBAL=1"]
+        flags = []
         if detail:
             flags.append("-DDEEPEP_MEGAMOE_TIMER_DETAIL")
-        if product:
-            flags.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
         if fixture == "owner_sum":
             # The fixture implements the hardware operations and timer interfaces.
             for name in ("kernel_operator.h", "mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp"):

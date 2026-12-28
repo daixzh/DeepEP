@@ -7,7 +7,7 @@ namespace MegaMoeImpl {
 // Native and FlexBal both use the same peer line for input and output.
 // A peer may already have published n+1 while we are still waiting for n.
 // Advance our own counter by exactly one even when the peer is ahead.
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) || defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
 using ForwardRankEpoch = uint32_t;
 #else
 using ForwardRankEpoch = int32_t;
@@ -15,7 +15,7 @@ using ForwardRankEpoch = int32_t;
 
 __aicore__ inline void WaitForwardRankEpoch(__gm__ ForwardRankEpoch* arrival, ForwardRankEpoch expected)
 {
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) || defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
     // Epochs differ by at most one barrier. Unsigned subtraction also handles wraparound.
     while (uint32_t(AscendC::ReadGmByPassDCache(arrival) - expected) >= (1U << 31)) {}
 #else

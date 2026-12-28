@@ -170,7 +170,7 @@ def test_wheel_rejects_missing_megamoe_member(tmp_path, missing):
     [
         ("build/stale/deep_ep_experimental/megamoe/_C.old.so", "nested MegaMoE"),
         ("deep_ep_experimental/megamoe/_C.old.so", "Incomplete MegaMoE"),
-        ("deep_ep_experimental/megamoe/libextra_kernel.so", "one device library"),
+        ("deep_ep_experimental/megamoe/libextra_kernel.so", "expected one _C extension"),
     ],
 )
 def test_wheel_rejects_extra_megamoe_library(tmp_path, extra, error):
@@ -290,33 +290,19 @@ def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, fault, monkeypatch)
         )
 
 
-@pytest.mark.parametrize("missing", [None, "_native_C.fake.so", "libmegamoe_w8a8_native.so", "_flexbal/api.py", "libmegamoe_w8a8_flexbal.so"])
-def test_training_wheel_requires_complete_variant_pairs(tmp_path, missing):
+@pytest.mark.parametrize("mode", ["full", "w8a8_train", "bf16_train"])
+def test_unified_single_extension_wheel(tmp_path, mode):
     validate = load(ROOT / "scripts/validate_package.py")
-    path = wheel(tmp_path, True, True, variants=("native", "flexbal"), omit=missing)
-    if missing is None:
-        assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == "full"
-    else:
-        with pytest.raises(RuntimeError, match="Incomplete MegaMoE"):
-            validate.inspect_wheel(path)
-
-
-@pytest.mark.parametrize("mode", ["flexbal_train", "flexbal_dev", "w8a8_train"])
-def test_primary_flexbal_wheel(tmp_path, mode):
-    validate = load(ROOT / "scripts/validate_package.py")
-    args = dict(mode=mode, variants=("native",) if mode == "w8a8_train" else ())
-    path = wheel(tmp_path, True, True, **args)
+    path = wheel(tmp_path, True, True, mode=mode)
     assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == mode
-    with pytest.raises(RuntimeError, match="primary FlexBal"):
-        validate.inspect_wheel(wheel(tmp_path, True, True, omit="_flexbal/api.py", **args))
     stale = "deep_ep_experimental/megamoe/_flexbal_C.fake.so"
-    with pytest.raises(RuntimeError, match="one device library"):
-        validate.inspect_wheel(wheel(tmp_path, True, True, extra=stale, **args))
+    with pytest.raises(RuntimeError, match="expected one _C extension"):
+        validate.inspect_wheel(wheel(tmp_path, True, True, extra=stale, mode=mode))
 
 
 def test_megamoe_rejects_wheel_from_different_sdk_pin(tmp_path):
     validate = load(ROOT / "scripts/validate_package.py")
-    path = wheel(tmp_path, True, True, mode="flexbal_train")
+    path = wheel(tmp_path, True, True, mode="w8a8_train")
     lock = tmp_path / "dependencies.lock.json"
     lock.write_text(json.dumps({"shmem": {"revision": "test-sdk"}}))
     validate.inspect_wheel(path, source=tmp_path)

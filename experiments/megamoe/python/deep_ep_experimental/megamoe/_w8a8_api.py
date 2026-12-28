@@ -1,20 +1,28 @@
 # Copyright (c) 2026, Lu Lu
 
-"""Shared W8A8 buffer and launch contracts. The public modules select the ABI."""
+"""Unified W8A8 buffer, symmetric weight staging, and training launch contracts."""
 
 from __future__ import annotations
 
+import math
+import os
+import sys
 import threading
 from typing import TYPE_CHECKING, Literal
 
+from deep_ep._native import npu_api, require_native
+from deep_ep._runtime import _physical_device_id, integer
 from .api import (
     SymmBuffer,
     _bf16_buffer_size,
     _check_dimensions,
     _check_save_options,
     _encode_udma_stages_with_sparse,
+    _extension,
     _resolve_megamoe_udma_sparse_lanes,
+    _routed_weight_layout,
 )
+from .validation import collective_check
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,15 +48,17 @@ def _check_shared_fp8_weight_format(weight, name):
         )
 
 
-class W8A8Buffer(SymmBuffer):
-    """Keep plan ownership separate from the public training dispatch hook.
+def _flexbal_direct_home(owner):
+    # Routed recompute retains a private physical W1 and scales across
+    # microbatches. Only saved Gate/Up can reuse the compact replica arena.
+    return (owner.fuse_shared_and_redispatch and owner.gmm1_save_type in ("bf16", "mxfp8")
+            and not owner.flexbal_owner_push and not owner.dispatch_bf16)
 
-    The dual-entry extension also serves inference and some non-FlexBal
-    training modes. Its ABI is fixed even when self.flexbal is false.
-    """
+
+class W8A8Buffer(SymmBuffer):
+    """Unified W8A8 buffer covering inference, Native training, and FlexBal training."""
 
     _w8a8_buffer = True
-    _flexbal_abi = False
 
     def __init__(
         self,
@@ -88,6 +98,7 @@ class W8A8Buffer(SymmBuffer):
         backward_redispatch: str | None = None,
         backward_dispatch: str | None = None,
         backward_combine: str | None = None,
+        route_weight_before_gmm2: bool | None = None,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
         backward_dispatch_qp_weights: tuple[int, ...] | Literal["auto"] | None = None,
@@ -96,28 +107,22 @@ class W8A8Buffer(SymmBuffer):
         import torch.distributed as dist
 
         api = self._buffer_api
-        if not self._flexbal_abi:
-            self.flexbal = False
         if not isinstance(group, (api.StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, api.StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         bf16_training = bf16 and need_grad is True
         w8a8_training = mma_type == "fp8xfp8" and need_grad is True
-        if self._flexbal_abi:
-            if not w8a8_training:
-                # The common inference wrapper owns input validation and stream
-                # ordering. Only Plan construction comes from this W8 extension.
-                self._training_api = None
-            zero_copy = bool(w8a8_training and flexbal)
-            if symmetric_weight_layers is None:
-                symmetric_weight_layers = int(zero_copy)
-            if (type(symmetric_weight_layers) is not int or symmetric_weight_layers < 0
-                    or bool(symmetric_weight_layers) != zero_copy):
-                raise ValueError("W8A8 FlexBal requires at least one symmetric weight layer, other modes require zero")
+        self._training_api = _calls if w8a8_training else None
+        zero_copy = bool(w8a8_training and flexbal)
+        if symmetric_weight_layers is None:
+            symmetric_weight_layers = int(zero_copy)
+        if (type(symmetric_weight_layers) is not int or symmetric_weight_layers < 0
+                or bool(symmetric_weight_layers) != zero_copy):
+            raise ValueError("W8A8 FlexBal requires at least one symmetric weight layer, other modes require zero")
         if ranks_per_node is None:
             ranks_per_node = 8 if bf16_training or w8a8_training else 0
-            if self._flexbal_abi and w8a8_training and flexbal:
+            if w8a8_training and flexbal:
                 # Incomplete or non-node-major groups can use generic peer order.
                 ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
@@ -127,22 +132,14 @@ class W8A8Buffer(SymmBuffer):
         error = None
         placement_cost = None
         try:
-            if self._flexbal_abi:
-                api.integer("world_size", size, 2, 1024 if bf16 else 128)
-            else:
-                # Frameworks can pass their full W8A8 configuration even when the
-                # planner is disabled. Reject active FlexBal options, never ignore them.
-                if symmetric_weight_layers is not None and (
-                    type(symmetric_weight_layers) is not int or symmetric_weight_layers != 0
-                ):
-                    raise ValueError("Native W8A8 requires zero symmetric weight layers")
-                if (
-                    flexbal is not False or flexbal_proportional is not False or flexbal_fixed_owner is not False
-                    or flexbal_cost_ns is not None or flexbal_owner_push is not False or flexbal_planner != "device"
-                    or flexbal_locality_quota is not False or fuse_shared_and_redispatch is not False
-                    or shared_weight_quant != "1d"
-                ):
-                    raise ValueError("Non-default FlexBal options require flexbal=True")
+            api.integer("world_size", size, 2, 1024 if bf16 else 128)
+            if not flexbal and (
+                flexbal_proportional is not False or flexbal_fixed_owner is not False
+                or flexbal_cost_ns is not None or flexbal_owner_push is not False or flexbal_planner != "device"
+                or flexbal_locality_quota is not False or fuse_shared_and_redispatch is not False
+                or shared_weight_quant != "1d"
+            ):
+                raise ValueError("Non-default FlexBal options require flexbal=True")
             if shared_gmm1_save_type is None:
                 shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
             elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
@@ -169,64 +166,59 @@ class W8A8Buffer(SymmBuffer):
                     udma_stages &= ~(1 << i)
             _check_dimensions(api.integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                               num_shared_experts, mma_type, activation, size, ranks_per_node, timeout,
-                              max_tokens=16384 if bf16 else 65536, check_world=not self._flexbal_abi)
-            if self._flexbal_abi:
-                if not flexbal and w8a8_training and num_shared_experts > 1:
-                    raise ValueError("Use w8a8_train, train or full for Native with multiple shared experts")
-                if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
-                    raise ValueError("flexbal_owner_push requires FlexBal")
-                if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
-                    raise ValueError("flexbal_fixed_owner requires FlexBal")
-                if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
-                    raise ValueError("flexbal_proportional requires FlexBal")
-                if type(flexbal_locality_quota) is not bool or (flexbal_locality_quota and not flexbal):
-                    raise ValueError("flexbal_locality_quota requires FlexBal")
-                if flexbal and flexbal_planner == "device":
-                    flexbal_planner = api.os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_PLANNER", "device")
-                if flexbal_planner == "owner_cost" and (
-                    not flexbal_proportional or flexbal_fixed_owner or flexbal_locality_quota
-                    or size != 32 or num_experts != 256 or num_topk != 8
-                    or num_max_tokens_per_rank != 4096 or ranks_per_node != 8
-                ):
-                    raise ValueError("owner_cost requires EP32/8 per node, E256, M4096, Top8, proportional placement")
-                if flexbal_planner not in ("device", "device_v4", "v4", "greedy", "owner_cost"):
-                    raise ValueError("flexbal_planner must be 'device', 'owner_cost', 'device_v4', 'v4', or 'greedy'")
-                if flexbal_planner != "device" and not flexbal:
-                    raise ValueError("flexbal_planner requires FlexBal")
-                if flexbal_cost_ns is not None and flexbal_planner != "device":
-                    raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
-                if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
-                    raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
-                self._flexbal_dev = api.build_mode() == "flexbal_dev"
-                wide_layout = self._flexbal_dev and size in (2, 4) and num_experts == 256
-                if flexbal and (not w8a8_training or (num_experts // size > 32 and not wide_layout)
-                                or hidden % 256 or intermediate_hidden % 256):
-                    raise ValueError("FlexBal requires W8A8 training, a supported home layout and H/F aligned to 256")
-                if flexbal and max_recv_tokens is None:
-                    if flexbal_fixed_owner:
-                        raise ValueError("FlexBal with flexbal_fixed_owner=True requires explicit max_recv_tokens")
-                    max_recv_tokens = api._default_flexbal_max_recv_tokens(
-                        num_max_tokens_per_rank, num_topk, size, num_experts // size
-                    )
-                if flexbal_cost_ns is not None:
-                    if not flexbal or size != 8 or flexbal_fixed_owner:
-                        raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
-                    if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
-                        raise ValueError("flexbal_cost_ns requires four or five integer costs in ns")
-                    placement_cost = tuple(
-                        api.integer("flexbal_cost_ns", value, 1 if i == 0 else 0, (1 << 31) - 1)
-                        for i, value in enumerate(flexbal_cost_ns)
-                    )
-                    if len(placement_cost) == 4:
-                        placement_cost += (0,)
-                if fuse_shared_and_redispatch:
-                    if not flexbal or num_shared_experts < 1:
-                        raise ValueError("FlexBal fused shared and redispatch requires at least one W8A8 training shared expert")
-                    save_dispatched_x = False
-                if shared_weight_quant not in ("1d", "2d") or (
-                    shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
-                ):
-                    raise ValueError("2D shared weight quantization requires fused MXFP8 shared and redispatch")
+                              max_tokens=16384 if bf16 else 65536, check_world=False)
+            if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
+                raise ValueError("flexbal_owner_push requires FlexBal")
+            if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
+                raise ValueError("flexbal_fixed_owner requires FlexBal")
+            if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
+                raise ValueError("flexbal_proportional requires FlexBal")
+            if type(flexbal_locality_quota) is not bool or (flexbal_locality_quota and not flexbal):
+                raise ValueError("flexbal_locality_quota requires FlexBal")
+            if flexbal and flexbal_planner == "device":
+                flexbal_planner = api.os.environ.get("DEEPEP_MEGAMOE_FLEXBAL_PLANNER", "device")
+            if flexbal_planner == "owner_cost" and (
+                not flexbal_proportional or flexbal_fixed_owner or flexbal_locality_quota
+                or size != 32 or num_experts != 256 or num_topk != 8
+                or num_max_tokens_per_rank != 4096 or ranks_per_node != 8
+            ):
+                raise ValueError("owner_cost requires EP32/8 per node, E256, M4096, Top8, proportional placement")
+            if flexbal_planner not in ("device", "device_v4", "v4", "greedy", "owner_cost"):
+                raise ValueError("flexbal_planner must be 'device', 'owner_cost', 'device_v4', 'v4', or 'greedy'")
+            if flexbal_planner != "device" and not flexbal:
+                raise ValueError("flexbal_planner requires FlexBal")
+            if flexbal_cost_ns is not None and flexbal_planner != "device":
+                raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
+            if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if flexbal and (not w8a8_training or num_experts // size > 32
+                            or hidden % 256 or intermediate_hidden % 256):
+                raise ValueError("FlexBal requires W8A8 training, a supported home layout and H/F aligned to 256")
+            if flexbal and max_recv_tokens is None:
+                if flexbal_fixed_owner:
+                    raise ValueError("FlexBal with flexbal_fixed_owner=True requires explicit max_recv_tokens")
+                max_recv_tokens = api._default_flexbal_max_recv_tokens(
+                    num_max_tokens_per_rank, num_topk, size, num_experts // size
+                )
+            if flexbal_cost_ns is not None:
+                if not flexbal or size != 8 or flexbal_fixed_owner:
+                    raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
+                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
+                    raise ValueError("flexbal_cost_ns requires four or five integer costs in ns")
+                placement_cost = tuple(
+                    api.integer("flexbal_cost_ns", value, 1 if i == 0 else 0, (1 << 31) - 1)
+                    for i, value in enumerate(flexbal_cost_ns)
+                )
+                if len(placement_cost) == 4:
+                    placement_cost += (0,)
+            if fuse_shared_and_redispatch:
+                if not flexbal or num_shared_experts < 1:
+                    raise ValueError("FlexBal fused shared and redispatch requires at least one W8A8 training shared expert")
+                save_dispatched_x = False
+            if shared_weight_quant not in ("1d", "2d") or (
+                shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
+            ):
+                raise ValueError("2D shared weight quantization requires fused MXFP8 shared and redispatch")
             if type(dispatch_bf16) is not bool:
                 raise ValueError("dispatch_bf16 must be a bool")
             if type(save_shared_gate_up) is not bool:
@@ -242,22 +234,13 @@ class W8A8Buffer(SymmBuffer):
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
             _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type)
+            if route_weight_before_gmm2 is None:
+                route_weight_before_gmm2 = bool(need_grad)
+            elif type(route_weight_before_gmm2) is not bool:
+                raise TypeError("route_weight_before_gmm2 must be bool or None")
+            if need_grad and not route_weight_before_gmm2:
+                raise ValueError("Training requires route_weight_before_gmm2=True")
             api._check_build_mode(bf16_training, w8a8_training)
-            if self._flexbal_abi and self._flexbal_dev:
-                # Two bits of capacity matter to the packed reduction: a 32-group
-                # bitmap and a 16-bit route ordinal. Slot capacity was checked above.
-                if (size not in (2, 4, 8, 16, 32, 64, 128) or num_topk > 32
-                        or num_max_tokens_per_rank % 256 or num_max_tokens_per_rank // 256 > 32
-                        or num_max_tokens_per_rank * num_topk > 1 << 16):
-                    raise ValueError("flexbal_dev requires complete 256-row groups within token capacity")
-                if (not flexbal or not fuse_shared_and_redispatch or not flexbal_proportional
-                        or flexbal_fixed_owner or flexbal_owner_push or flexbal_locality_quota
-                        or placement_cost is not None or flexbal_planner != "device"):
-                    raise ValueError("flexbal_dev requires proportional device FlexBal with fused shared replay")
-                if (shared_precision != "mxfp8" or shared_weight_quant != "2d" or gmm1_save_type == "none"
-                        or shared_gmm1_save_type != "bf16" or dispatch_bf16 or udma_stages != 31):
-                    raise ValueError("flexbal_dev requires 2D MXFP8, BF16 or MXFP8 routed and BF16 shared Gate/Up, "
-                                     "and all five UDMA stages")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = api._extension()._inference_max_recv_tokens(
@@ -267,13 +250,6 @@ class W8A8Buffer(SymmBuffer):
             elif w8a8_training:
                 if max_recv_tokens is not None:
                     api.integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
-                    if self._flexbal_abi and self._flexbal_dev:
-                        routes = num_max_tokens_per_rank * num_topk
-                        if max_recv_tokens < routes:
-                            raise ValueError("flexbal_dev requires capacity for at least the average route count")
-                        # Match InferenceMaxRecvTokens on both sides of autograd.
-                        slots = 2 * num_experts // size
-                        max_recv_tokens = min(max_recv_tokens, num_max_tokens_per_rank * size * min(num_topk, slots))
             elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
@@ -300,6 +276,7 @@ class W8A8Buffer(SymmBuffer):
             ranks_per_node,
             timeout,
             need_grad,
+            route_weight_before_gmm2,
             gmm1_save_type,
             max_recv_tokens,
             debug_collectives,
@@ -311,12 +288,10 @@ class W8A8Buffer(SymmBuffer):
             route_weight_before_quant,
             variable_token_counts,
         )
-        if self._flexbal_abi:
-            config += (getattr(self, "_flexbal_dev", False),)
-            if flexbal:
-                config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
-                           flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
-                           fuse_shared_and_redispatch, placement_cost)
+        if flexbal:
+            config += (symmetric_weight_layers, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
+                       flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
+                       fuse_shared_and_redispatch, placement_cost)
         if udma_stages:
             config += (token_qps, udma_qps, udma_sparse_lanes)
         api.collective_check(group, "configuration", error, config)
@@ -334,22 +309,37 @@ class W8A8Buffer(SymmBuffer):
                 if getattr(ext, "w8a8_balance_protocol", None) != 5:
                     raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
                 balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
-                capacity = (balance_offset + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home)
-                            + ext.rank_planner_window_size(size, home))
+                capacity = (
+                    balance_offset
+                    + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home, True, 4)
+                    + ext.rank_planner_window_size(size, home)
+                )
                 capacity = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
-            capacity = int(
-                ext.buffer_size(
-                    size,
-                    num_experts // size,
-                    num_max_tokens_per_rank,
-                    num_topk,
-                    hidden,
-                    route_weight_before_quant or variable_token_counts,
+            if route_weight_before_gmm2:
+                capacity = int(
+                    ext.w8a8_training_buffer_size(
+                        size,
+                        num_experts // size,
+                        num_max_tokens_per_rank,
+                        num_topk,
+                        hidden,
+                        False,
+                    )
                 )
-            )
+            else:
+                capacity = int(
+                    ext.buffer_size(
+                        size,
+                        num_experts // size,
+                        num_max_tokens_per_rank,
+                        num_topk,
+                        hidden,
+                        route_weight_before_quant or variable_token_counts,
+                    )
+                )
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{api.npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -368,6 +358,7 @@ class W8A8Buffer(SymmBuffer):
         self.shared_forward = None
         self.dispatch_bf16 = dispatch_bf16
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
+        self.route_weight_before_gmm2 = route_weight_before_gmm2
         self.flexbal = flexbal
         if flexbal:
             self._init_flexbal(shared_weight_quant, flexbal_proportional, flexbal_fixed_owner, placement_cost,
@@ -384,15 +375,14 @@ class W8A8Buffer(SymmBuffer):
         self._graph_plans = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
-        if self._flexbal_abi:
-            self._symmetric_weight_layers = symmetric_weight_layers
-            self._symmetric_weight_arena = None
-            self._symmetric_weight_range = None
-            self._symmetric_weight_slot_epochs = [0] * symmetric_weight_layers
-            self._symmetric_weight_slot_ready = [None] * symmetric_weight_layers
+        self._symmetric_weight_layers = symmetric_weight_layers
+        self._symmetric_weight_arena = None
+        self._symmetric_weight_range = None
+        self._symmetric_weight_slot_epochs = [0] * symmetric_weight_layers
+        self._symmetric_weight_slot_ready = [None] * symmetric_weight_layers
         try:
             self.allocate_inputs()
-            if self._flexbal_abi and symmetric_weight_layers:
+            if symmetric_weight_layers:
                 self._allocate_weight_arena(home)
         except Exception as failure:
             error = str(failure)
@@ -412,15 +402,299 @@ class W8A8Buffer(SymmBuffer):
             ranks_per_node=ranks_per_node,
             udma_token_qps=token_qps,
             debug_collectives=debug_collectives,
-            **({"weight_arena": self._symmetric_weight_arena} if self._flexbal_abi else {}),
+            weight_arena=self._symmetric_weight_arena,
         )
-        if self._flexbal_abi and self._symmetric_weight_arena is not None:
+        if self._symmetric_weight_arena is not None:
             arena = self._symmetric_weight_arena
             self._symmetric_weight_range = arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size
         if flexbal:
             self._setup_balance(ext, capacity, balance_offset, size, home)
         if bf16 or flexbal:
             self._runtime.barrier()
+
+    def _init_flexbal(self, shared_weight_quant, flexbal_proportional, flexbal_fixed_owner, placement_cost,
+                      flexbal_owner_push, flexbal_planner, flexbal_locality_quota, fuse_shared_and_redispatch,
+                      udma_stages, save_dispatched_x, balance_offset):
+        import torch
+
+        self._shared_weight_quant = shared_weight_quant
+        self.flexbal_proportional = flexbal_proportional
+        self.flexbal_fixed_owner = flexbal_fixed_owner
+        self.flexbal_cost_ns = placement_cost
+        self.flexbal_owner_push = flexbal_owner_push
+        self.flexbal_planner = flexbal_planner
+        self.flexbal_locality_quota = flexbal_locality_quota
+        self._host_plan_cache = {}
+        self._v4_last_opts = None
+        self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+        self.dispatch_rebuilder_factory = None
+        self._balance = self.last_plan = None
+        self._mx_replica_ready = None
+        self._w8a8_standalone = True
+        # FlexBal configuration validation already requires 256-aligned H/F.
+        self._p1_udma_replica_pipeline = (
+            udma_stages == 31 and _flexbal_direct_home(self)
+            and self.num_shared_experts > 0 and self.shared_precision == "mxfp8"
+            and self.save_shared_gate_up and not save_dispatched_x
+        )
+        self._mx_shared_weight_planes = {}
+        self._weight_stream = torch.npu.Stream(device=self._device)
+        self._sequence = self._gradient_epoch = 0
+        self._balance_offset = balance_offset
+
+    def _allocate_weight_arena(self, home):
+        # W1 and W2 in two orientations plus one E8M0 scale per 32 values.
+        self._symmetric_weight_layer_bytes = 6 * home * self.hidden * self.intermediate_hidden * 33 // 32
+        physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+        self._symmetric_weight_arena = require_native("MegaMoE")._SymmetricWeightArena(
+            self._symmetric_weight_layers * self._symmetric_weight_layer_bytes, physical_device
+        )
+
+    def _setup_balance(self, ext, capacity, balance_offset, size, home):
+        address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+        error = None
+        try:
+            self._balance = ext.BalancePlan(address, capacity, balance_offset, self._runtime.rank, size,
+                                            self.x, self.hidden, self.intermediate_hidden, home, home, True, 4)
+            if self.flexbal_cost_ns is not None:
+                self._balance.enable_rank_planner(cost_ns=self.flexbal_cost_ns)
+            elif self.flexbal_planner in ("device_v4", "owner_cost") or self.flexbal_locality_quota:
+                mode = {"device_v4": 1, "owner_cost": 2}.get(self.flexbal_planner, 0)
+                self._balance.enable_rank_planner(
+                    planner_mode=mode, locality_quota=self.flexbal_locality_quota,
+                    has_shared=self.num_shared_experts > 0,
+                )
+                self._v4_last_opts = (mode, self.flexbal_locality_quota, True, self.num_shared_experts > 0)
+            else:
+                self._balance.enable_rank_planner()
+        except Exception as failure:
+            error = str(failure)
+        try:
+            collective_check(self.group, "FlexBal window setup", error)
+            if self._w8a8_training:
+                self._prepare_w8a8_backward(self.x)
+        except Exception:
+            self.destroy()
+            raise
+
+    def _close_balance(self):
+        if getattr(self, "_balance", None) is not None:
+            self._balance.close()
+            self._balance = self.last_plan = None
+        self._mx_replica_ready = None
+        self._replica_execution_arena = (None, {})
+        self._symmetric_weight_range = self._symmetric_weight_arena = None
+        self._symmetric_weight_slot_epochs = []
+        self._symmetric_weight_slot_ready = []
+        self._runtime._weight_arena = None
+        if hasattr(self, "_host_plan_cache"):
+            self._host_plan_cache.clear()
+        if hasattr(self, "_mx_shared_weight_planes"):
+            self._mx_shared_weight_planes.clear()
+        self._weight_stream = None
+        self.dispatch_rebuilder_factory = None
+        self._v4_last_opts = None
+        self._sequence = self._gradient_epoch = 0
+
+    def _symmetric_weight_addresses(self, planes):
+        if self._symmetric_weight_range is None:
+            return ()
+        local, symmetric, size = self._symmetric_weight_range
+        offsets = tuple(plane.data_ptr() - local for plane in planes)
+        registered = tuple(0 <= offset <= size - plane.nbytes for offset, plane in zip(offsets, planes))
+        if all(registered):
+            return tuple(symmetric + offset for offset in offsets)
+        if any(registered):
+            raise ValueError("All four MXFP8 planes must belong to the same registered weight arena")
+        return ()
+
+    def _wait_symmetric_slot_free(self, slot: int, stream) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready) and ready[slot] is not None:
+            consumer_stream, done_event = ready[slot]
+            if stream != consumer_stream:
+                stream.wait_event(done_event)
+
+    def _record_symmetric_slot_ready(self, slot: int, stream, event=None) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready):
+            ready[slot] = (stream, event if event is not None else stream.record_event())
+
+    def _mark_symmetric_slot_used(self, slot: int, stream) -> None:
+        self._record_symmetric_slot_ready(slot, stream)
+
+    def _slot_allocator(self, slot: int):
+        arena = self._symmetric_weight_arena
+        keepalive = arena.keepalive()
+        offset = slot * self._symmetric_weight_layer_bytes
+        end = offset + self._symmetric_weight_layer_bytes
+        view = _extension()._symmetric_weight_view
+
+        def allocate(weight, shape, dtype):
+            nonlocal offset
+            size = math.prod(shape)
+            if offset + size > end:
+                raise ValueError("Prepared weight planes exceed the registered layer slot")
+            tensor = view(weight, arena.local_address(offset, size), shape, dtype, keepalive)
+            offset += size
+            return tensor
+
+        return allocate
+
+    def _stage_symmetric_weights(
+        self,
+        prepared,
+        *,
+        slot: int = 0,
+        need_forward: bool,
+        need_dgrad: bool,
+        caller_stream=None,
+    ):
+        """D2D-copy already-quantized MXFP8 weight directions into a registered slot."""
+        import torch
+        from ._w8a8 import PreparedW8A8Weight, _RegisteredW8A8Weight
+
+        if self._symmetric_weight_arena is None or type(slot) is not int or not 0 <= slot < self._symmetric_weight_layers:
+            raise ValueError("Select a registered symmetric weight layer slot")
+        if (
+            not isinstance(prepared, (tuple, list))
+            or len(prepared) != 2
+            or not all(isinstance(w, PreparedW8A8Weight) for w in prepared)
+        ):
+            raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+        if not need_forward and not need_dgrad:
+            raise ValueError("Symmetric weight staging requires forward or dgrad operands")
+
+        home = self.num_experts // self._runtime.world_size
+        h, f = self.hidden, self.intermediate_hidden
+        if need_forward and prepared[0].forward_row_major != prepared[1].forward_row_major:
+            raise ValueError("Both forward pairs must use the same layout")
+        expected_fwd = (
+            ((home, h, 2 * f), (home, h // 64, 2 * f, 2)),
+            ((home, f, h), (home, f // 64, h, 2)),
+        ) if prepared[0].forward_row_major else (
+            ((home, 2 * f, h), (home, 2 * f, h // 64, 2)),
+            ((home, h, f), (home, h, f // 64, 2)),
+        )
+        expected_bwd = (
+            ((home, h, 2 * f), (home, h, f // 32, 2)),
+            ((home, f, h), (home, f, h // 64, 2)),
+        )
+
+        def check_pair(pair, shapes, name):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"Prepared routed {name} weights must contain (data, scale)")
+            for tensor, shape, dtype in zip(pair, shapes, (torch.float8_e4m3fn, torch.float8_e8m0fnu)):
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tensor.device != self._device
+                    or tensor.dtype != dtype
+                    or tuple(tensor.shape) != shape
+                    or not tensor.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"Prepared routed {name} weights must be contiguous on {self._device} with shape {shape}"
+                    )
+
+        for weight, fwd_shapes, bwd_shapes in zip(prepared, expected_fwd, expected_bwd):
+            if need_forward:
+                check_pair(weight.forward_pair, fwd_shapes, "forward")
+            if need_dgrad:
+                check_pair(weight.dgrad_pair, bwd_shapes, "dgrad")
+
+        stream = caller_stream if caller_stream is not None else npu_api().current_stream(self._device)
+        for weight in prepared:
+            if weight.ready is not None and stream != weight.stream:
+                stream.wait_event(weight.ready)
+        self._wait_symmetric_slot_free(slot, stream)
+        epoch = self._bump_symmetric_slot_epoch(slot)
+        allocate = self._slot_allocator(slot)
+
+        sources, destinations = [], []
+
+        def reserve_pair(pair):
+            with torch.no_grad():
+                copied = []
+                for src in pair:
+                    dst = allocate(src, tuple(src.shape), src.dtype)
+                    sources.append(src)
+                    destinations.append(dst)
+                    src.record_stream(stream)
+                    copied.append(dst)
+                return tuple(copied)
+
+        staged_specs = [
+            (
+                reserve_pair(weight.forward_pair) if need_forward else None,
+                reserve_pair(weight.dgrad_pair) if need_dgrad else None,
+            )
+            for weight in prepared
+        ]
+        stage = getattr(_extension(), "_stage_mx_replica", None)
+        with npu_api().stream(stream):
+            if stage is not None:
+                stage(sources, destinations)
+            else:
+                # Compatibility with older wheels.
+                with torch.no_grad():
+                    for src, dst in zip(sources, destinations):
+                        dst.view(torch.uint8).copy_(src.view(torch.uint8))
+        ready_evt = stream.record_event()
+        self._record_symmetric_slot_ready(slot, stream, ready_evt)
+        staged = tuple(
+            _RegisteredW8A8Weight(
+                fwd_pair, bwd_pair, stream, ready_evt, forward_row_major=need_forward and weight.forward_row_major,
+                sym_slot=slot, sym_epoch=epoch,
+            )
+            for weight, (fwd_pair, bwd_pair) in zip(prepared, staged_specs)
+        )
+        bundled = getattr(prepared, "shared", None)
+        if bundled is not None:
+            from ._w8a8_flexbal import _PreparedWeightsWithShared
+
+            return _PreparedWeightsWithShared(staged, bundled)
+        return staged
+
+    def _bump_symmetric_slot_epoch(self, slot: int) -> int:
+        self._symmetric_weight_slot_epochs[slot] += 1
+        return self._symmetric_weight_slot_epochs[slot]
+
+    def _check_symmetric_slot_epoch(self, slot: int, epoch: int, stage: str) -> None:
+        epochs = getattr(self, "_symmetric_weight_slot_epochs", None)
+        if epochs is not None and 0 <= slot < len(epochs) and epochs[slot] != epoch:
+            raise ValueError(
+                f"Symmetric weight slot {slot} was overwritten before {stage}; "
+                "pass backward_weights_provider to reuse one slot across layers, or increase symmetric_weight_layers"
+            )
+
+    def _prepare(self, bs, limit=0.0, save_type=None, experts=None, *, capturing=None):
+        integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        if self.mma_type == "bf16xbf16":
+            from ._bf16 import prepare_plan, validate_buffer_inputs
+
+            validate_buffer_inputs(self, bs)
+            return prepare_plan(self, bs, limit, save_type)
+        if self._w8a8_training:
+            return self._prepare_w8a8_training(bs, experts)
+        return self._prepare_inference(bs, capturing)
+
+    def _prepare_w8a8_training(self, bs, experts=None):
+        # Shared training planes are folded into one physical FFN.
+        shared_experts = int(self.num_shared_experts > 0)
+        if self.shared_forward is not None:
+            shared_experts = 0
+        experts = experts if self.flexbal and experts is not None else self.num_experts // self.group.size()
+        key = (bs, self.max_recv_tokens, shared_experts)
+        if self.flexbal:
+            key += (experts,)
+        if self._plan_key == key:
+            return
+        self._create_training_plan(bs, shared_experts, key, experts)
+
+    @staticmethod
+    def _stream_is_capturing():
+        return bool(getattr(npu_api(), "is_current_stream_capturing", lambda: False)())
+
 
     def _prepare_inference(self, bs, capturing):
         if capturing is None:
@@ -449,8 +723,8 @@ class W8A8Buffer(SymmBuffer):
                 self.group.size(),
                 self.num_max_tokens_per_rank,
                 self.mma_type == "fp8xfp4",
-                # The W8 launch folds all local experts into one physical FFN.
-                int(self.num_shared_experts > 0) if self._flexbal_abi and self.mma_type == "fp8xfp8" else self.num_shared_experts,
+                # W8A8 folds all local shared experts into one physical FFN.
+                int(self.num_shared_experts > 0) if self.mma_type == "fp8xfp8" else self.num_shared_experts,
                 self.ranks_per_node,
                 ext.ffts_config(),
                 address,
@@ -459,6 +733,7 @@ class W8A8Buffer(SymmBuffer):
                 self.route_weight_before_quant,
                 self.variable_token_counts,
                 workspace_hint,
+                route_weight_before_gmm2=self.route_weight_before_gmm2,
             )
         if previous is not None:
             previous.disable_compute_replay()
@@ -548,13 +823,11 @@ class W8A8Buffer(SymmBuffer):
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        self._reject_frozen()
         if not self._w8a8_training:
             return super().validate_inputs(bs, x=x)
         api = self._buffer_api
-        if self._flexbal_abi:
-            from ._flexbal._w8a8 import validate_inputs
-        else:
-            from ._native._w8a8 import validate_inputs
+        from ._w8a8 import validate_inputs
 
         error = None
         try:
@@ -568,15 +841,14 @@ class W8A8Buffer(SymmBuffer):
             error = str(failure)
         api.collective_check(self.group, "input preflight", error, bs)
 
-    def destroy(self):
-        with self._lock:
-            self._runtime.close()
-            if self._flexbal_abi and getattr(self, "flexbal", False):
-                self._close_balance()
-            self._plan = self._plan_bs = self._plan_key = None
-            self._w8a8_backward_plan = None
-            self._graph_plans.clear()
-            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+    def _release_local(self):
+        if getattr(self, "flexbal", False):
+            self._close_balance()
+        self._plan = self._plan_bs = self._plan_key = None
+        self._w8a8_backward_plan = None
+        self._graph_plans.clear()
+        self._symmetric_weight_arena = self._symmetric_weight_range = None
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
 
 class TrainingAPI:
@@ -692,10 +964,7 @@ class TrainingAPI:
         The backward pack can omit both forward pairs unless Gate/Up must be
         recomputed, in which case include the forward W1 pair as well.
         """
-        if self.flexbal:
-            from ._flexbal._w8a8 import prepare_shared_weights
-        else:
-            from ._native._w8a8 import prepare_shared_weights
+        from ._w8a8 import prepare_shared_weights
 
         return prepare_shared_weights(l1, l2)
 
@@ -779,7 +1048,7 @@ class TrainingAPI:
                 x = sym_buffer.x
                 if x.shape[0] != bs:
                     x = x[:bs]
-            if self.flexbal and sym_buffer.flexbal:
+            if sym_buffer.flexbal:
                 options["return_counts"] = False
             result = run(
                 y,
@@ -802,3 +1071,159 @@ class TrainingAPI:
             )
             return result if shared_x is not None or shared_out is not None else None
         raise TypeError("Expected a W8A8 training buffer")
+def _training_entry(buffer, shared_x, shared_out):
+    if buffer.flexbal:
+        from ._w8a8_flexbal import run
+
+        return run, {"shared_x": shared_x, "shared_out": shared_out}
+    from ._w8a8 import run
+
+    return run, {"shared_x": shared_x, "shared_out": shared_out}
+
+
+def prepare_w8a8_weights(
+    l1_weights: Tensor,
+    l2_weights: Tensor,
+    *,
+    weight_quant: str = "2d",
+    phase: Literal["both", "forward", "backward", "backward_recompute"] = "both",
+    sym_buffer: SymmBuffer | None = None, symmetric_layer: int | None = None,
+    shared_weights: tuple[Tensor, Tensor] | None = None,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
+    """Build the requested MXFP8 orientations from local FP32 or BF16 weights.
+
+    "2d" uses one E8M0 scale per 32x32 block and transposes the same FP8
+    values for backward. "1d" quantizes each orientation separately along K.
+    The default "both" prepares forward and dgrad pairs for reuse. With
+    backward_weights_provider, use "forward" for prepared_weights and
+    "backward" in the provider for the same parameter version. Use
+    "backward_recompute" when recomputing Gate/Up to include forward W1
+    alongside both dgrad pairs. Omitted pairs are None.
+    Storage contains quantized values and scales only. The positional weight
+    tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
+    Accepts both canonical and Megatron weights. The resulting pairs always
+    use GEMM order. Reuse them until the source weight version changes.
+
+    W8A8 FlexBal requires sym_buffer and symmetric_layer together to prepare into a registered
+    layer slot. All EP ranks must select the same slot. Leave its contents
+    intact until every backward that uses this snapshot has finished, or use
+    phase="forward"/"backward" with backward_weights_provider to safely reuse a
+    single slot (symmetric_weight_layers=1) across layers.
+
+    Pass shared_weights=(sw1, sw2) to include an explicit native 2D MXFP8
+    shared expert snapshot for fused FlexBal. Shared BF16 masters may use
+    [1,2F,H]/[1,H,F] or [1,H,2F]/[1,F,H]. Keep this result with the routed
+    snapshot and build it again after updating the shared parameters.
+    """
+    from ._w8a8 import _RegisteredW8A8Weight, prepare_weights
+
+    if phase not in ("both", "forward", "backward", "backward_recompute"):
+        raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
+    def finish(routed):
+        if shared_weights is None:
+            return routed
+        from ._w8a8_flexbal import prepare_shared_weights
+        return prepare_shared_weights(routed, shared_weights, l1_weights.device, phase=phase)
+
+    if sym_buffer is None and symmetric_layer is None:
+        return finish(prepare_weights(l1_weights, l2_weights, weight_quant, phase=phase))
+    if (not isinstance(sym_buffer, W8A8Buffer) or type(symmetric_layer) is not int
+            or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        if l1_weights.device != sym_buffer.x.device or l2_weights.device != sym_buffer.x.device:
+            raise ValueError("Symmetric weights must be on the buffer's device")
+        home = sym_buffer.num_experts // sym_buffer._runtime.world_size
+        _routed_weight_layout(l1_weights, l2_weights, (home, sym_buffer.hidden, sym_buffer.intermediate_hidden))
+        stream = npu_api().current_stream(sym_buffer._device)
+        sym_buffer._wait_symmetric_slot_free(symmetric_layer, stream)
+        epoch = sym_buffer._bump_symmetric_slot_epoch(symmetric_layer)
+        routed = prepare_weights(
+            l1_weights, l2_weights, weight_quant,
+            allocate=sym_buffer._slot_allocator(symmetric_layer), phase=phase,
+        )
+        sym_buffer._record_symmetric_slot_ready(symmetric_layer, stream, routed[-1].ready)
+        routed = tuple(
+            _RegisteredW8A8Weight(*w, sym_slot=symmetric_layer, sym_epoch=epoch) for w in routed
+        )
+        return finish(routed)
+
+
+def register_w8a8_weights(
+    prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight],
+    *,
+    sym_buffer: SymmBuffer,
+    symmetric_layer: int = 0,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
+    """D2D-stage framework-quantized MXFP8 weights into a registered FlexBal slot without re-quantizing.
+
+    Intended for frameworks that already quantize weights into ordinary NPU memory and want
+    to overlap staging into slot 0/1 with Attention or MoE compute on an async stream.
+    For raw routed [E,K,N] data and [E,K/64,N,2] scales, set forward_row_major=True
+    on both PreparedW8A8Weight objects. All ranks must use the same layout.
+    Dgrad pairs remain K-last. Recompute reads W1 in its original forward layout.
+    """
+    from ._w8a8 import PreparedW8A8Weight, _ordered_pairs
+
+    if (
+        not isinstance(sym_buffer, W8A8Buffer)
+        or type(symmetric_layer) is not int
+        or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers
+    ):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    if (
+        not isinstance(prepared_weights, (tuple, list))
+        or len(prepared_weights) != 2
+        or not all(isinstance(w, PreparedW8A8Weight) for w in prepared_weights)
+    ):
+        raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+    if all(w.forward_pair is not None for w in prepared_weights) or all(w.dgrad_pair is not None for w in prepared_weights):
+        prepared_weights = _ordered_pairs(prepared_weights)
+    need_forward = all(w.forward_pair is not None for w in prepared_weights)
+    need_dgrad = all(w.dgrad_pair is not None for w in prepared_weights)
+    if not need_forward and not need_dgrad:
+        raise ValueError("register_w8a8_weights requires at least one complete forward or dgrad pair")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        stream = npu_api().current_stream(sym_buffer._device)
+        return sym_buffer._stage_symmetric_weights(
+            prepared_weights,
+            slot=symmetric_layer,
+            need_forward=need_forward,
+            need_dgrad=need_dgrad,
+            caller_stream=stream,
+        )
+
+
+def prepare_quantized_w8a8_weights(
+    w1: WeightPair, w2: WeightPair, *,
+    expert_kind: Literal["routed", "shared"],
+    phase: Literal["forward", "backward", "backward_recompute"],
+    forward_w1: WeightPair | None = None,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight] | PreparedSharedW8A8Weights:
+    """Consume one expert group's already quantized (E4M3 data, E8M0 scale) pairs.
+
+    Routed W1/W2 use [E,H,2F] / [E,F,H] with column scales for forward,
+    row scales for backward. Shared W1/W2 use [1,2F,H] / [1,H,F] with
+    row scales for forward, column scales for backward. For [E,R,C] data,
+    row scales are [E,R,C/64,2] and column scales are [E,R/64,C,2].
+    All inputs must be contiguous. Shared dgrad is packed on the current
+    stream. The other operands borrow their input storage.
+
+    Call on the producer stream after all inputs are ready. Pass the results
+    as prepared_weights and prepared_shared_weights for forward. Return
+    (routed, shared) from backward_weights_provider for the same parameter
+    version. Only backward_recompute takes an extra forward_w1 pair, in
+    forward layout. Do not overwrite borrowed storage while it is in use.
+    """
+    from ._w8a8 import prepare_quantized_weights
+
+    return prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1)
+
+
+_calls = TrainingAPI(sys.modules[__name__], flexbal=True)
+mega_moe = _calls.mega_moe
+_run = _calls._run
+prepare_shared_w8a8_weights = _calls.prepare_shared_w8a8_weights
+fp8_fp4_mega_moe = _calls.fp8_fp4_mega_moe

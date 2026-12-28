@@ -8,7 +8,7 @@ import pytest
 
 from experiments.megamoe.tests.w8a8._sources import read_source
 
-from deep_ep_experimental.megamoe._flexbal.balancing_plan import (
+from deep_ep_experimental.megamoe.balancing_plan import (
     _proportional_source_quota,
     plan_from_quota,
     remap_physical_ids,
@@ -56,8 +56,8 @@ def test_proportional_remap_conserves_tokens_with_hot_and_empty_experts(ep):
 def test_cross_core_bypass_release_fences():
     """Guard against removing DataSyncBarrier<MemDsbT::ALL>() around cross-core bypass flag releases."""
     csrc = Path(__file__).resolve().parents[2] / "csrc"
-    root = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
-    common = csrc / "kernels" / "mega_moe"
+    root = csrc / "kernels" / "mega_moe"
+    common = root
     checks = [
         (
             root / "mega_moe_wave_a8w8.hpp",
@@ -155,8 +155,8 @@ def test_cross_core_bypass_release_fences():
 
 def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
     csrc = Path(__file__).resolve().parents[2] / "csrc"
-    root = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
-    common = csrc / "kernels" / "mega_moe"
+    root = csrc / "kernels" / "mega_moe"
+    common = root
     grad_tiles = (root / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
     assert "CACHE_MODE_NORMAL" not in grad_tiles, "GradientTiles must bypass L2 on reused weight_grad_out"
 
@@ -164,7 +164,7 @@ def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
     assert "MemDsbT::DDR" not in planner
     assert "RankRouteSlice(N, route_core_num, combineAdmission ? topk : 1)" in planner
 
-    for tree in (root, common, csrc / "w8a8" / "native" / "kernels" / "mega_moe"):
+    for tree in (root,):
         _check_flag_acquires(tree)
 
 
@@ -177,7 +177,7 @@ def _check_flag_acquires(root):
 
 
 def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
-    root = Path(__file__).resolve().parents[2] / "csrc" / "w8a8" / "flexbal" / "kernels" / "mega_moe"
+    root = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
     wave = (root / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "if (gap && produce && lagGmm2 && !stageActivation && wave >= gmm2Queue.depth &&" in wave
     assert "gmm2Position.expertIdx > waveEndPosition.expertIdx" in wave
@@ -189,24 +189,21 @@ def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
     assert "WaitReplaySource(r);" in snippet
     assert "DataSyncBarrier<MemDsbT::ALL>();" in snippet
 
-    for variant in ("native", "flexbal"):
-        tree = root.parents[2] / variant / "kernels" / "mega_moe"
-        schedule = tree / "stage" / "mega_moe_w8a8_schedule_backward.hpp"
-        wave = (tree / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
-        guard = wave.index("gmm2Position.expertIdx > waveEndPosition.expertIdx")
-        assert guard < wave.index("while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition)")
-        text = schedule.read_text(encoding="utf-8")
-        start = text.index("void FusedTrain::WaitReplaySource(")
-        wait = text[start : text.index("\n}", start)]
-        assert wait.index("ReadGmByPassDCache(signal)") < wait.index("DataSyncBarrier<MemDsbT::ALL>();") < wait.index(
-            "cached |= bit;"
-        )
+    schedule = root / "stage" / "mega_moe_w8a8_schedule_backward.hpp"
+    guard = wave.index("gmm2Position.expertIdx > waveEndPosition.expertIdx")
+    assert guard < wave.index("while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition)")
+    text = schedule.read_text(encoding="utf-8")
+    start = text.index("void FusedTrain::WaitReplaySource(")
+    wait = text[start : text.index("\n}", start)]
+    assert wait.index("ReadGmByPassDCache(signal)") < wait.index("DataSyncBarrier<MemDsbT::ALL>();") < wait.index(
+        "cached |= bit;"
+    )
 
 
 def test_flexbal_plan_round_trips_through_public_remapper():
     from deep_ep_experimental.megamoe import FixedOwnerPlan
     from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids as public_remap
-    from deep_ep_experimental.megamoe._flexbal.balancing_plan import identity_plan
+    from deep_ep_experimental.megamoe.balancing_plan import identity_plan
 
     counts = np.ones((2, 4), dtype=np.int32)
     plan = identity_plan(counts, home_experts=2, replica_slots=2, max_recv_tokens=8)
@@ -218,7 +215,7 @@ def test_flexbal_plan_round_trips_through_public_remapper():
 def test_acquire_fast_paths_have_dsb_all() -> None:
     """Every bypass-flag acquire fast path must issue DSB ALL before consuming payload."""
     csrc = Path(__file__).resolve().parents[2] / "csrc"
-    flex = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
+    flex = csrc / "kernels" / "mega_moe"
     wave = (flex / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "DataSyncBarrier<MemDsbT::ALL>();\n                        RunSharedMxDown(true);" in wave
 
@@ -256,40 +253,21 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
     assert _body(db, "if (dyReady)") == _ACQUIRE
     assert f"if (nextReady) {_ACQUIRE}" in db
 
-    native = csrc / "w8a8" / "native" / "kernels" / "mega_moe"
-    ngmm1 = read_source(native / "stage" / "mega_moe_gmm1_activation.hpp")
-    assert (
-        "if (headReady) {\n                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
-        "                    lastWaveWaited = group;"
-    ) in ngmm1
-    assert "if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in ngmm1
-    nbwd = (native / "stage" / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
-    for fn_name in (
-        "FusedTrain::WaitWorkers(",
-        "FusedTrain::WaitDhpInput(",
-        "FusedTrain::PrepareDPrefix(",
-        "FusedTrain::CanRunReadyDw1Tile(",
-    ):
-        start = nbwd.index(fn_name)
-        end = nbwd.index("\n}", start)
-        assert "DataSyncBarrier<AscendC::MemDsbT::ALL>();" in nbwd[start:end], f"native {fn_name} missing DSB ALL"
-    assert "if (nextReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in nbwd
-
     bf16 = csrc / "kernels" / "mega_moe"
     bf16_fwd = (bf16 / "catlass_gmm" / "mega_moe_bf16_catlass_impl.hpp").read_text(encoding="utf-8")
     assert bf16_fwd.count("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();") == 1
     assert "AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                    AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();" in bf16_fwd
     bf16_bwd = (bf16 / "catlass_gmm" / "mega_moe_bf16_catlass_impl_backward.hpp").read_text(encoding="utf-8")
     assert "if (AscendC::ReadGmByPassDCache(slot) >= required) {\n                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                return;\n            }" in bf16_bwd
-    bf16_grad = (bf16 / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
+    bf16_grad = (bf16 / "common" / "mega_moe_bf16_gradient_tiles.hpp").read_text(encoding="utf-8")
     assert "while (ReadGmByPassDCache(flag) != epoch) {}\n        DataSyncBarrier<MemDsbT::ALL>();" in bf16_grad
     assert "DataSyncBarrier<MemDsbT::ALL>();\n        return true;" in bf16_grad
     bf16_wave = (bf16 / "mega_moe_wave_bf16.hpp").read_text(encoding="utf-8")
     assert "if (ReadGmByPassDCache(sig_addr) != cmp_val) {\n                DataSyncBarrier<MemDsbT::ALL>();\n                return;\n            }" in bf16_wave
 
 
-_W8A8 = Path(__file__).resolve().parents[2] / "csrc" / "w8a8"
-_STAGE = _W8A8 / "flexbal" / "kernels" / "mega_moe" / "stage"
+_KERNELS = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
+_STAGE = _KERNELS / "stage"
 _ACQUIRE = "DataSyncBarrier<MemDsbT::ALL>();"
 
 
@@ -349,18 +327,6 @@ def test_backward_gradient_acquires_are_on_success_only():
     assert dw1.index("DzStripeReady(") < dw1.index("if (nextReady)") < dw1.index("cubeGemm->PrefetchNext(")
 
 
-def test_native_db_replay_probe_acquires_only_consumed_halves():
-    stage = _W8A8 / "native" / "kernels" / "mega_moe" / "stage"
-    code = (stage / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
-    consume = _body(_body(code, "FusedTrain::ConsumeGradientTiles("), "const auto consume =")
-    assert "window.pending && ReadGmByPassDCache(" in consume
-    assert _body(consume, "if (!ready)") == "WaitFlagValue(DB_SEQUENCE, e, worker, sequence);"
-    fast = "else if (first < end && first * 128U < extent)"
-    assert _body(consume, fast) == _ACQUIRE
-    assert consume.index("FlagAddress(DB_SEQUENCE,") < consume.index(fast) < consume.index("ConsumeGradientTile(")
-    assert consume.count(_ACQUIRE) == 1
-
-
 def test_dx_and_dp_send_acquires_follow_successful_probes():
     code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
     tile = _body(code, "FusedTrain::SendNextDxTile(")
@@ -372,14 +338,13 @@ def test_dx_and_dp_send_acquires_follow_successful_probes():
     assert _ACQUIRE not in _body(band, "while (true)")
     assert f"}} }} {_ACQUIRE} SendDxRows(" in band
     wait = _body(band, "while (ReadGmByPassDCache(counters + 1) < columns)")
-    assert f"if (dp->readyProducers != VCores()) {{ {_ACQUIRE} dp->readyProducers = VCores();" in wait
-    assert wait.index("FlagAddress(DZ_DONE,") < wait.index(">= columns) break;") < wait.index(_ACQUIRE)
-    assert wait.index(_ACQUIRE) < wait.index("ComputeDp(")
+    assert f"{_ACQUIRE} dp->readyProducers = VCores();" in wait
+    assert wait.index("FlagAddress(DZ_DONE,") < wait.index(_ACQUIRE) < wait.index("ComputeDp(")
     assert band.count(_ACQUIRE) == 2
 
 
 def test_shared_down_and_input_handshake_acquire_before_load():
-    code = (_W8A8 / "common/kernels/mega_moe/stage/mega_moe_unpermute.hpp").read_text(encoding="utf-8")
+    code = (_STAGE / "mega_moe_unpermute.hpp").read_text(encoding="utf-8")
     tokens = _body(code, "void UnpermuteTokens(")
     fast = "if (!groupReady && ReadGmByPassDCache(context.sharedDownReady"
     assert _body(tokens, fast) == f"{_ACQUIRE} groupReady = true;"
@@ -388,54 +353,22 @@ def test_shared_down_and_input_handshake_acquire_before_load():
     utils = read_source(_STAGE.parent / "common/mega_moe_utils.hpp")
     sync = _body(utils, "template <bool Aiv1Only>")
     arrival = "SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);"
-    assert sync.count(arrival) == 2 and sync.endswith(f"{arrival} {_ACQUIRE}")
-    assert _ACQUIRE not in _body(utils, "void SyncTopkValidIndexSendCores(").split("for (uint32_t peer")[1]
-
-
-def test_native_acquires_at_producer_readiness():
-    """Standalone Native checks each producer before caching its ready state."""
-    stage = _W8A8 / "native" / "kernels" / "mega_moe" / "stage"
-    code = (stage / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
-    acquire = "AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();"
-    borrow = _body(code, "FusedTrain::CanBorrowDw2(")
-    assert f"return false; {acquire} dw2Producers_ =" in borrow
-    wait = _body(_body(code, "FusedTrain::WaitDw2InputsWithDw1("), "const auto waitProducers =")
-    assert wait.endswith("} " + acquire)
-    ready = _body(code, "FusedTrain::CanRunReadyDw1Tile(")
-    assert f"return false; {acquire}" in _body(ready, "if (DzStripes())")
-    for flag in ("dw1GradReady_", "dw1XReady_"):
-        assert f"return false; {acquire} {flag} =" in ready
-    dw1 = _body(code, "FusedTrain::RunReadyDw1Tile(")
-    assert _body(dw1, "if (DzStripes())").endswith(f"if (nextReady) {acquire}")
-    assert dw1.index("DzStripeReady(") < dw1.index("if (nextReady)") < dw1.index("cubeGemm->PrefetchNext(")
-
-    # Native always waits for dY. It has no PrepareDExpert(e, true) shortcut
-    # or borrowed shared GEMM. Check the actual wait paths leading to both.
-    dy = _body(code, "FusedTrain::PrepareDExpert(")
-    assert dy.index("WaitWorkers(DISPATCH_EXPERT_DONE") < dy.index("RequantizeToken(")
-    assert dy.index("WaitFlagValue(DISPATCH_ROW_READY") < dy.index("RequantizeToken(")
-    for name in ("WaitFlagValue", "WaitWorkers", "WaitReplayRows"):
-        assert _body(code, f"FusedTrain::{name}(").endswith(acquire)
-    quant = (stage / "mega_moe_w8a8_requantize_backward.hpp").read_text(encoding="utf-8")
-    x = _body(quant, "FusedTrain::RequantizeToken(")
-    assert x.index("if (waitReplay &&") < x.index("WaitReplayRows(") < x.index("DataCopyPad(")
-    shared = _body(code, "FusedTrain::ComputeStreamedSharedGradients(")
-    assert shared.index("WaitWorkers(SHARED_VECTOR") < shared.index("BackwardGradientsWithGemm<true>")
+    assert sync.count(arrival) == 2 and sync.endswith(arrival)
+    assert _body(utils, "void SyncTopkValidIndexSendCores(").endswith(_ACQUIRE)
 
 
 def test_p2_host_and_diagnostic_guards() -> None:
     """Verify diagnostic stageActivation guard, 32B planner alignment checks, and late generation increments."""
     csrc = Path(__file__).resolve().parents[2] / "csrc"
-    flex = csrc / "w8a8" / "flexbal"
-    wave = (flex / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+    wave = (csrc / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "if (!lagGmm2 && !stageActivation) finishWave(wave, current);" in wave
 
     bal = (csrc / "balance.cpp").read_text(encoding="utf-8")
     assert "(reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0" in bal
 
-    for bwd_path in (flex / "backward.cpp", csrc / "w8a8" / "native" / "backward.cpp"):
-        bwd_cpp = bwd_path.read_text(encoding="utf-8")
-        gen_pos = bwd_cpp.index("a.generation = ++generation_;")
-        alloc_pos = bwd_cpp.index("AllocateW8A8Timer(")
-        launch_pos = bwd_cpp.index("mega_moe_w8a8_backward_do(")
-        assert alloc_pos < gen_pos < launch_pos, f"{bwd_path}: generation_ must increment after checks/allocations"
+    bwd_path = csrc / "backward_w8a8.cpp"
+    bwd_cpp = bwd_path.read_text(encoding="utf-8")
+    gen_pos = bwd_cpp.index("a.generation = ++generation_;")
+    alloc_pos = bwd_cpp.index("AllocateW8A8Timer(")
+    launch_pos = bwd_cpp.index("mega_moe_w8a8_backward_do(")
+    assert alloc_pos < gen_pos < launch_pos, f"{bwd_path}: generation_ must increment after checks/allocations"

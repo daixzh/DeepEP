@@ -20,8 +20,15 @@ enum SparseMode : uint32_t {
 
 constexpr uint32_t kTokenWorkers = 32U;
 constexpr uint32_t kSparseLanes = 4U;
+constexpr uint32_t kSparseWeightLanes = 8U;
 constexpr uint32_t kWeightQuartets = 6U;
+constexpr uint32_t kWeightOctets = 3U;  // 3 disjoint 8-QP octets (each = 2 full 3:1 quartets)
 constexpr uint32_t kMinWeightQps = kWeightQuartets * 4U;  // 24 QPs (32..55)
+
+MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseWeightLanes(uint32_t lanes)
+{
+    return lanes == kSparseLanes ? kSparseWeightLanes : 0U;
+}
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseLanesFromMode(uint32_t mode)
 {
@@ -54,12 +61,13 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerQuartet(
     return (d ^ (d >> 3U)) & 7U;
 }
 
-MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerWeightQuartet(
+// Symmetric 8-QP octet in [0, 3): two adjacent 3:1 quartets per remote peer.
+MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerWeightOctet(
     uint32_t rank, uint32_t peer, uint32_t ranksPerNode)
 {
     const uint32_t d = rank ^ peer;
     const uint32_t mix = (ranksPerNode == 8U) ? ((d & 7U) ^ (d >> 3U)) : (d ^ (d >> 3U));
-    return mix % kWeightQuartets;
+    return mix % kWeightOctets;
 }
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t DenseMask(uint32_t qps)
@@ -87,9 +95,9 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t WeightPeerMask(
     if (!SparseActive(tokenQps, lanes) || weightQps < kMinWeightQps) {
         return DenseMask(totalQps) & ~DenseMask(tokenQps);
     }
-    const uint32_t wg = SparsePeerWeightQuartet(rank, peer, ranksPerNode);
-    const uint32_t base = tokenQps + 4U * wg;
-    return uint64_t{0xFULL} << base;
+    const uint32_t wo = SparsePeerWeightOctet(rank, peer, ranksPerNode);
+    const uint32_t base = tokenQps + 8U * wo;
+    return uint64_t{0xFFULL} << base;
 }
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t FullPeerMask(
@@ -114,7 +122,7 @@ MEGA_MOE_UDMA_PLAN_HD constexpr bool TokenPeerLane(
 }
 
 // Device helper: returns true iff weight `qp` (>= tokenQps) belongs to `peer`'s
-// sparse replica weight mask, and outputs a bijective lane index in [0, 4).
+// sparse replica weight mask, and outputs a bijective lane index in [0, 8).
 MEGA_MOE_UDMA_PLAN_HD constexpr bool WeightPeerLane(
     uint32_t rank, uint32_t peer, uint32_t qp, uint32_t world, uint32_t ranksPerNode,
     uint32_t tokenQps, uint32_t totalQps, uint32_t lanes, uint32_t& lane)
@@ -122,7 +130,7 @@ MEGA_MOE_UDMA_PLAN_HD constexpr bool WeightPeerLane(
     if (!UseUdmaForPeer(rank, peer, world, ranksPerNode, lanes)) return false;
     const uint64_t mask = WeightPeerMask(rank, peer, world, ranksPerNode, tokenQps, totalQps, lanes);
     if (qp < tokenQps || qp >= totalQps || ((mask >> qp) & 1ULL) == 0ULL) return false;
-    lane = (qp - tokenQps) & 3U;
+    lane = (qp - tokenQps) & 7U;
     return true;
 }
 

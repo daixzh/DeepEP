@@ -59,7 +59,7 @@ def test_w8a8_unclipped_shared_bf16_silu(monkeypatch):
 def operands(monkeypatch):
     # Isolate Gate/Up storage. Keep GEMM outputs BF16 and replace only the NPU primitives.
     def quant(value):
-        assert value.dtype == torch.bfloat16
+        assert value.dtype in (torch.bfloat16, torch.float32)
         return value, None
 
     def matmul(left, right, *, output_dtype=torch.bfloat16):
@@ -92,9 +92,10 @@ def test_unclipped_shared_mx_gradient_rounding(operands, monkeypatch):
     oracle = mx.run_shared_mx_reference(x, w1, w2, dy, 0, **options)
     _, dx, dw1, _ = oracle
     g, u, dh = gate.float(), up.float(), dy[0].float()
-    sig = 1.0 / (1.0 + torch.exp(-g))
-    dg = ((1.0 + (1.0 - sig) * g) * sig) * u * dh
-    du = (dh * g) * sig
+    sig = torch.sigmoid(g)
+    silu = g * sig
+    dg = ((dh * u) * sig) * (1.0 + g * (1.0 - sig))
+    du = dh * silu
     expected = torch.cat((dg[:2], du[2:4])).bfloat16()
     assert torch.equal(dx[0, [1, 2, 7, 8]], expected)
     assert torch.equal(dw1[0, [0, 1, 34, 35], 0], expected)
@@ -121,7 +122,7 @@ def test_unclipped_shared_mx_gradient_rounding(operands, monkeypatch):
     assert torch.equal(frozen[1][0, [1, 2, 7, 8]], legacy)
     assert torch.equal(frozen[2][0, [0, 1, 34, 35], 0], legacy)
     assert not torch.equal(legacy, expected)
-    assert torch.equal(oracle[0], frozen[0]) and torch.equal(oracle[3], frozen[3])
+    assert torch.equal(oracle[0], frozen[0])
 
 
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
@@ -161,15 +162,19 @@ def test_shared_clipping_uses_raw_decisions_and_decoded_hp(operands, precision, 
     u[3:6] = min(decoded, limit)
     u[6:9] = -min(decoded, limit)
     u[5], u[8] = limit, -limit
-    sig = 1.0 / (1.0 + torch.exp(-g))
-    dg = ((1.0 + (1.0 - sig) * g) * sig) * u
-    du = g * sig
+    sig = torch.sigmoid(g) if precision == "mxfp8" else 1.0 / (1.0 + torch.exp(-g))
+    if precision == "mxfp8":
+        dg = (u * sig) * (1.0 + g * (1.0 - sig))
+        du = g * sig
+    else:
+        dg = (u * sig) * (1.0 + (1.0 - sig) * g)
+        du = g / (1.0 + torch.exp(-g))
     dg[2], du[5], du[8] = 0.0, 0.0, 0.0
     dg, du = dg.bfloat16(), du.bfloat16()
     assert torch.equal(dw1[0, :, 0], torch.cat((dg, du)).to(dw1.dtype))
     expected_dx = (dg[None] @ w1[0, :32]).float() + (du[None] @ w1[0, 32:]).float()
     assert torch.equal(dx, expected_dx.bfloat16())
-    expected_hp = activate(g, u).bfloat16()
+    expected_hp = (g * sig * u) if precision == "mxfp8" else activate(g, u).bfloat16()
     assert torch.equal(dw2[0], expected_hp.expand(32, -1).to(dw2.dtype))
 
 
@@ -192,24 +197,27 @@ def test_routed_rounds_only_weighted_hp(operands, limit, p_dtype, weight, expect
     inputs = dict(x=x, w1=w1, w2=w2, dy=dy, ids=torch.zeros(1, 1, dtype=torch.int32), p=p)
     result = mx.run_reference(inputs, "cpu", 0, save_mode, swiglu_limit=limit)
     route = result["routes"][0]
-    assert (route["y"] == expected_hp).all()
-    assert (result["dw2"] == 0.26171875 * expected_hp).all()
     g = torch.tensor(3.0625)
-    h = g / (1.0 + torch.exp(-g)) * 2.375
+    h = (g * torch.sigmoid(g)) * 2.375
+    expected_fp32_hp = h * torch.tensor(weight, dtype=p_dtype).float()
+    assert (route["y"] == expected_hp).all()
+    assert torch.equal(result["dw2"], torch.full_like(result["dw2"], 0.26171875 * expected_fp32_hp.item()))
     assert route["dp"].dtype == p_dtype
     assert route["dp"].item() == (32 * (h * 0.26171875)).to(p_dtype).item()
     if limit == 3.0625:
         assert not result["dw1"][0, :32].count_nonzero()
 
 
-def test_shared_keeps_bf16_activation_without_route_weight(operands):
+def test_shared_keeps_fp32_activation_without_route_weight(operands):
     x, w1, w2, dy = operands
     gate, up = w1[0, :, 0].chunk(2)
     gate.fill_(3.0625)
     up.fill_(2.375)
     y, _, _, dw2 = mx.run_shared_mx_reference(x, w1, w2, dy, 10.0)
+    g = torch.tensor(3.0625)
+    h = (g * torch.sigmoid(g)) * 2.375
     assert (y == 6.9375).all()
-    assert (dw2 == 6.9375).all()
+    assert torch.equal(dw2, torch.full_like(dw2, h.item()))
 
 
 def test_routed_bf16_matches_recompute_without_mxfp8_roundtrip(operands):

@@ -35,41 +35,29 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    primary_w8a8 = getattr(extension, "build_mode", None) in ("flexbal_train", "flexbal_dev", "w8a8_train")
-    if getattr(extension, "api_protocol", None) != (16 if primary_w8a8 else 6):
+    if getattr(extension, "api_protocol", None) != 16:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
 
 def build_mode() -> str:
-    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, bf16_dev, flexbal_train or flexbal_dev)."""
-    # Wheels predating selective builds always shipped all three capabilities.
+    """Return the installed MegaMoE build mode (full, w8a8_train, or bf16_train)."""
     return getattr(_extension(), "build_mode", "full")
 
 
-def _uses_flexbal_training_abi():
-    """The fast training wheel ships the original dual-entry W8A8 extension only."""
-    try:
-        return build_mode() in ("flexbal_train", "flexbal_dev")
-    except NotImplementedError:
-        # A source checkout without a driver or binaries can inspect the Native
-        # interface. Its constructor reports a missing installation on first use.
-        return False
-
-
 def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
-    _require_build_mode(build_mode(), bf16_training, w8a8_training, bf16_dev=True, flexbal=True)
+    _require_build_mode(build_mode(), bf16_training, w8a8_training)
 
 
-def _require_build_mode(mode, bf16_training, w8a8_training, *, bf16_dev=False, flexbal=False):
+def _require_build_mode(mode, bf16_training, w8a8_training):
     if mode == "full":
         return
     if bf16_training:
-        if mode in ("train", "bf16_train") or (bf16_dev and mode == "bf16_dev"):
+        if mode == "bf16_train":
             return
         feature = "BF16 training"
     elif w8a8_training:
-        if mode in ("train", "w8a8_train") or (flexbal and mode in ("flexbal_train", "flexbal_dev")):
+        if mode == "w8a8_train":
             return
         feature = "W8A8 training"
     else:
@@ -147,11 +135,13 @@ class _MegaRuntime(Runtime):
         # Drain the buffer's streams and close the window before invalidating
         # handles retained by older plans, including outstanding graphs.
         super().close()
-        if self._bf16_context is not None:
-            self._bf16_context._release()
+        ctx = getattr(self, "_bf16_context", None)
+        if ctx is not None:
+            ctx._release()
             self._bf16_context = None
 
     def use_caller_stream(self):
+        self.ensure_alive()
         # The buffer lock orders submissions on the host. Order the shared SHMEM window
         # on the device as well when successive calls use different streams.
         caller = npu_api().current_stream(self.device)
@@ -276,6 +266,7 @@ class SymmBuffer:
         timeout: int = 120,
         need_grad: bool = False,
         flexbal: bool = False,
+        route_weight_before_gmm2: bool | None = None,
         gmm1_save_type: str = "bf16",
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
@@ -317,6 +308,14 @@ class SymmBuffer:
             if _extra_symmetric_bytes and not bf16:
                 raise ValueError("Additional symmetric storage requires BF16")
             _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type)
+            if route_weight_before_gmm2 is None:
+                route_weight_before_gmm2 = bool(need_grad)
+            elif type(route_weight_before_gmm2) is not bool:
+                raise TypeError("route_weight_before_gmm2 must be bool or None")
+            if need_grad and not route_weight_before_gmm2:
+                raise ValueError("Training requires route_weight_before_gmm2=True")
+            if mma_type == "fp8xfp4" and route_weight_before_gmm2:
+                raise ValueError("route_weight_before_gmm2 is only supported for bf16xbf16 and fp8xfp8")
             if bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
@@ -364,6 +363,7 @@ class SymmBuffer:
             ranks_per_node,
             timeout,
             need_grad,
+            route_weight_before_gmm2,
             gmm1_save_type,
             max_recv_tokens,
             debug_collectives,
@@ -388,7 +388,7 @@ class SymmBuffer:
             if need_grad:
                 _check_build_mode(True, False)
             capacity = _bf16_buffer_size(ext, num_max_tokens_per_rank, hidden, intermediate_hidden, num_topk,
-                                         size, num_experts // size, max_recv_tokens, need_grad)
+                                         size, num_experts // size, max_recv_tokens, route_weight_before_gmm2)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -417,6 +417,7 @@ class SymmBuffer:
         self.save_dispatched_x = save_dispatched_x and not redispatch_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
+        self.route_weight_before_gmm2 = route_weight_before_gmm2
         self.max_recv_tokens = max_recv_tokens
         self._plan_key = None
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
@@ -463,19 +464,17 @@ class SymmBuffer:
             if type(flexbal) is not bool:
                 raise TypeError("flexbal must be bool")
             if mma_type == "fp8xfp8":
-                # The full wheel's W8 inference plan lives with the dual-entry
-                # W8 extension. Its forward ABI differs from the W4 plan.
-                inference = kwargs.get("need_grad", False) is False
-                if inference:
+                if kwargs.get("need_grad", False) is False:
                     _check_build_mode(False, False)
-                if inference or flexbal or _uses_flexbal_training_abi():
-                    from ._flexbal import api
-                else:
-                    from ._native import api
+                from ._w8a8_api import W8A8Buffer
 
-                return object.__new__(api.SymmBuffer)
+                return object.__new__(W8A8Buffer)
+            if mma_type == "bf16xbf16" and flexbal:
+                from .balancing import BalancedBF16Buffer
+
+                return object.__new__(BalancedBF16Buffer)
             if flexbal:
-                raise ValueError("Use BalancedBF16Buffer for balanced BF16 training")
+                raise ValueError("flexbal=True is only supported for bf16xbf16 and fp8xfp8")
         return object.__new__(cls)
 
     def _symmetric_weight_addresses(self, planes):
@@ -567,6 +566,7 @@ class SymmBuffer:
 
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
+        self._reject_frozen()
         api = self._buffer_api
         variable = self._w8a8_buffer and self.variable_token_counts
         error = None
@@ -619,6 +619,7 @@ class SymmBuffer:
 
     def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        self._reject_frozen()
         api = self._buffer_api
         if self.mma_type == "bf16xbf16":
             error = None
@@ -684,12 +685,46 @@ class SymmBuffer:
     def _check_ready(self):
         self._runtime.ensure_alive()
 
+    @property
+    def instance_id(self):
+        return self._runtime.native.instance_id
+
+    def freeze_submissions(self):
+        """Signal STOP without waiting for a thread executing a device operation."""
+        self._runtime._submissions_frozen = True
+
+    def _reject_frozen(self):
+        # Never turn a stale reference into an unmatched collective on the restored group.
+        if getattr(self._runtime, "_submissions_frozen", False):
+            self._runtime.ensure_alive()
+
+    def abort_local(self):
+        """Retire this buffer after all peers have stopped device work. Never call on a live EP group."""
+        self.freeze_submissions()
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("MegaMoE submission still in progress during local abort")
+        try:
+            self._runtime.abort_local()
+            self._release_local()
+        finally:
+            self._lock.release()
+
+    def _release_local(self):
+        self._plan = self._plan_bs = self._plan_key = None
+        if hasattr(self, "_w8a8_backward_plan"):
+            self._w8a8_backward_plan = None
+        graph_plans = getattr(self, "_graph_plans", None)
+        if graph_plans is not None:
+            graph_plans.clear()
+        self._symmetric_weight_arena = self._symmetric_weight_range = None
+        if hasattr(self, "_runtime") and hasattr(self._runtime, "_weight_arena"):
+            self._runtime._weight_arena = None
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+
     def destroy(self):
         with self._lock:
             self._runtime.close()
-            self._plan = self._plan_bs = self._plan_key = None
-            self._symmetric_weight_arena = self._symmetric_weight_range = None
-            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+            self._release_local()
 
     def __del__(self):
         self._buffer_api.warn_unclosed(self)
@@ -847,10 +882,21 @@ def mega_moe(
     """
     if getattr(sym_buffer, "mma_type", None) == "bf16xbf16":
         import torch
-        from ._bf16 import run
 
         if timer is not None or weight_grad_dtype not in (None, torch.bfloat16):
             raise ValueError("Use BF16 timer capture and BF16 weight gradients")
+        if getattr(sym_buffer, "flexbal", False):
+            from .balancing import fast_bf16_mega_moe
+
+            y = fast_bf16_mega_moe(
+                x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer,
+                shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
+                activation_clamp=activation_clamp, out=out, weight_grad_out=weight_grad_out,
+                shared_x=shared_x, shared_out=shared_out,
+            )
+            return y if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
+        from ._bf16 import run
+
         y = torch.empty_like(x) if out is None else out
         counts = run(
             y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
@@ -1008,7 +1054,7 @@ def _run(
                 b._prepare(data.shape[0], capturing=capturing)
                 shared_mx = ()
                 if shared[0] is not None and b.shared_precision == "mxfp8":
-                    from ._flexbal._w8a8 import _shared_operand
+                    from ._w8a8 import _shared_operand
 
                     # Only a routed BF16 input is quantized by the inline dispatch stage.
                     if separate_io and not mx_input:
@@ -1036,39 +1082,27 @@ def _run(
 
 
 def prepare_shared_w8a8_weights(*args, **kwargs):
-    """Expose shared MXFP8 planes to either training ABI without repacking W1 dgrad."""
-    from ._flexbal.api import prepare_shared_w8a8_weights as prepare
+    """Expose shared MXFP8 planes to W8A8 training without repacking W1 dgrad."""
+    from ._w8a8_api import prepare_shared_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
 
 def prepare_w8a8_weights(*args, **kwargs):
     """Prepare local weights or register them with the selected training buffer."""
-    owner = kwargs.get("sym_buffer")
-    if owner is None and ("shared_weights" in kwargs or "symmetric_layer" in kwargs):
-        # Offline FlexBal snapshots have no buffer yet. Keep the paired
-        # routed/shared preparation and phase validation in one implementation.
-        from ._flexbal.api import prepare_w8a8_weights as prepare
+    from ._w8a8_api import prepare_w8a8_weights as prepare
 
-        return prepare(*args, **kwargs)
-    if owner is not None:
-        if not getattr(owner, "flexbal", False):
-            kwargs.pop("sym_buffer")
-        return owner._training_api.prepare_w8a8_weights(*args, **kwargs)
-    from ._native.api import prepare_w8a8_weights as prepare
-
-    kwargs.pop("sym_buffer", None)
     return prepare(*args, **kwargs)
 
 
 def register_w8a8_weights(*args, **kwargs):
-    from ._flexbal.api import register_w8a8_weights as register
+    from ._w8a8_api import register_w8a8_weights as register
 
     return register(*args, **kwargs)
 
 
 def prepare_quantized_w8a8_weights(*args, **kwargs):
-    from ._flexbal.api import prepare_quantized_w8a8_weights as prepare
+    from ._w8a8_api import prepare_quantized_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
@@ -1118,10 +1152,12 @@ def fp8_fp4_mega_moe(
         prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
     )):
         raise ValueError("Training arguments require W8A8 training")
-    if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
-        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU, no clamp, default math only")
+    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math only")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if activation_clamp is not None and sym_buffer.mma_type != "fp8xfp8":
+        raise NotImplementedError("activation_clamp in inference is only supported for fp8xfp8")
     import torch
 
     sym_buffer._runtime.ensure_alive()
@@ -1147,6 +1183,7 @@ def fp8_fp4_mega_moe(
         out=y,
         timer=timer,
         cumulative_stats=cumulative_local_expert_recv_stats,
+        activation_clamp=activation_clamp,
         shared_x=shared_x,
         shared_out=shared_out,
     )
@@ -1169,8 +1206,32 @@ def bf16_mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
+    plan=None,
+    peer_home_weights=None,
+    backward_weights_provider=None,
+    weight_version=None,
+    weight_layout="canonical",
 ):
-    """Write BF16 y in place; inputs and save configuration belong to sym_buffer."""
+    """Write BF16 y in place; dispatches both Native (flexbal=False) and FlexBal (flexbal=True) BF16."""
+    if getattr(sym_buffer, "flexbal", False):
+        if activation != "swiglu" or fast_math is not True:
+            raise NotImplementedError("BF16 supports SwiGLU and the default math configuration")
+        from .balancing import balanced_bf16_mega_moe
+
+        result = balanced_bf16_mega_moe(
+            y, l1_weights, l2_weights, sym_buffer,
+            plan=plan, activation_clamp=activation_clamp,
+            shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
+            peer_home_weights=peer_home_weights, weight_grad_out=weight_grad_out,
+            shared_x=shared_x, shared_out=shared_out,
+            backward_weights_provider=backward_weights_provider,
+            weight_version=weight_version, weight_layout=weight_layout,
+        )
+        if cumulative_local_expert_recv_stats is not None and sym_buffer.last_counts is not None:
+            cumulative_local_expert_recv_stats.add_(sym_buffer.last_counts)
+        if shared_x is not None or shared_out is not None:
+            return result
+        return None
     from ._bf16 import run
 
     result = run(

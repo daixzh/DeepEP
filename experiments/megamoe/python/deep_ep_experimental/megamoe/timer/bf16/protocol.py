@@ -147,6 +147,48 @@ W8A8_DYNAMIC_NAMES = DYNAMIC_NAMES[:32] + [
     "AIC_PIPELINE_PUBLISH",
     "AIV_PIPELINE_PUBLISH",
 ]
+UNIFIED_FIXED_NAMES = FIXED_NAMES[:20] + [
+    "AIV_BW_REPLAY_PUBLISH",
+    "AIV_BW_REDISPATCH_X",
+    "AIC_ROUTE_PREP_WAIT",
+    "AIV_SHARED_GATE_WAIT",
+    "AIC_SHARED_ACTIVATION_WAIT",
+    "AIC_BW_SHARED_DX",
+    "AIC_BW_SHARED_INPUTS",
+    "AIV_BW_SHARED_SWIGLU",
+    "AIC_BW_SHARED_GRADS",
+    "AIV_BW_SHARED_ADD",
+    "AIC_BW_SHARED_DW2",
+    "AIC_BW_SHARED_DW1_GATE",
+    "AIC_BW_SHARED_DX_GATE",
+    "AIC_BW_SHARED_DW1_UP",
+    "AIC_BW_SHARED_DX_UP",
+]
+UNIFIED_DYNAMIC_NAMES = DYNAMIC_NAMES[:32] + [
+    "AIV_BW_OWNER_DW1_WAIT",
+    "AIV_BW_OWNER_DW1_SUM",
+    "AIV_BW_OWNER_DW2_WAIT",
+    "AIV_BW_OWNER_DW2_SUM",
+    "AIV_W1_STRIPE_READY",
+    "AIV_W2_STRIPE_READY",
+    "AIV_W1_FIRST_STRIPE_COPY",
+    "AIV_W2_FIRST_STRIPE_COPY",
+    "AIC_REPLICA_INPUT_WAIT",
+    "AIC_REPLICA_W1_WAIT",
+    "AIV_REPLICA_W1",
+    "AIV_REPLICA_W2",
+    "AIV_OWNER_W1_PUSH",
+    "AIV_OWNER_W2_PUSH",
+    "AIV_BW_REPLICA_W2_PREFETCH",
+    "AIV_BW_REPLICA_W1_PREFETCH",
+    "AIC_BW_REPLICA_WAIT",
+    "AIC_BW_SHARED_MX_GRAD",
+    "AIV_BW_SHARED_TOKEN_QUANT",
+    "AIC_PIPELINE_WAIT",
+    "AIV_PIPELINE_WAIT",
+    "AIC_PIPELINE_PUBLISH",
+    "AIV_PIPELINE_PUBLISH",
+]
 
 
 def dynamic_names(count):
@@ -159,6 +201,8 @@ def dynamic_names(count):
     before_shared_tokens = W8A8_DYNAMIC_NAMES.index("AIV_BW_SHARED_TOKEN_QUANT")
     if count == before_shared_tokens + 4:
         return W8A8_DYNAMIC_NAMES[:before_shared_tokens] + W8A8_DYNAMIC_NAMES[-4:]
+    if count in (51, 55):
+        return UNIFIED_DYNAMIC_NAMES[:count]
     if count not in (32, W8A8_DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"), before_shared, before_shared_tokens,
                      W8A8_DYNAMIC_NAMES.index("AIC_PIPELINE_WAIT"), len(W8A8_DYNAMIC_NAMES)):
         raise ValueError("unsupported training Timer dynamic family count")
@@ -191,7 +235,7 @@ def schema(flags, count):
     if revision != 1 or flags & 0xfe00:
         raise ValueError("unsupported Timer capture revision or flags")
     detail = bool(flags & 0x100)
-    if count not in ((36, 46) if detail else (32, 42)):
+    if count not in ((36, 46, 55) if detail else (32, 42, 51)):
         raise ValueError("Timer detail bit disagrees with family layout")
     return revision, detail, flags & 255
 
@@ -202,6 +246,15 @@ def training_layout(fixed, count, flags, abi=None):
     Revision-tagged recordings are W8A8. Older BF16 and native W8A8
     share some family counts. Use the capture manifest when present.
     """
+    if fixed == len(UNIFIED_FIXED_NAMES):
+        if flags >> 16:
+            revision, detail, path_flags = schema(flags, count)
+            resolved = abi or "w8a8"
+            names = UNIFIED_DYNAMIC_NAMES[:32] + UNIFIED_DYNAMIC_NAMES[-4:] if count == 36 else UNIFIED_DYNAMIC_NAMES[:count]
+            return resolved, UNIFIED_FIXED_NAMES, names, revision, detail, path_flags
+        if count not in (32, 36, 51, 55):
+            raise ValueError("inconsistent unified training Timer event schema")
+        return abi or "bf16", UNIFIED_FIXED_NAMES, UNIFIED_DYNAMIC_NAMES[:count], 0, count in (36, 55), flags
     if abi is None:
         if flags >> 16 or count in (41, 42, 45, 46) or (count == 44 and fixed != 29):
             abi = "w8a8"

@@ -220,14 +220,8 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                 Reg::Muls(t, gf, -1.0f, mask);
                 Reg::Exp(t, t, mask);
                 Reg::Adds(t, t, 1.0f, mask);
-                if (clipped) {
-                    Reg::Adds(uf, uf, 0.0f, mask);
-                    if constexpr (Backward) Reg::Div(sig, one, t, mask);
-                    Reg::Div(silu, gf, t, mask);
-                } else {
-                    if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
-                    Reg::Div<float, &kDivMode>(silu, gf, t, mask);
-                }
+                if constexpr (Backward) Reg::Div<float, &kDivMode>(sig, one, t, mask);
+                Reg::Div<float, &kDivMode>(silu, gf, t, mask);
                 Reg::Mul(t, silu, uf, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, t, mask);
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
@@ -237,27 +231,20 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                     Reg::Sub(t, one, sig, mask);
                     Reg::Mul(t, t, gf, mask);
                     Reg::Adds(t, t, 1.0f, mask);
+                    Reg::Mul(gradU, dh, silu, mask);
+                    Reg::Mul(gradG, dh, uf, mask);
+                    Reg::Mul(gradG, gradG, sig, mask);
+                    Reg::Mul(gradG, gradG, t, mask);
                     if (clipped) {
-                        // Match ClippedSwigluGrad's FP32 products before the BF16 projection gradient.
-                        Reg::Mul(gradU, dh, gf, mask);
-                        Reg::Mul(gradU, gradU, sig, mask);
-                        Reg::Mul(gradG, t, sig, mask);
-                        Reg::Mul(gradG, gradG, uf, mask);
-                        Reg::Mul(gradG, gradG, dh, mask);
-                    } else {
-                        Reg::Mul(gradU, dh, silu, mask);
-                        Reg::Mul(gradG, dh, uf, mask);
-                        Reg::Mul(gradG, gradG, sig, mask);
-                        Reg::Mul(gradG, gradG, t, mask);
+                        Reg::MaskReg active;
+                        Reg::Duplicate(zero, 0.0f, mask);
+                        Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
+                        Reg::Select(gradG, gradG, zero, active);
+                        Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
+                        Reg::Select(gradU, gradU, zero, active);
+                        Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
+                        Reg::Select(gradU, gradU, zero, active);
                     }
-                    Reg::MaskReg active;
-                    Reg::Duplicate(zero, 0.0f, mask);
-                    Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
-                    Reg::Select(gradG, gradG, zero, active);
-                    Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
-                    Reg::Select(gradU, gradU, zero, active);
-                    Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
-                    Reg::Select(gradU, gradU, zero, active);
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, gradG, mask);
                     Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, gradU, mask);

@@ -3,14 +3,13 @@
 import pytest
 
 torch = pytest.importorskip("torch")
-from deep_ep_experimental.megamoe._native import _gate_up as native_state, _w8a8 as native_w8a8
-from deep_ep_experimental.megamoe._flexbal import _gate_up as flex_state, _w8a8 as flex_w8a8
+from deep_ep_experimental.megamoe import _gate_up as unified_state, _w8a8 as unified_w8a8
 from deep_ep_experimental.megamoe.validation import training_clamp
 
 
-@pytest.fixture(params=[native_state, flex_state], ids=["native", "flexbal"])
-def state(request):
-    return request.param
+@pytest.fixture
+def state():
+    return unified_state
 
 
 @pytest.mark.parametrize("value", [True, False, "10", -1, float("inf"), float("nan"), 1e-60, 1e40])
@@ -89,7 +88,7 @@ def test_shared_packed_layout_and_gradient_mask(state, monkeypatch, limit, width
     def quantize(raw):
         return raw.to(torch.float8_e4m3fn), torch.full((2, 3, width // 32), 127, dtype=torch.uint8)
 
-    monkeypatch.setattr(native_w8a8 if state is native_state else flex_w8a8, "_quantize", quantize)
+    monkeypatch.setattr(unified_w8a8, "_quantize", quantize)
     x = torch.zeros(3, 256, dtype=torch.bfloat16)
     raw = state.shared_buffer(x, width, "bf16", limit)
     raw.fill_(0.5)

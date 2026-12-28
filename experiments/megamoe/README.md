@@ -12,26 +12,25 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 每卡 0～8 个，BF16 或 MXFP8 |
-| W8A8 FlexBal 训练 | `"fp8xfp8"`、`need_grad=True`、`flexbal=True` | `fp8_fp4_mega_moe` | 融合 MXFP8 共享专家 |
-| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe`、`mega_moe` | 每卡 0～8 个 BF16 共享专家 |
+| W8A8 推理与训练（Native / FlexBal） | `"fp8xfp8"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `fp8_fp4_mega_moe`、`fp8_fp8_mega_moe`、`mega_moe` | 每卡 0～8 个（BF16 或 MXFP8）；训练支持融合共享专家 |
+| BF16 推理与训练（Native / FlexBal） | `"bf16xbf16"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `bf16_mega_moe`、`mega_moe` | 每卡 0～8 个 BF16 共享专家；训练支持融合共享专家 |
 
-本分支新增 BF16 训练负载均衡入口 `BalancedBF16Buffer` / `balanced_bf16_mega_moe`。
-它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
-首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
-[负载均衡说明](docs/balancing.md)。各模式的实测范围见下方训练包验收记录。
+BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + 单一 `libmegamoe_kernel.so`：
+- **训推一体**：推理（`need_grad=False`）默认使用后乘（`route_weight_before_gmm2=False`，通信与计算更轻）；显式传入 `route_weight_before_gmm2=True` 时切换为前乘，与对应路径的 Native 训练前向保持逐 bit 一致（W4A8 保持原有后乘推理不变）。
+- **负载均衡与非负载均衡统一**：BF16 与 W8A8 训练均通过 `SymmBuffer(..., need_grad=True, flexbal=False|True)` 切换 Native 与 FlexBal 路径，并共用 `bf16_mega_moe` / `fp8_fp4_mega_moe` / `mega_moe`。
+- **临时兼容层说明**：既有的 `BalancedBF16Buffer`、`balanced_bf16_mega_moe`、`fast_bf16_mega_moe` 仍作为临时兼容入口保留（转发至同一底层实现），**计划在后续正式版本合入前移除**，新接入请直接使用统一的 `SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)` 与 `bf16_mega_moe`。负载均衡算法与验收细节见 [负载均衡说明](docs/balancing.md)。
 
 ## 训练构建模式与快速迭代
 
-[W8A8 整网接口、增量构建和设备验收](docs/training-wheel-compatibility.md)。
-[整网 W8A8 接入](docs/w8a8-training-framework-integration.md)使用 `flexbal_train`，同一包可切换普通与负载均衡路径。
-需要独立 Native 扩展时选择 `w8a8_train`。
-同一环境需要 BF16 和 W8A8 训练时选择 `train` 或 `full`。
+`DEEPEP_MEGAMOE_BUILD_MODE` 仅保留三种构建模式，所有模式均产出**单一 `_C` 扩展与单一 `libmegamoe_kernel.so`**：
 
-`DEEPEP_MEGAMOE_BUILD_MODE=full` 为默认值，包含原有量化推理和 BF16。
-`bf16_train` 只构建 BF16 训练设备入口，保留普通 BF16、FlexBal、共享专家融合、反向重分发和 MoonEP。
-调用量化推理会明确报错。两种模式编译同一份 BF16 实现。切换模式时分开保存 wheel，
-避免同名文件覆盖。安装后可在 `deep_ep/_build_info.json` 查看 `megamoe.build_mode`。
+| 构建模式 | 包含路径 | 说明 |
+| --- | --- | --- |
+| `full`（默认） | BF16 推理/训练（含 FlexBal）+ W8A8 推理/训练（含 FlexBal）+ W4A8 推理 | 全功能发布包 |
+| `w8a8_train` | W8A8 训练（Native + FlexBal，含共享专家融合与在线均衡） | W8A8 快速迭代训练包；调用推理或 BF16 时明确报错 |
+| `bf16_train` | BF16 训练（Native + FlexBal，含共享专家融合与在线均衡） | BF16 快速迭代训练包；调用量化推理或 W8A8 时明确报错 |
+
+切换模式时请分开保存 wheel，避免同名文件覆盖。安装后可在 `deep_ep/_build_info.json` 查看 `megamoe.build_mode`。
 
 在已准备好原有 CANN、Torch、SHMEM 和 CATLASS 的仓库根目录执行以下命令。
 重复执行最后一条命令即可增量构建，保留 build 目录，优先使用本地磁盘。
@@ -217,10 +216,11 @@ def bf16_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选的 int32 `[L]`，在原值上累加各本地专家接收的行数 |
 | `activation_clamp` | `None` 或 0 表示不截断；正值对 Gate 作上界截断、对 Up 作双侧截断。激活使用 `"swiglu"`，`fast_math=True` |
 
-| `need_grad` | 前向乘权位置 | 反向 |
+| `need_grad` / `route_weight_before_gmm2` | 前向乘权位置 | 反向 |
 | --- | --- | --- |
-| `False`（默认，推理） | SwiGLU 输出以 BF16 进入 GMM2，源 rank 按 TopK slot 在 FP32 中乘 `p` 并累加 | 仅前向；开启 autograd 且任一输入要求梯度时会报错 |
-| `True`（训练） | `Hp = BF16(SiLU_FP32(Gate) × Up × FP32(p))`，随后进入 GMM2 | 通过 `y.backward(grad_y)` 计算所需的 `dX`、`dP`、`dW1`、`dW2` |
+| `need_grad=False`, `route_weight_before_gmm2=False`（推理默认，后乘） | SwiGLU 输出进入 GMM2，源 rank 在 Combine 中乘 `p` 并累加（通信与计算更轻） | 仅前向；开启 autograd 且任一输入要求梯度时会报错 |
+| `need_grad=False`, `route_weight_before_gmm2=True`（推理前乘，训推一体） | `Hp = SiLU_FP32(Gate) × Up × FP32(p)` 后进入 GMM2，与对应 Native 训练前向逐 bit 一致 | 仅前向（BF16 与 W8A8 均支持；W4A8 不支持） |
+| `need_grad=True`（训练，固定前乘） | 同前乘；`flexbal=False` 走 Native，`flexbal=True` 走 FlexBal 负载均衡 | 通过 `y.backward(grad_y)` 计算 `dX`、`dP`、`dW1`、`dW2`（及融合共享梯度） |
 
 各 rank 先设置当前 NPU、使用相同的 SHMEM endpoint，再传入已初始化的 PyTorch EP 通信组，或使用 `StoreGroup.from_env(bf16=True)`。下面以 EP8、每卡 4 个专家为例。传入原始 `x`、`topk_weights`、`w1`、`w2` 张量，每个张量可独立设置 `requires_grad`。示例在前向前对需要梯度的张量设置 `requires_grad=True`。
 

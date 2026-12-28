@@ -32,10 +32,10 @@ def test_flexbal_storage_spans():
 
 
 def test_flexbal_forward_addresses_are_invocation_local(monkeypatch):
-    from deep_ep_experimental.megamoe._flexbal import api, _w8a8_flexbal as op
+    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api, _w8a8_flexbal as op
 
     slab = torch.empty(512, dtype=torch.uint8)
-    owner = api.SymmBuffer.__new__(api.SymmBuffer)
+    owner = w8a8_api.W8A8Buffer.__new__(w8a8_api.W8A8Buffer)
     owner._symmetric_weight_range = (slab.data_ptr(), 0x400000, slab.nbytes)
     owner._symmetric_weight_layer_bytes = 256
     calls = []

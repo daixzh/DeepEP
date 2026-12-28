@@ -1,13 +1,15 @@
 """Exercise production sparse span splitting and ready publication without CANN."""
 
 from pathlib import Path
+import os
+import shutil
 import subprocess
 
-from experiments.megamoe.tests.w8a8._compile import compile_harness
+import pytest
 
 
 def test_sparse_dispatch_long_unaligned_turn(tmp_path):
-    root = Path(__file__).resolve().parents[2] / "csrc/w8a8/common"
+    root = Path(__file__).resolve().parents[2] / "csrc"
     header = (root / "kernels/mega_moe/stage/mega_moe_token_dispatch.hpp").read_text(encoding="utf-8")
     start = header.index("DispatchRouteBatch batch{};", header.index("void DispatchSparseExpertSlice("))
     end = header.index("const bool usePeerBalanced", start)
@@ -104,5 +106,15 @@ int main() {
     run(255U, 32 * 33 * PipelineTileM + 7, 0U, 0U);
 }
 """
-    exe = compile_harness(tmp_path, "sparse_tiles", source, root.parents[4] / "csrc")
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    zig = os.environ.get("ZIG_EXE")
+    if not compiler and not zig:
+        pytest.skip("Need a C++17 compiler")
+    src_file = tmp_path / "sparse_tiles.cpp"
+    src_file.write_text(source, encoding="utf-8")
+    exe = tmp_path / ("sparse_tiles.exe" if os.name == "nt" else "sparse_tiles")
+    cmd = [compiler] if compiler else [zig, "c++"]
+    repo = Path(__file__).resolve().parents[4]
+    subprocess.run([*cmd, "-std=c++17", "-O2", "-UNDEBUG", f"-I{tmp_path}", f"-I{repo / 'csrc'}",
+                    str(src_file), "-o", str(exe)], check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=15)

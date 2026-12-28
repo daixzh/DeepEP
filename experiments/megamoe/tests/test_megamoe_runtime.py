@@ -271,11 +271,8 @@ def test_bootstrap_rejects_missing_groupless_or_malformed_explicit_endpoint(monk
 def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, flexbal, legacy):
     """A multi-node group larger than the token QP pool used to open the route log."""
     torch = pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe import SymmBuffer
-    from deep_ep_experimental.megamoe._flexbal import api as balanced
-    from deep_ep_experimental.megamoe._native import api as native
+    from deep_ep_experimental.megamoe import SymmBuffer, api as base_api, _w8a8_api as api
 
-    api = balanced if flexbal else native
     world = 64
     group = SimpleNamespace(size=lambda: world)
     plans = []
@@ -303,13 +300,17 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
             size=size, local_address=lambda *args: 0, symmetric_address=lambda *args: 0
         ),
     )
-    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "_extension", lambda: ext)
     monkeypatch.setattr(api, "_extension", lambda: ext)
-    monkeypatch.setattr(api, "_MegaRuntime", runtime)
+    monkeypatch.setattr(base_api, "_MegaRuntime", runtime)
+    monkeypatch.setattr(base_api, "collective_check", check)
     monkeypatch.setattr(api, "collective_check", check)
+    monkeypatch.setattr(base_api, "require_native", lambda name: core)
     monkeypatch.setattr(api, "require_native", lambda name: core)
+    monkeypatch.setattr(base_api, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
-    monkeypatch.setattr(api.SymmBuffer, "allocate_inputs", lambda self: None)
+    monkeypatch.setattr(api.W8A8Buffer, "allocate_inputs", lambda self: None)
     monkeypatch.setattr(torch, "device", lambda name: SimpleNamespace(index=0))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda device: None), raising=False)
     monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
@@ -366,29 +367,29 @@ def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
 @pytest.mark.parametrize("flexbal", [False, True])
 def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe._flexbal import api as balanced
-    from deep_ep_experimental.megamoe._native import api as native
+    from deep_ep_experimental.megamoe import api as base_api, _w8a8_api as api
 
     class Preflight(Exception):
         pass
 
-    api = balanced if flexbal else native
     group = SimpleNamespace(size=lambda: 8)
     ext = SimpleNamespace(training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5)
-    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "_extension", lambda: ext)
     monkeypatch.setattr(api, "_extension", lambda: ext)
 
     def check(group, stage, error, config):
         assert stage == "configuration"
         raise Preflight(error, config)
 
+    monkeypatch.setattr(base_api, "collective_check", check)
     monkeypatch.setattr(api, "collective_check", check)
 
     def preflight(mode, dense="0"):
         monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", dense)
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", mode)
         with pytest.raises(Preflight) as caught:
-            api.SymmBuffer(group, 32, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True,
+            api.W8A8Buffer(group, 32, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True,
                            flexbal=flexbal, ranks_per_node=8)
         return caught.value.args
 

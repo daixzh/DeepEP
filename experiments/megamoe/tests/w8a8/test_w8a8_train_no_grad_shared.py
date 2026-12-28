@@ -21,9 +21,8 @@ from deep_ep_experimental.megamoe._prepared_w8a8 import PreparedSharedW8A8Weight
 ])
 def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separate, mx):
     """Keep planning, layout conversion, output selection and the actual training_forward ABI."""
-    abi = "_flexbal" if flex else "_native"
-    api = import_module(f"deep_ep_experimental.megamoe.{abi}.api")
-    op = import_module("._w8a8_flexbal" if flex else "._w8a8", api.__package__)
+    api = import_module("deep_ep_experimental.megamoe.api")
+    op = import_module("deep_ep_experimental.megamoe._w8a8_flexbal" if flex else "deep_ep_experimental.megamoe._w8a8")
     waits, launches = [], []
     stream = SimpleNamespace(wait_event=waits.append)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
@@ -84,8 +83,10 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         launches.append(shared)
         return SimpleNamespace(counts=torch.tensor([m], dtype=torch.int32))
 
+    w8a8_api = import_module("deep_ep_experimental.megamoe._w8a8_api")
+    monkeypatch.setattr(w8a8_api, "SymmBuffer", SimpleNamespace)
     buf = SimpleNamespace(
-        _training_api=api, _w8a8_training=True, _device=x.device, _lock=Lock(),
+        _training_api=w8a8_api._calls, _w8a8_training=True, _device=x.device, _lock=Lock(),
         _runtime=SimpleNamespace(world_size=2, rank=0, ensure_alive=lambda: None, use_caller_stream=lambda: stream),
         _prepare=lambda bs, **kwargs: None, _plan=SimpleNamespace(training_forward=forward),
         hidden=h, intermediate_hidden=f, num_experts=2, num_shared_experts=count, num_topk=1,

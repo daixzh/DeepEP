@@ -19,6 +19,20 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t InterleavedUdmaQueue(uint32_t owner, uint
     return (owner & ~3U) | ((owner + 3U - rank % 4U) % 4U);
 }
 
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
+    uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
+{
+    // At EP16, two workers serve each peer. Stagger the narrow QP across
+    // ranks on the same node, but keep two workers on the same peer distinct.
+    if (workers != 32U || ranksPerNode != 8U || world < 16U || world % ranksPerNode != 0U) {
+        return owner;
+    }
+    if (world == 16U) {
+        return (owner & ~7U) | (((owner & 7U) + 2U * (rank % 4U)) & 7U);
+    }
+    return InterleavedUdmaQueue(owner, rank);
+}
+
 MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
 {

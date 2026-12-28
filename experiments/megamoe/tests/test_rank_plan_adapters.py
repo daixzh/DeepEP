@@ -5,8 +5,7 @@ import runpy
 import numpy as np
 import pytest
 
-from deep_ep_experimental.megamoe import _rank_plan as bf16, balancing_plan as planner
-from deep_ep_experimental.megamoe._flexbal import _rank_plan as w8, balancing_plan as compat
+from deep_ep_experimental.megamoe import _rank_plan as bf16, _rank_plan as w8, balancing_plan as planner
 
 
 class _Array(np.ndarray):
@@ -49,7 +48,8 @@ def test_aligned_snapshot_quota_and_cache(adapter, options, expected, workspace,
         return builds[-1]
 
     monkeypatch.setattr(adapter, "plan_from_quota", capture)
-    placement = adapter.DeviceRankPlan(*workspace, **options)
+    cls = w8.W8A8DeviceRankPlan if adapter is w8 else adapter.DeviceRankPlan
+    placement = cls(*workspace, **options)
     assert placement.physical_ids is workspace[0] and placement.mapping is workspace[1]
     assert not placement.is_identity and not builds
     snapshot = placement.snapshot
@@ -71,22 +71,11 @@ def test_deferred_bf16_admission_and_lazy_flexbal_status_are_distinct(workspace)
     deferred.accept_status(0, False)
     assert deferred.is_identity and deferred.status_words.tolist() == [-41, 0, 0]
     work[-3:] = [0, -2, 0]
-    fixed = w8.DeviceRankPlan(*workspace, False, True)
+    fixed = w8.W8A8DeviceRankPlan(*workspace, False, True)
     assert not fixed.is_identity and fixed.uses_physical
     assert fixed.planner_status.tolist() == [0, -2, 0]
     with pytest.raises(ValueError, match="exceeds max_recv_tokens"):
         _ = fixed.snapshot
-
-
-def test_flexbal_compatibility_imports_track_public_planner_hooks(monkeypatch):
-    assert set(compat.__all__) <= set(dir(compat))
-    for name in compat.__all__:
-        assert getattr(compat, name) is getattr(planner, name)
-    hook = object()
-    monkeypatch.setattr(planner, "plan_expert_balance", hook)
-    from deep_ep_experimental.megamoe._flexbal.balancing_plan import plan_expert_balance
-
-    assert plan_expert_balance is hook
 
 
 def test_public_planner_remains_standalone_for_route_scripts():
