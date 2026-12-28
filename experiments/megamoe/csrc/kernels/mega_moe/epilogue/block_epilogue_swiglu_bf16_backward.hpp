@@ -57,14 +57,14 @@ public:
     {
         timer_ = timer;
     }
-    __aicore__ inline void SetReductionRows(uint64_t rows, bool hy4Replay = false)
+    __aicore__ inline void SetReductionRows(uint64_t rows, bool expertPipeline = false)
     {
         reductionRows_ = rows;
         // P1 is entered once. Avoid the occupancy search for every 128-row tile.
-        if (hy4Replay && !params_.kimiSiTU && outputF_ == 1536 &&
-            params_.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
-            hy4Plan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, 1536U, 2U * AscendC::GetBlockNum());
-            hy4Rows_ = true;
+        if (expertPipeline && !params_.kimiSiTU &&
+            MegaMoeBF16Impl::UseRecomputeDhpRowReady(params_.savedGateUpMode, outputF_)) {
+            rowPlan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, outputF_, 2U * AscendC::GetBlockNum());
+            balanceRows_ = true;
         }
     }
     __aicore__ inline uint32_t SavedMode() const
@@ -151,9 +151,10 @@ public:
         constexpr uint32_t kResultBytes = MegaMoeBF16Impl::kWholeRowTopkResultBytes;
         const uint32_t bytesPerRow = rowBytes * 3U + static_cast<uint32_t>(f) * sizeof(float);
         uint32_t batchRows = MegaMoeBF16Impl::TopkGradBatchRows(f);
-        static_assert(14U * 1536U * 10U + kResultBytes <= kWeightOffset,
-                      "HY4 row scratch overlaps the router coefficients");
-        if (hy4Rows_) batchRows = 14U;
+        if (balanceRows_) {
+            const uint32_t capacity = (kWeightOffset - kResultBytes) / bytesPerRow;
+            batchRows = capacity < 14U ? capacity : 14U;
+        }
         const uint32_t inputBytes = rowBytes * batchRows;
         AscendC::LocalTensor<bfloat16_t> d{AscendC::TPosition::VECIN, 0, f * batchRows};
         AscendC::LocalTensor<bfloat16_t> g{AscendC::TPosition::VECIN, inputBytes, f * batchRows};
@@ -165,8 +166,8 @@ public:
         dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHpBase));
         // Keep the tensor reduction plan tied to all AIV lanes; work ownership is independent.
         const auto plan =
-            hy4Rows_ ? hy4Plan_
-                     : MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
+            balanceRows_ ? rowPlan_
+                         : MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
         const uint32_t width = plan.width;
         const uint16_t parts = f / width;
         uint16_t mainParts = 1, folds = 0;
@@ -176,7 +177,7 @@ public:
         }
         const uint16_t tailParts = parts - mainParts;
         uint32_t begin = readerIndex * batchRows, end = rows, step = readers * batchRows;
-        if (hy4Rows_) {
+        if (balanceRows_) {
             // Each owner receives floor or ceil rows/readers. Row-local FP32
             // operations and the dP reduction plan keep the original order.
             begin = rows * readerIndex / readers;
@@ -433,9 +434,20 @@ private:
     __aicore__ inline void ComputeRowOutputs(Bf16Tile d, Bf16Tile g, Bf16Tile u, Fp32Tile product, uint32_t take,
                                              uint16_t f)
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeRowOutputsForActivation<true>(d, g, u, product, take, f);
+        } else {
+            ComputeRowOutputsForActivation<false>(d, g, u, product, take, f);
+        }
+    }
+
+    template <bool UseSiTU>
+    __aicore__ inline void ComputeRowOutputsForActivation(Bf16Tile d, Bf16Tile g, Bf16Tile u, Fp32Tile product,
+                                                          uint32_t take, uint16_t f)
+    {
         const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const bool mxClip = params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8;
-        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         auto* dp = reinterpret_cast<__ubuf__ bfloat16_t*>(d.GetPhyAddr());
         auto* gp = reinterpret_cast<__ubuf__ bfloat16_t*>(g.GetPhyAddr());
@@ -506,7 +518,7 @@ private:
                     AscendC::Reg::Exp(exponent, neg, mask);
                     AscendC::Reg::Adds(denom, exponent, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gf, denom, mask);
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         MegaMoeImpl::Activation::KimiSiTUForward(h, gf, uf, mask);
                     } else {
                         AscendC::Reg::Mul(h, silu, uf, mask);
@@ -526,7 +538,7 @@ private:
                     AscendC::Reg::Adds(inner, inner, 1.0F, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         AscendC::Reg::RegTensor<float> unused;
                         MegaMoeImpl::Activation::KimiSiTU<true>(gf, uf, unused, dh, dGateFp, dUpFp, mask);
                     }
@@ -902,8 +914,18 @@ private:
     // Gate is dead after its row is consumed, so its first FP32 slot stores the partial.
     __aicore__ inline void ComputeForwardAux(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeForwardAuxForActivation<true>(mSize, nSize, rowStride);
+        } else {
+            ComputeForwardAuxForActivation<false>(mSize, nSize, rowStride);
+        }
+    }
+
+    template <bool UseSiTU>
+    __aicore__ inline void ComputeForwardAuxForActivation(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
+    {
         constexpr uint16_t lanes = 256U / sizeof(float);
-        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -952,7 +974,7 @@ private:
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateFp, upFp, mask);
                     } else {
                         AscendC::Reg::Mul(hFp, silu, upFp, mask);
@@ -991,6 +1013,17 @@ private:
     template <bool UseSavedClipMask>
     __aicore__ inline void ComputeSwigluGradImpl(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeSwigluGradImplForActivation<true, UseSavedClipMask>(mSize, nSize, rowStride);
+        } else {
+            ComputeSwigluGradImplForActivation<false, UseSavedClipMask>(mSize, nSize, rowStride);
+        }
+    }
+
+    template <bool UseSiTU, bool UseSavedClipMask>
+    __aicore__ inline void ComputeSwigluGradImplForActivation(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
+    {
         uint16_t vectorRows = mSize;
         uint16_t vectorColumns = nSize;
         uint32_t vectorStride = rowStride;
@@ -998,7 +1031,6 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(vectorColumns), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
-        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1099,7 +1131,7 @@ private:
                         AscendC::Reg::Adds(inner, inner, kOne, mask);
                         AscendC::Reg::Mul(term, sig, inner, mask);
                         AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
-                        if (kimiSiTU) {
+                        if constexpr (UseSiTU) {
                             AscendC::Reg::RegTensor<float> unused;
                             MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
                         }
@@ -1125,8 +1157,18 @@ private:
     template <bool UseSavedClipMask>
     __aicore__ inline void ComputeFusedFullTile()
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeFusedFullTileForActivation<true, UseSavedClipMask>();
+        } else {
+            ComputeFusedFullTileForActivation<false, UseSavedClipMask>();
+        }
+    }
+
+    template <bool UseSiTU, bool UseSavedClipMask>
+    __aicore__ inline void ComputeFusedFullTileForActivation()
+    {
         constexpr float kOne = 1.0F;
-        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dGate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1203,7 +1245,7 @@ private:
                     AscendC::Reg::RegTensor<bfloat16_t> hpBf;
                     AscendC::Reg::Div<float, &kBackwardDivMode>(auxSilu, gateC, denom, mask);
                     // Match forward's FP32 H for dp and Hp reconstruction.
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateC, upC, mask);
                     } else {
                         AscendC::Reg::Mul(hFp, auxSilu, upC, mask);
@@ -1231,7 +1273,7 @@ private:
                     AscendC::Reg::Adds(inner, inner, kOne, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
-                    if (kimiSiTU) {
+                    if constexpr (UseSiTU) {
                         AscendC::Reg::RegTensor<float> unused;
                         MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
                     }
@@ -1298,11 +1340,21 @@ private:
     // h = BF16(SiLU_FP32(gate)*up), stored in extraA_ at UB offset 2*UbLayout::kTileBytes.
     __aicore__ inline void ComputeSwigluRecompute(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
+        // Select the activation once per tile, outside the vector loop.
+        if (params_.kimiSiTU) {
+            ComputeSwigluRecomputeForActivation<true>(mSize, nSize, rowStride);
+        } else {
+            ComputeSwigluRecomputeForActivation<false>(mSize, nSize, rowStride);
+        }
+    }
+
+    template <bool UseSiTU>
+    __aicore__ inline void ComputeSwigluRecomputeForActivation(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
+    {
         constexpr uint16_t kElementsPerRepeat = 256U / sizeof(bfloat16_t);
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
-        const bool kimiSiTU = params_.kimiSiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -1353,7 +1405,7 @@ private:
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                        if (kimiSiTU) {
+                        if constexpr (UseSiTU) {
                             MegaMoeImpl::Activation::KimiSiTUForward(result, gateFp, upFp, mask);
                         } else {
                             AscendC::Reg::Mul(result, silu, upFp, mask);
@@ -1402,8 +1454,8 @@ private:
     AscendC::GlobalTensor<float> dpPartialsGm_;
     AscendC::GlobalTensor<TopkWeightT> packedTopkWeightsGm_;
     uint64_t reductionRows_{0};
-    MegaMoeBF16Impl::TopkGradReductionPlan hy4Plan_{};
-    bool hy4Rows_ = false;
+    MegaMoeBF16Impl::TopkGradReductionPlan rowPlan_{};
+    bool balanceRows_ = false;
     int64_t rowBase_{0};
     Params params_{};
     int64_t outputN_{0};
