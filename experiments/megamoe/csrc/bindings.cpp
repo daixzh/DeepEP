@@ -15,7 +15,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 6;
+    module.attr("api_protocol") = 7;
     module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
     module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
@@ -116,7 +116,9 @@ PYBIND11_MODULE(_C, module)
         .def("close", &BalancePlan::close);
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
-               py::arg("max_recv"), py::arg("need_grad") = true);
+               py::arg("max_recv"), py::arg("need_grad") = true, py::arg("ranks_per_node") = 0,
+               py::arg("source_replay") = false, py::arg("expert_backward_pipeline") = false,
+               py::arg("x_relay") = false);
     using deepep::megamoe::bf16::BackwardResult;
     using deepep::megamoe::bf16::BF16Plan;
     using deepep::megamoe::bf16::ForwardResult;
@@ -140,10 +142,11 @@ PYBIND11_MODULE(_C, module)
         .def("_release", &BF16SessionContext::release);
     py::class_<BF16Plan>(module, "BF16Plan")
         .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t,
-                      c10::optional<std::shared_ptr<BF16SessionContext>>>(),
+                      c10::optional<std::shared_ptr<BF16SessionContext>>, bool, bool, bool>(),
              py::arg("address"), py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"),
              py::arg("weight_before_gmm2"), py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U,
-             py::arg("udma_qps") = 0U, py::arg("context") = c10::nullopt)
+             py::arg("udma_qps") = 0U, py::arg("context") = c10::nullopt, py::arg("source_replay") = false,
+             py::arg("expert_backward_pipeline") = false, py::arg("x_relay") = false)
         .def_property_readonly("_context", &BF16Plan::session_context)
         .def("_use_k3_situ", &BF16Plan::UseKimiSiTU)
         .def("prepare", &BF16Plan::prepare)

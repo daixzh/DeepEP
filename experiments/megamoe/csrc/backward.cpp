@@ -107,6 +107,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                                    c10_npu::getCurrentNPUStream());
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay) ||
+                    (sourceReplay && compactReplicaWeights && shared.empty() && !restoreReplicasInKernel),
+                "source replay requires source X and preloaded compact weights");
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) ||
+                    (!restoreReplicasInKernel && shared.empty() && weightLayout.transW),
+                "expert backward pipeline requires canonical weights restored before backward");
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
     tiling.shared = local.args;
@@ -163,17 +169,17 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
                     backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
                 "invalid MegaMoe BF16 backward workspace initialization range");
-    // Match W8A8 FlexBal: only serialized FlexBal calls (physicalMap) persist
-    // backward_workspace_ across invocations; non-FlexBal calls use a transient
-    // arena so multi-stream callers remain isolated.
+    // Source replay should release the routed scratch before the next forward.
+    // Keep the in-kernel control clear under both allocation policies.
+    const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay);
     torch::Tensor transientWorkspace;
-    auto& arena = physicalMap ? backward_workspace_ : transientWorkspace;
+    auto& arena = keepArena ? backward_workspace_ : transientWorkspace;
     if (!arena.defined() || arena.device() != gradY.device() ||
         static_cast<std::size_t>(arena.numel()) < backwardLayout.totalBytes) {
         arena = torch::empty({static_cast<int64_t>(backwardLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
-        if (physicalMap) backward_workspace_stream_ = stream.unwrap();
+        if (keepArena) backward_workspace_stream_ = stream.unwrap();
     }
-    if (physicalMap) {
+    if (keepArena) {
         c10_npu::NPUCachingAllocator::recordStream(arena.storage().data_ptr(), stream);
     }
     torch::Tensor backwardWorkspace = arena;

@@ -89,7 +89,7 @@ def test_flexbal_extension_ownership(monkeypatch, mode):
     from deep_ep_experimental.megamoe._flexbal import api as flex
 
     primary = mode not in ("train", "full")
-    main = SimpleNamespace(build_mode=mode, api_protocol=16 if primary else 6)
+    main = SimpleNamespace(build_mode=mode, api_protocol=16 if primary else 7)
     extra = SimpleNamespace(build_mode=mode, api_protocol=16)
     modules = {api.__package__ + "._C": main}
     if not primary:
@@ -106,7 +106,7 @@ def test_flexbal_extension_ownership(monkeypatch, mode):
         if primary:
             assert flex.build_mode() == mode
         api._extension.cache_clear()
-        main.api_protocol = 6 if primary else 16
+        main.api_protocol = 7 if primary else 6
         with pytest.raises(RuntimeError, match="versions differ"):
             api._extension()
     finally:

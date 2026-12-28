@@ -12,18 +12,29 @@ import numbers
 import os
 import sys
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
-from deep_ep._runtime import Runtime, _physical_device_id, integer, warn_unclosed
+from deep_ep._runtime import Runtime, _physical_device_id, integer, warn_unclosed as warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
-from .validation import check_routing, collective_check
+from .validation import check_routing as check_routing, collective_check
 
 if TYPE_CHECKING:
     from torch import Tensor
     from torch.distributed import ProcessGroup
 
     WeightPair = tuple[Tensor, Tensor]
+
+
+class _TrainingOptions(NamedTuple):
+    """Resolved once, before allocating the BF16 symmetric window."""
+
+    source_replay: bool = False
+    expert_backward_pipeline: bool = False
+    x_relay: bool = False
+
+    def native_kwargs(self):
+        return self._asdict() if any(self) else {}
 
 
 @lru_cache(maxsize=1)
@@ -36,7 +47,7 @@ def _extension():
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
     primary_w8a8 = getattr(extension, "build_mode", None) in ("flexbal_train", "flexbal_dev", "w8a8_train")
-    if getattr(extension, "api_protocol", None) != (16 if primary_w8a8 else 6):
+    if getattr(extension, "api_protocol", None) != (16 if primary_w8a8 else 7):
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -243,10 +254,12 @@ def _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_sa
         raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
 
 
-def _bf16_buffer_size(ext, max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad):
+def _bf16_buffer_size(ext, max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad, **options):
     if not getattr(ext, "bf16_enabled", False):
         raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
-    return int(ext.bf16_buffer_size(max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad))
+    return int(
+        ext.bf16_buffer_size(max_tokens, hidden, intermediate, topk, size, home, max_recv_tokens, need_grad, **options)
+    )
 
 
 class SymmBuffer:
@@ -293,6 +306,7 @@ class SymmBuffer:
         _external_buffers=(),
         udma_stages: int | None = None,
         _reserve_replica_weight_qps: bool = False,
+        _training_options: _TrainingOptions = _TrainingOptions(),
         symmetric_weight_layers: int = 0,
         _symmetric_weight_layer_bytes: int = 0,
     ):
@@ -392,6 +406,7 @@ class SymmBuffer:
             _extra_symmetric_bytes,
             udma_stages,
             udma_qps,
+            _training_options,
         )
         if udma_sparse_lanes:
             config += (udma_sparse_lanes,)
@@ -417,6 +432,8 @@ class SymmBuffer:
                 num_experts // size,
                 max_recv_tokens,
                 need_grad,
+                **({"ranks_per_node": ranks_per_node} if ranks_per_node else {}),
+                **_training_options.native_kwargs(),
             )
         else:
             if not getattr(ext, "quantized_enabled", True):
@@ -436,6 +453,7 @@ class SymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
         self.ranks_per_node = ranks_per_node
+        self._training_options = _training_options
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
         self._udma_sparse_lanes = udma_sparse_lanes

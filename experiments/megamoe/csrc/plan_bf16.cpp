@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <string_view>
 #include <vector>
 
 #include <acl/acl.h>
@@ -20,6 +19,7 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_bf16_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
@@ -81,6 +81,12 @@ bool Bf16EnvSwitchDefaultOn(const char* name)
     if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0 && std::strcmp(value, "OFF") != 0 && std::strcmp(value, "off") != 0 &&
            std::strcmp(value, "false") != 0 && std::strcmp(value, "FALSE") != 0;
+}
+
+uint32_t TrainingSwitches(bool sourceReplay, bool expertBackwardPipeline, bool xRelay)
+{
+    return (sourceReplay ? kMegaMoeBf16SourceReplay : 0U) |
+           (expertBackwardPipeline ? kMegaMoeBf16ExpertBackwardPipeline : 0U) | (xRelay ? kMegaMoeBf16XRelay : 0U);
 }
 
 float ClampLimit(double limit)
@@ -151,30 +157,27 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     tiling.compactTokenCountExchange = UseCompactTokenCountExchange(world_size, expert_per_rank);
     const auto workspaceBytes = optiling::CalcWorkspaceSize(tiling);
     const CompactTokenCountExchangeLayout counts(world_size, expert_per_rank, tiling.compactTokenCountExchange != 0);
-    // buffer_size() runs before the transport and save mode are known.
-    // Reserve both the local dY plane and the remote X slots for eligible
-    // buffers only. BindHomeWeights disables their use on ordinary calls.
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const char* relay = std::getenv("HY4_P0_RELAY");
-    const bool reserveRelay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
-                              world_size == 64 && expert_per_rank == 16 && m >= 8192 && k == 1536 && f == 1536 &&
-                              topk == 16;
-#else
-    constexpr bool reserveRelay = false;
+    // Allocation and prepare use the same immutable options and payload layout.
+    const bool replay = tiling.bf16Switches & kMegaMoeBf16SourceReplay;
+    const bool relay = tiling.bf16Switches & kMegaMoeBf16XRelay;
+    if (tiling.bf16Switches) {
+#ifndef DEEPEP_MEGAMOE_UDMA
+        TORCH_CHECK(false, "balanced BF16 training options require a UDMA build");
 #endif
-    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveRelay);
+        TORCH_CHECK(tiling.routeWeightBeforeGmm2 && DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 && !tiling.kimiSiTU &&
+                        saveMode == kSaveNone && expert_per_rank % 2 == 0,
+                    "balanced BF16 options require schedule 0, SwiGLU, paired slots and save=none");
+        TORCH_CHECK(!relay || uint64_t(m) * k * kBf16Bytes <= std::numeric_limits<uint32_t>::max(),
+                    "X relay payload exceeds the UDMA span size");
+        TORCH_CHECK(!relay || (tiling.dispatchRanksPerNode && tiling.dispatchRanksPerNode < world_size),
+                    "x_relay requires multiple nodes with contiguous ranks");
+    }
+    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), replay);
     uint64_t peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
-    tiling.hy4RelayBase = 0;
-    if (reserveRelay) {
-        constexpr uint32_t ranksPerNode = 8;
-        const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
-        peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
-        if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
-            tiling.dispatchRanksPerNode == ranksPerNode && tiling.udmaStages == 31 && tiling.udmaQps > 0 &&
-            tiling.savedGateUpMode == kSaveNone) {
-            TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
-            tiling.hy4RelayBase = base;
-        }
+    if (relay) {
+        const Bf16Training::Window window(peerBytes, world_size, tiling.dispatchRanksPerNode, m * k * kBf16Bytes);
+        peerBytes = window.totalBytes;
+        tiling.xRelayBase = window.relayBase;
     }
     return {workspaceBytes + optiling::CalcBf16EarlyTopkWeightWorkspaceSize(tiling), peerBytes};
 }
@@ -363,7 +366,8 @@ uintptr_t BF16SessionContext::data_ptr() const
 
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
                    bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages, uint32_t udma_qps,
-                   c10::optional<std::shared_ptr<BF16SessionContext>> context)
+                   c10::optional<std::shared_ptr<BF16SessionContext>> context, bool source_replay,
+                   bool expert_backward_pipeline, bool x_relay)
     : address_(address),
       bytes_(bytes),
       rank_(rank),
@@ -371,9 +375,11 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       weight_before_gmm2_(weight_before_gmm2),
       ranks_per_node_(ranks_per_node),
       udma_stages_(udma_stages),
-      udma_qps_(udma_qps)
+      udma_qps_(udma_qps),
+      training_switches_(TrainingSwitches(source_replay, expert_backward_pipeline, x_relay))
 {
     const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
+    TORCH_CHECK(!training_switches_ || stage_bits == 31U, "balanced training options require all UDMA stages");
 #ifdef DEEPEP_MEGAMOE_BF16_DEV
     TORCH_CHECK(weight_before_gmm2 && stage_bits == 31U, "bf16_dev requires training with all UDMA stages");
 #endif
@@ -409,12 +415,19 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
 }
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
-                    int64_t local_experts, int64_t max_recv, bool need_grad)
+                    int64_t local_experts, int64_t max_recv, bool need_grad, int64_t ranks_per_node, bool source_replay,
+                    bool expert_backward_pipeline, bool x_relay)
 {
+    TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
+                "BF16 buffer ranks_per_node must divide EP");
     MegaMoeBf16TilingData tiling{};
+    tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
-    const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
-                                     0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, GetPlatformInfo());
+    tiling.forwardSchedule = need_grad ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
+    tiling.bf16Switches = TrainingSwitches(source_replay, expert_backward_pipeline, x_relay);
+    const auto host =
+        MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0, 0.0,
+                       tiling.bf16Switches ? "none" : "bf16", MegaMoeBF16Impl::kTopkWeightFp32, GetPlatformInfo());
     const uint64_t total = host.peer_bytes;
     TORCH_CHECK(total <= uint64_t(std::numeric_limits<int64_t>::max()) - kDeviceLargePageBytes,
                 "BF16 symmetric capacity overflow");
@@ -435,6 +448,7 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     tiling.kimiSiTU = kimi_situ_ ? 1U : 0U;
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
+    tiling.bf16Switches = training_switches_;
     tiling.udmaStages = udma_stages_;
     tiling.udmaQps = udma_qps_;
     tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
@@ -479,7 +493,7 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
     }
     auto tiling = tiling_;
     tiling.transW = tiling.transW2 = trans_w;
-    tiling.bf16Switches = Bf16EnvSwitchDefaultOn("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
+    tiling.bf16Switches |= Bf16EnvSwitchDefaultOn("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
     return tiling;
 }
 

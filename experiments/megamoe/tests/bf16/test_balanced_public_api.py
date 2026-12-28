@@ -18,7 +18,7 @@ api = importlib.import_module("deep_ep_experimental.megamoe.api")
 balance = importlib.import_module("deep_ep_experimental.megamoe.balancing")
 autograd = importlib.import_module("deep_ep_experimental.megamoe._balanced_autograd")
 bf16 = importlib.import_module("deep_ep_experimental.megamoe._bf16")
-from deep_ep._store import StoreGroup
+StoreGroup = importlib.import_module("deep_ep._store").StoreGroup
 
 
 @pytest.fixture
@@ -770,6 +770,18 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     assert plan.is_identity is not asynchronous
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_preloaded_weights_require_canonical_layout(owner, replay):
+    b, _, _, plans = owner
+    b.planner, b.gradient_return, b.gmm1_save_type = "moonep_rank_proportional", "tile", "none"
+    b._buffer._training_options = api._TrainingOptions(replay, not replay, False)
+    b._balance.rank_control = lambda signature, failed: torch.tensor(-24 if failed else 0)
+    _, _, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="canonical routed weights"):
+        call(b, w1.transpose(1, 2).contiguous(), w2.transpose(1, 2).contiguous(), weight_layout="megatron")
+    assert not plans
+
+
 @pytest.mark.parametrize(
     ("tokens", "ep", "home", "expected"),
     [
@@ -896,7 +908,6 @@ def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
     monkeypatch.setattr(balance, "collective_check", check)
     monkeypatch.setattr(api, "_extension", lambda: native)
     monkeypatch.setattr(api, "SymmBuffer", create)
-    monkeypatch.setenv("HY4_P0_RELAY", "x" if home == 8 else "off")
     with pytest.raises(ReachedBuffer):
         balance.BalancedBF16Buffer(
             StoreGroup(None, 0, 64, prefix="test"),

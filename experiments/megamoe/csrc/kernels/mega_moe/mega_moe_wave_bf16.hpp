@@ -23,7 +23,8 @@
 #include "../mega_moe_urma/mega_moe_dispatch.hpp"
 #include "../mega_moe_urma/mega_moe_combine.hpp"
 #endif
-#include "common/mega_moe_hy4_relay.hpp"
+#include "common/mega_moe_bf16_x_relay.hpp"
+#include "common/mega_moe_bf16_training.hpp"
 #include "tla/layout.hpp"
 #include "epilogue/block_epilogue_swiglu_bf16.hpp"
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
@@ -93,7 +94,8 @@ private:
     __aicore__ inline WaveRange NextWaveRange(const MegaMoeBF16Impl::Wave::Cursor& begin) const;
     __aicore__ inline void DispatchWave(const WaveRange& range);
     __aicore__ inline void CopyWavePayload(uint32_t source, uint32_t sourceRow, GM_ADDR waveX, uint32_t localRow,
-                                           uint64_t packedRow, uint64_t savedRow, uint32_t rows);
+                                           uint64_t packedRow, uint64_t savedRow, uint32_t rows,
+                                           bool copyWeights = true);
     __aicore__ inline void SaveDispatchWeights();
     template <bool TransW>
     __aicore__ inline void Gmm1Wave(const WaveRange& range, MegaMoeBF16ForwardCatlassImpl::WaveMatmul<TransW>& matmul,
@@ -865,11 +867,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
 
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->hy4RelayBase && subBlockIdx_ == 1) {
-            const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
-                                                    params_.tilingData->dispatchRanksPerNode);
-            Hy4Relay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
-            Hy4Relay::Post(relay, io, rankId_, blockIdx_, blockNum_, m_, k_ * 2U);
+        if (params_.tilingData->xRelayBase && subBlockIdx_ == 1) {
+            const auto relay = Bf16XRelay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
+                                                      params_.tilingData->dispatchRanksPerNode);
+            Bf16XRelay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
+            Bf16XRelay::Publish<false>(relay, io, rankId_, blockIdx_, blockNum_, m_, k_ * 2U,
+                                       MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages));
         }
     }
 #endif
@@ -914,17 +917,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
     if constexpr (g_coreType == AscendC::AIV) {
-        if (params_.tilingData->hy4RelayBase) {
+        if (params_.tilingData->xRelayBase) {
             // Local X was published by both AIV lanes. No peer may consume
             // the proxy slots until every PUT has retired.
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
             DataSyncBarrier<MemDsbT::DDR>();
             if (subBlockIdx_ == 1) {
-                const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
-                                                        params_.tilingData->dispatchRanksPerNode);
-                Hy4Relay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
-                Hy4Relay::Drain(relay, io);
+                const auto relay = Bf16XRelay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
+                                                          params_.tilingData->dispatchRanksPerNode);
+                Bf16XRelay::DeviceIO io{params_.peermemInfo.ptrBase, params_.aGmAddr, ForwardQueue()};
+                Bf16XRelay::Publish<true>(relay, io, rankId_, blockIdx_, blockNum_, m_, k_ * 2U,
+                                          MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages));
                 DataSyncBarrier<MemDsbT::DDR>();
             }
             SyncAll<true>();
@@ -963,7 +967,7 @@ template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t source, uint32_t sourceRow,
                                                                         GM_ADDR waveX, uint32_t localRow,
                                                                         uint64_t packedRow, uint64_t savedRow,
-                                                                        uint32_t rows)
+                                                                        uint32_t rows, bool copyWeights)
 {
     using namespace MegaMoeBF16Impl::Wave;
     const uint32_t stride = (k_ + 31U) / 32U * 32U;
@@ -973,8 +977,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     LocalTensor<bfloat16_t> x0{TPosition::VECIN, dispatchBase, copyElements};
     LocalTensor<bfloat16_t> x1{TPosition::VECIN, dispatchBase + copyElements * 2U, copyElements};
     GlobalTensor<bfloat16_t> sourceX, targetX, savedX;
-    const auto relay = Hy4Relay::MakeLayout(params_.tilingData->hy4RelayBase, rankId_, worldSize_,
-                                            params_.tilingData->dispatchRanksPerNode);
+    const auto relay = Bf16XRelay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_,
+                                              params_.tilingData->dispatchRanksPerNode);
     const bool via = relay.Remote(source);
     const uint32_t inputPeer = via ? relay.Proxy(source) : source;
     const uint64_t inputOffset = via ? relay.Offset(source, uint64_t(m_) * k_ * 2U) : params_.peermemInfo.payloadOffset;
@@ -1004,24 +1008,25 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         auto* src = GetRankWinAddrWithOffset(bf16WinRankAddr, rankId_, inputOffset);
         const auto qp = ForwardQueue();
         // Native paired reads share one completion and stay within the X request limit.
-        // HY4 batches X separately and drains the weight peer too when X comes from a proxy.
+        // Batched dispatch submits X separately and drains the weight peer too when X comes from a proxy.
         const auto& tiling = *params_.tilingData;
-        const bool hy4 = tiling.hy4RelayBase != 0;
-        const bool paired =
-            waveWeights_ && (hy4 ? rows != 0U
-                                 : Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
-                                       (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling)));
+        // Keep indexed X reads batched during replay, even for short fragments.
+        // Native pairing is reserved for the transport modes that select it.
+        const bool nativePair = Bf16DispatchPairFits(rows, Bf16Route::kIndexBatch) &&
+                                (K3Bf16Transport(tiling) || Bf16LargeEpTrainingTransport(tiling));
+        const bool batchReads = via || (!nativePair && (tiling.bf16Switches & kMegaMoeBf16SourceReplay));
+        const bool paired = copyWeights && waveWeights_ && (batchReads ? rows != 0U : nativePair);
         if (paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights, nullptr,
                                                        rows * sizeof(TopkWeightT), source, qp);
         }
-        if (hy4) {
+        if (batchReads) {
             const uint32_t rowBytes = k_ * sizeof(bfloat16_t);
             auto* work = reinterpret_cast<__ubuf__ uint8_t*>(x0.GetPhyAddr());
             Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
-                Hy4Relay::GetBatch(dst + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp, work, via,
-                                   [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
+                Bf16XRelay::GetBatch(dst + uint64_t(first) * rowBytes, src, count, rowBytes, inputPeer, qp, work, via,
+                                     [&](uint32_t j) __aicore__ { return uint32_t(indices.GetValue(j)) / topK_; });
                 if ((first + count) % 256U == 0U || first + count == rows) aclshmemx_udma_qp_quiet(inputPeer, qp);
             });
         } else {
@@ -1039,7 +1044,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
                 params_.workspaceInfo.ptrA + savedRow * k_ * sizeof(bfloat16_t), dst, uint64_t(rows) * k_, k_,
                 worldSize_, expertPerRank_, true);
         }
-        if (waveWeights_ && !paired) {
+        if (copyWeights && waveWeights_ && !paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(waveWeights_ + packedRow * sizeof(TopkWeightT), weights, nullptr,
                                                        rows * sizeof(TopkWeightT), source, qp);
@@ -1052,16 +1057,16 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
     // Beyond the combine ring, both dispatch buffers, WQE, and the replica
     // service buffer. Metadata grows down from the opposite end of UB.
     constexpr uint32_t tileBase = 32U * 1024U;
-    static_assert(MegaMoeReplicaForward::CopyUbBase(1536U) + 2U * MegaMoeReplicaForward::kCopyElements <= tileBase);
-    if (params_.tilingData->hy4RelayBase && !params_.workspaceInfo.ptrA &&
-        tileBase + 16U * 2U * 3072U <= MetadataUbBase(worldSize_, expertPerRank_)) {
+    constexpr uint32_t batch = 16U;
+    if ((params_.tilingData->bf16Switches & kMegaMoeBf16SourceReplay) && !params_.workspaceInfo.ptrA &&
+        MegaMoeReplicaForward::CopyUbBase(k_) + 2U * MegaMoeReplicaForward::kCopyElements <= tileBase &&
+        tileBase + uint64_t(batch) * 4U * k_ <= MetadataUbBase(worldSize_, expertPerRank_)) {
         int32_t ping = 0;
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 
-        constexpr uint32_t batch = 16U;
-        constexpr uint32_t width = 1536U;
-        constexpr uint32_t pitch = batch * width;
+        const uint32_t width = k_;
+        const uint32_t pitch = batch * width;
         LocalTensor<bfloat16_t> stash{TPosition::VECIN, tileBase, 2U * pitch};
         Bf16Route::ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t first, uint32_t count) __aicore__ {
             for (uint32_t i = 0; i < count; i += batch) {
@@ -1071,11 +1076,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
                 const auto ev = ping ? EVENT_ID1 : EVENT_ID0;
                 WaitFlag<HardEvent::MTE3_MTE2>(ev);
 
-                const uint32_t tok0 = uint32_t(indices.GetValue(i)) >> 4U;
-                bool dense = n > 1U && (uint32_t(indices.GetValue(i + n - 1)) >> 4U) == tok0 + n - 1;
+                const uint32_t tok0 = Bf16Training::TokenIndex(uint32_t(indices.GetValue(i)), topK_);
+                bool dense =
+                    n > 1U && (Bf16Training::TokenIndex(uint32_t(indices.GetValue(i + n - 1)), topK_)) == tok0 + n - 1;
                 if (dense) {
                     for (uint32_t j = 1; j + 1 < n; ++j) {
-                        if ((uint32_t(indices.GetValue(i + j)) >> 4U) != tok0 + j) {
+                        if ((Bf16Training::TokenIndex(uint32_t(indices.GetValue(i + j)), topK_)) != tok0 + j) {
                             dense = false;
                             break;
                         }
@@ -1085,7 +1091,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
                     DataCopy(buf, sourceX[uint64_t(tok0) * width], n * width);
                 } else {
                     for (uint32_t j = 0; j < n; ++j) {
-                        const uint32_t tok = uint32_t(indices.GetValue(i + j)) / 16U;
+                        const uint32_t tok = Bf16Training::TokenIndex(uint32_t(indices.GetValue(i + j)), topK_);
                         DataCopy(buf[j * width], sourceX[uint64_t(tok) * width], width);
                     }
                 }
@@ -1138,7 +1144,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
-    if (waveWeights_ == nullptr) return;
+    if (!copyWeights || waveWeights_ == nullptr) return;
     constexpr uint32_t elements = kWeightUbBytes / sizeof(TopkWeightT);
     LocalTensor<TopkWeightT> weights{TPosition::VECIN, dispatchBase + 4U * copyElements, elements};
     GlobalTensor<TopkWeightT> sourceP, targetP;
@@ -1214,21 +1220,30 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
             layout.ForEachSpan(
                 slice, slice.packed, slice.packed + slice.rows, dispatchPeerLimits_,
                 [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
-                    WorkRange sub{};
-                    if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, t.sourceRank, worldSize_, rpn, sparseLanes)) {
-                        sub = GetBalancedTokenRange(t.rowCount, blockIdx_, blockNum_);
-                    } else {
-                        uint32_t lane = 0U;
-                        if (MegaMoeUdmaPlan::TokenPeerLane(rankId_, t.sourceRank, qp, worldSize_, rpn, blockNum_,
-                                                           sparseLanes, lane)) {
-                            sub = GetBalancedTokenRange(t.rowCount, lane, sparseLanes);
-                        }
-                    }
+                    const auto relay = Bf16XRelay::MakeLayout(params_.tilingData->xRelayBase, rankId_, worldSize_, rpn);
+                    const auto owner = Bf16XRelay::SparseRead(relay, rankId_, t.sourceRank, blockIdx_, blockNum_,
+                                                              worldSize_, rpn, qp, sparseLanes);
+                    if (!owner.weight && !owner.input) return;
+                    const auto sub = GetBalancedTokenRange(t.rowCount, owner.lane, owner.lanes);
                     if (!sub.count) return;
+                    const bool split = relay.Remote(t.sourceRank);
+#ifdef DEEPEP_MEGAMOE_UDMA
+                    // With a proxy the source and X can have disjoint sets of valid queues.
+                    if (split && owner.weight && waveWeights_) {
+                        const auto at = layout.SourceRow(slice, t) + sub.start;
+                        auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(at) * sizeof(TopkWeightT);
+                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+                            waveWeights_ + (packed + sub.start) * sizeof(TopkWeightT), weights, nullptr,
+                            sub.count * sizeof(TopkWeightT), t.sourceRank, qp);
+                        aclshmemx_udma_qp_quiet(t.sourceRank, qp);
+                    }
+#endif
+                    if (!owner.input) return;
                     CopyWavePayload(t.sourceRank, layout.SourceRow(slice, t) + sub.start,
                                     SliceOutput(scratch_.Row(range.begin.wave, range.begin.packed, slice.packed)),
                                     (packed - slice.packed) + sub.start, packed + sub.start,
-                                    params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) + sub.start : 0, sub.count);
+                                    params_.workspaceInfo.ptrA ? layout.SavedRow(slice, t) + sub.start : 0, sub.count,
+                                    !split);
                 });
         } else {
             uint64_t begin = ownBegin > slice.packed ? ownBegin : slice.packed;

@@ -5,8 +5,6 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-[HY4-Flash BF16 融合训练优化、配置与验证](docs/hy4-flash-bf16.md)
-
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
@@ -20,6 +18,8 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
 首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
 [负载均衡说明](docs/balancing.md)。各模式的实测范围见下方训练包验收记录。
+
+使用在线比例规划并以模式 0 构建时，支持独立设置 `source_replay`、`expert_backward_pipeline` 和 `x_relay`。参见 [BF16 训练配置与验证](docs/bf16-balanced-training.md)。
 
 ## 训练构建模式与快速迭代
 
@@ -269,7 +269,7 @@ BF16 前反向在框架当前 NPU 流上执行。同一 `SymmBuffer` 切换调�
 
 #### BF16 前向缓冲
 
-前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理固定使用模式 0，训练默认也使用模式 0；训练构建时设置 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1` 可切到模式 1。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
+前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理固定使用模式 0，训练默认使用模式 1。训练构建时设置 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0` 可切到模式 0。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
 
 量化与 BF16 共用专家内的路由索引、peer 映射和行区间计算。量化路径搬运 token 和 scale，BF16 训练搬运 X 和配对的路由权重 p；源 rank 按原 TopK slot 顺序用 FP32 累加各路结果。两者的 SwiGLU 共用数学公式，量化路径使用默认除法，BF16 使用高精度除法。
 
