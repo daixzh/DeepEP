@@ -327,9 +327,9 @@ from deep_ep_experimental.megamoe.api import _extension
 
 mode = {mode!r}
 bf16 = mode in ("full", "train", "bf16_train", "bf16_dev")
-timer = {config['timer']!r}
-detail = {config['timer_detail']!r}
-udma = {config['udma']!r}
+timer = {config["timer"]!r}
+detail = {config["timer_detail"]!r}
+udma = {config["udma"]!r}
 
 def check(module, *, training_bf16=False, infer=False):
     assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
