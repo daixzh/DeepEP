@@ -178,8 +178,8 @@ void test_quartet_hash_balance_and_inverse() {
                 }
                 assert(seen == 0xFFU);
             }
-            // 2. EP32 & EP64: every block of 8 consecutive GetDispatchPeer peers hits all 8 quartets!
-            if (world == 32U || world == 64U) {
+            // 2. EP32, EP64 & EP128: every block of 8 consecutive GetDispatchPeer peers hits all 8 quartets!
+            if (world == 32U || world == 64U || world == 128U) {
                 for (U base = 0; base < world; base += 8U) {
                     U seen = 0;
                     for (U j = 0; j < 8U; ++j) {
