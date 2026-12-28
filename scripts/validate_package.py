@@ -333,7 +333,7 @@ udma = {config["udma"]!r}
 
 def check(module, *, training_bf16=False, infer=False):
     assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
-    assert module.api_protocol == (6 if training_bf16 else 16)
+    assert module.api_protocol == (7 if training_bf16 else 16)
     assert module.build_mode == mode and module.timer_enabled is timer
     assert callable(getattr(module, "training_udma_qps", None)) is udma
     assert module.inference_enabled is module.quantized_enabled is infer

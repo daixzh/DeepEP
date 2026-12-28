@@ -16,7 +16,7 @@
 
 `redispatch_x` 继续控制融合共享专家时的原生重分发，默认开启。非融合时，即使显式传入 `redispatch_x=True`，也不会开启新增路径。启用 `fuse_shared_and_redispatch` 时应关闭表中的三项。
 
-BF16 Python 和扩展需来自同一套协议 7 的 wheel。此前使用 `HY4_P0_RELAY=x` 的调用方应移除该环境变量，并在每个 rank 显式设置所需参数。旧变量仅触发迁移提示，不参与调度。单机只启用回放和反向流水时，应保持 `x_relay=False`。
+BF16 训练要求 `api_protocol=7` 和 `balance_protocol=4`。从旧版升级时请重新构建并安装完整 wheel。此前使用 `HY4_P0_RELAY=x` 的调用方应移除该环境变量，并在每个 rank 显式设置所需参数。旧变量仅触发迁移提示，不参与调度。单机只启用回放和反向流水时，应保持 `x_relay=False`。
 
 ### 共享专家输入和裁剪
 
