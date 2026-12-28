@@ -54,11 +54,15 @@ MEGA_MOE_UDMA_PLAN_HD constexpr bool UseUdmaForPeer(
 
 // Symmetric XOR quartet in [0, 7]. For ranksPerNode == 8, every remote node's
 // 8 ranks map bijectively onto all 8 quartets for any multiple-of-8 world size.
+// Rotating the node-XOR bits by 1 breaks EP16/EP32 bit-2 quartet locking under
+// GetDispatchPeer's local-rank-major order, spreading every 8 consecutive peers
+// across all 8 quartets while keeping peer = node + (group ^ (qp >> 2)) exact.
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerQuartet(
     uint32_t rank, uint32_t peer, uint32_t)
 {
     const uint32_t d = rank ^ peer;
-    return (d ^ (d >> 3U)) & 7U;
+    const uint32_t hi = d >> 3U;
+    return ((d & 7U) ^ (hi << 1U) ^ (hi >> 2U)) & 7U;
 }
 
 // Symmetric 8-QP octet in [0, 3): two adjacent 3:1 quartets per remote peer.

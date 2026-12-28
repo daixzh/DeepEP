@@ -717,8 +717,9 @@ __aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker,
     return {before, rows};
 }
 
-// Keep the original lane split and destination rows. Batch spans within a GMM1
-// tile, then publish it before issuing the next tile, even on an unlimited turn.
+// Keep the original lane split and destination rows. Batch multiple peer spans
+// across adjacent GMM1 tiles (up to context.receiveRows) so multiPeerDirect can
+// overlap cross-node GET RTTs, then flush and publish all touched tiles once.
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced>
 __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
@@ -738,11 +739,15 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
     DispatchRouteBatch batch{};
     DispatchCopyProgress progress{};
 
-    uint32_t pendingTile = 0U;
-    uint32_t pendingRows = 0U;
+    constexpr uint32_t kMaxPendingTiles = 16U;
+    uint32_t pendingTiles[kMaxPendingTiles];
+    uint32_t pendingTileRows[kMaxPendingTiles];
+    uint32_t pendingTileCount = 0U;
+    uint32_t pendingBatchRows = 0U;
+    bool pendingBatchRemote = false;
 
     auto flushAndPublish = [&]() __aicore__ {
-        if (!pendingRows) return;
+        if (!pendingTileCount) return;
         FlushDispatchRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr,
                                                                                      scratch, batch, progress);
         DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch,
@@ -753,39 +758,97 @@ __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& cont
         __gm__ int32_t* gmm1TileReadyCount =
             reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagDispatchToGmm1Ptr) +
             static_cast<uint64_t>(expertIdx) * syncLayout.dispatchFlagSlotCountPerExpert;
-        AscendC::AtomicAdd(gmm1TileReadyCount + static_cast<int64_t>(pendingTile) * INT_CACHELINE,
-                           static_cast<int32_t>(pendingRows));
+        for (uint32_t i = 0U; i < pendingTileCount; ++i) {
+            AscendC::AtomicAdd(gmm1TileReadyCount + static_cast<int64_t>(pendingTiles[i]) * INT_CACHELINE,
+                               static_cast<int32_t>(pendingTileRows[i]));
+        }
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-        pendingRows = 0U;
+        pendingTileCount = 0U;
+        pendingBatchRows = 0U;
+    };
+
+    auto recordPendingTiles = [&](uint32_t beginRow, uint32_t endRow) __aicore__ {
+        const uint32_t firstTile = beginRow / PipelineTileM;
+        const uint32_t lastTile = (endRow - 1U) / PipelineTileM;
+        for (uint32_t tile = firstTile; tile <= lastTile; ++tile) {
+            const uint32_t tileBegin = tile * PipelineTileM;
+            const uint32_t tileEnd = tileBegin + PipelineTileM;
+            const uint32_t lo = beginRow > tileBegin ? beginRow : tileBegin;
+            const uint32_t hi = endRow < tileEnd ? endRow : tileEnd;
+            const uint32_t rows = hi - lo;
+            bool merged = false;
+            for (uint32_t i = pendingTileCount; i > 0U; --i) {
+                if (pendingTiles[i - 1U] == tile) {
+                    pendingTileRows[i - 1U] += rows;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                pendingTiles[pendingTileCount] = tile;
+                pendingTileRows[pendingTileCount] = rows;
+                ++pendingTileCount;
+            }
+        }
     };
 
     auto handleSpan = [&](uint32_t sourceRank, uint32_t dstRow, uint32_t ordinalBegin, uint32_t rowCount) __aicore__ {
         if (!rowCount) return;
+        const bool isRemote =
+            MegaMoeUdmaPlan::UseUdmaForPeer(common.rankId, sourceRank, common.worldSize, rpn, sparseLanes);
         WorkRange sub{};
-        if (!MegaMoeUdmaPlan::UseUdmaForPeer(common.rankId, sourceRank, common.worldSize, rpn, sparseLanes)) {
+        if (!isRemote) {
             sub = GetBalancedTokenRange(rowCount, owner, workers);
         } else {
             uint32_t lane = 0U;
-            if (MegaMoeUdmaPlan::TokenPeerLane(common.rankId, sourceRank, qp, common.worldSize, rpn, workers,
-                                               sparseLanes, lane)) {
-                sub = GetBalancedTokenRange(rowCount, (lane + lanePhase) & 3U, sparseLanes);
+            if (!MegaMoeUdmaPlan::TokenPeerLane(common.rankId, sourceRank, qp, common.worldSize, rpn, workers,
+                                                sparseLanes, lane)) {
+                return;
             }
+            sub = GetBalancedTokenRange(rowCount, (lane + lanePhase) & 3U, sparseLanes);
         }
         if (!sub.count) return;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        const uint32_t maxBatchRows = context.receiveRows > 0U ? context.receiveRows : PipelineTileM;
+#else
+        const uint32_t maxBatchRows = PipelineTileM;
+#endif
         for (uint32_t done = 0U; done < sub.count;) {
             const uint32_t row = dstRow + sub.start + done;
-            const uint32_t tile = row / PipelineTileM;
-            if (tile != pendingTile) flushAndPublish();
-            pendingTile = tile;
-            const uint32_t room = PipelineTileM - row % PipelineTileM;
-            const uint32_t take = sub.count - done < room ? sub.count - done : room;
+            const uint32_t remaining = sub.count - done;
+            // Keep remote UDMA batches pure (not mixed with local MTE self copies)
+            // and bounded to maxBatchRows so FlushDispatchRouteBatch's multiPeerDirect
+            // overlaps multiple peer GET RTTs before a single quiet/publish barrier.
+            if (pendingTileCount > 0U &&
+                (isRemote != pendingBatchRemote ||
+                 (pendingBatchRows + remaining > maxBatchRows && pendingBatchRows > 0U))) {
+                flushAndPublish();
+            }
+            // Bound any single huge span (> maxBatchRows, where multiPeerDirect cannot fire
+            // anyway) to one GMM1 tile so early tiles publish immediately to AIC without
+            // waiting for later tiles; keep short spans (<= maxBatchRows) merged across tiles.
+            const uint32_t room = PipelineTileM - (row % PipelineTileM);
+            const uint32_t maxSpanRows =
+                remaining > maxBatchRows ? room : (kMaxPendingTiles * PipelineTileM - (row % PipelineTileM));
+            const uint32_t take = remaining < maxSpanRows ? remaining : maxSpanRows;
+            const uint32_t firstTile = row / PipelineTileM;
+            const uint32_t lastTile = (row + take - 1U) / PipelineTileM;
+            const uint32_t tilesNeeded = lastTile - firstTile + 1U;
+            if (pendingTileCount > 0U && pendingTileCount + tilesNeeded > kMaxPendingTiles) {
+                flushAndPublish();
+            }
             const uint32_t ordinal = ordinalBegin + sub.start + done;
             DispatchRankTokens<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
                 context, common, params, winRankAddr, scratch, expertIdx, static_cast<int32_t>(expertGlobalRowBegin),
                 sourceRank, static_cast<int32_t>(row), static_cast<int32_t>(ordinal),
                 static_cast<int32_t>(ordinal + take), batch, progress);
-            pendingRows += take;
+            recordPendingTiles(row, row + take);
+            pendingBatchRows += take;
+            pendingBatchRemote = isRemote;
             done += take;
+            if (done < sub.count) {
+                flushAndPublish();
+            }
         }
     };
 

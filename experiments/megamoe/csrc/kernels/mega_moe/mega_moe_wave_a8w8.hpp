@@ -941,10 +941,55 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     const uint32_t home = weightWorkers ? replica_.desc[MegaMoeBalance::kHomeExperts] : 0U;
     const uint32_t physicalSlots = weightWorkers ? replica_.desc[MegaMoeBalance::kPhysicalExperts] : 0U;
     const bool useWindow = MegaMoeBalance::UseForwardReplicaWindow(weightWorkers, k_, params_.tilingData->hiddenDim / 2);
-    const auto lookupReplica = [&](uint32_t slot) __aicore__ {
+    const bool sparseOctetWindow =
+        submitWeights && useWindow && sparseLanes > 0U && weightWorkers >= MegaMoeUdmaPlan::kMinWeightQps &&
+        MegaMoeUdmaPlan::SparseActive(blockNum_, sparseLanes);
+    const uint32_t myWeightOctet = blockIdx_ / MegaMoeUdmaPlan::kSparseWeightLanes;
+    const auto lookupReplica = [&](uint32_t slot) __aicore__ -> int32_t {
         auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
-        return ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
+        const int32_t expert = ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
+        if (!sparseOctetWindow || expert < 0) return expert;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, owner, worldSize_, tokenDispatchConfig_.ranksPerNode,
+                                             sparseLanes)) {
+            return expert;
+        }
+        const uint32_t slotOctet =
+            MegaMoeUdmaPlan::SparsePeerWeightOctet(rankId_, owner, tokenDispatchConfig_.ranksPerNode);
+        return (myWeightOctet < MegaMoeUdmaPlan::kWeightOctets && slotOctet == myWeightOctet) ? expert : -1;
     };
+    if (sparseOctetWindow) {
+        // Under sparse 8-lane weight pulls, the 24 weight QPs form 3 disjoint
+        // 8-QP octets. Pre-publish ready lines for slots owned by OTHER octets
+        // once up front so all 3 octets can pull distinct replica slots in parallel
+        // without waiting on each other or touching non-owned slots per wave.
+        auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
+        const int32_t fullW1 = static_cast<int32_t>((params_.tilingData->hiddenDim / 2U) / 256U);
+        const int32_t fullW2 = static_cast<int32_t>(k_ / 256U);
+        bool publishedOther = false;
+        for (uint32_t slot = home; slot < physicalSlots; ++slot) {
+            const int32_t expert = ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
+            if (expert < 0) continue;
+            const uint32_t owner = static_cast<uint32_t>(expert) / home;
+            if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, owner, worldSize_, tokenDispatchConfig_.ranksPerNode,
+                                                 sparseLanes)) {
+                continue;
+            }
+            const uint32_t slotOctet =
+                MegaMoeUdmaPlan::SparsePeerWeightOctet(rankId_, owner, tokenDispatchConfig_.ranksPerNode);
+            if (myWeightOctet >= MegaMoeUdmaPlan::kWeightOctets || slotOctet != myWeightOctet) {
+                MegaMoeBalance::ForwardReplicaWindow::PublishLines(
+                    blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
+                        WriteGmByPassDCache(replica_.Line(0, slot, line), fullW1);
+                        WriteGmByPassDCache(replica_.Line(1, slot, line), fullW2);
+                    });
+                publishedOther = true;
+            }
+        }
+        if (publishedOther) {
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+    }
     MegaMoeBalance::ForwardReplicaWindow window{home};
     const uint32_t shortNode = MegaMoeBalance::ForwardReplicaShortNode(
         MegaMoeFlexTrain::kOnly || MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDirectRows),
@@ -1031,6 +1076,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     constexpr bool pairCombine = false;
 #endif
     uint32_t pairedGroups = 0U, groupHead = 0U;
+    PeerRowLimitsCache combinePeerLimitsCache{};
     const auto send = [&](bool blocking, bool dispatchPending) __aicore__ {
         if (!haveRange) {
             pairedGroups = 0U;
@@ -1104,6 +1150,106 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 const uint64_t physical = slots ? uint64_t(sentWaves % slots) * mGroupsPerWave_ * GMM1_TILE_M +
                                                       candidate.globalTokenIndex - pending.begin.globalTokenIndex
                                                 : candidate.globalTokenIndex;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                bool sparsePreFiltered = false;
+                if (sparseCombine && CombineQuantMode == COMBINE_NO_QUANT &&
+                    (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) != 0U &&
+                    candidate.globalTokenIndex + count <= tokenDispatchConfig_.maxOutputSize) {
+                    const uint32_t expertGlobalRowBegin =
+                        e == 0U
+                            ? 0U
+                            : static_cast<uint32_t>(
+                                  tokenDispatchScratch_.cumsumInfoTensor.GetValue(e * commonConfig_.worldSize - 1U));
+                    const uint32_t expertGlobalRowEnd = static_cast<uint32_t>(
+                        tokenDispatchScratch_.cumsumInfoTensor.GetValue((e + 1U) * commonConfig_.worldSize - 1U));
+                    const bool usePeerBalanced =
+                        !TopkWeightsPrefetch || expertGlobalRowEnd <= tokenDispatchConfig_.maxOutputSize;
+                    if (usePeerBalanced) {
+                        const uint32_t waveGlobalBegin = static_cast<uint32_t>(
+                            pending.begin.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
+                                ? pending.begin.globalTokenIndex
+                                : tokenDispatchConfig_.maxOutputSize);
+                        const uint32_t waveGlobalEnd = static_cast<uint32_t>(
+                            pending.end.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
+                                ? pending.end.globalTokenIndex
+                                : tokenDispatchConfig_.maxOutputSize);
+                        const uint32_t waveSliceBegin =
+                            waveGlobalBegin > expertGlobalRowBegin ? waveGlobalBegin - expertGlobalRowBegin : 0U;
+                        const uint32_t waveSliceEnd = waveGlobalEnd < expertGlobalRowEnd
+                                                          ? waveGlobalEnd - expertGlobalRowBegin
+                                                          : expertGlobalRowEnd - expertGlobalRowBegin;
+                        DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor,
+                                                  e * commonConfig_.worldSize};
+#if MEGAMOE_PREFILL_PEER_FAST_PATH
+                        const PeerRowLimits& limits = GetCachedPeerRowLimits(
+                            combinePeerLimitsCache, counts, e, commonConfig_.worldSize);
+#else
+                        const PeerRowLimits limits = GetPeerRowLimits(counts, commonConfig_.worldSize);
+#endif
+                        // Only take the UB cumsum pre-filter path when CanUseRegularPeerSlice holds
+                        // (O(1) arithmetic, zero GetPeerRowCut binary search). On irregular skewed
+                        // slices fall through to the O(1) p0==p1 single-peer check + metaInfo scan.
+                        if (CanUseRegularPeerSlice(limits, commonConfig_.worldSize, waveSliceBegin, waveSliceEnd)) {
+                            const uint32_t combineQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+                            const uint32_t combineRpn = params_.tilingData->dispatchRanksPerNode;
+                            const uint32_t tileBegin = candidate.tokenIndexInExpert;
+                            const uint32_t tileEnd = tileBegin + count;
+                            auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
+                            PeerTransferCursor<DispatchPeerCounts> peers(
+                                counts, limits, waveSliceBegin, waveSliceEnd, tileBegin, tileEnd,
+                                commonConfig_.worldSize, commonConfig_.rankId, combineRpn);
+                            PeerTransfer transfer{};
+                            while (peers.Next(transfer)) {
+                                const uint32_t peer = transfer.sourceRank;
+                                const uint32_t dstRow = transfer.destinationRow;
+                                const uint32_t rowCount = transfer.rowCount;
+                                if (!rowCount) continue;
+                                const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
+                                    commonConfig_.rankId, peer, commonConfig_.worldSize, combineRpn, sparseLanes);
+                                WorkRange sub{};
+                                if (!useUdma) {
+                                    sub = GetBalancedTokenRange(rowCount, blockIdx_, blockNum_);
+                                } else {
+                                    uint32_t lane = 0U;
+                                    if (!MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, peer, combineQp,
+                                                                        commonConfig_.worldSize, combineRpn, blockNum_,
+                                                                        sparseLanes, lane)) {
+                                        continue;
+                                    }
+                                    sub = GetBalancedTokenRange(rowCount, lane, sparseLanes);
+                                }
+                                if (!sub.count) continue;
+                                uint32_t seq = 0U;
+                                const uint32_t tileRelStart = (dstRow - tileBegin) + sub.start;
+                                for (uint32_t done = 0U; done < sub.count;) {
+                                    const auto n = Min(sub.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
+                                    const uint32_t first = tileRelStart + done;
+                                    PreloadWaveCombineMetaInfo(params_, waveCombineScratch_,
+                                                               candidate.globalTokenIndex + first, n, 0U);
+                                    CombineWaveTokenRange<COMBINE_NO_QUANT>(
+                                        commonConfig_, buffers, waveCombineScratch_, params_, data, first, n, 0U, seq,
+                                        useAsyncUrma ? &dirtyUrmaPeers : nullptr, true, &sparseInFlightRows);
+                                    DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+                                    seq = 0U;
+                                    if (fold) {
+                                        for (uint32_t k = 0U; k < n; ++k) {
+                                            const auto route =
+                                                CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, k);
+                                            if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                                            const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                                            notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                                        }
+                                    }
+                                    done += n;
+                                }
+                            }
+                            sparsePreFiltered = true;
+                        }
+                    }
+                }
+                if (!sparsePreFiltered)
+#endif
+                {
                 bool sparseSinglePeer = false;
                 WorkRange sendOwned = owned;
                 if (sparseCombine && owned.count > 0U) {
@@ -1212,11 +1358,21 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                     }
                     done += n;
                 }
+                }
                 // Under sparseCombine a single-peer hotspot assigns up to 64 rows/group to one
-                // quartet. Bound per-worker in-flight PUTs and progressive-fold notices to
-                // noticeCapacity (192) before the next group can push past the SQ/notice budget.
+                // quartet. Bound progressive-fold notices to noticeCapacity (192), while
+                // FinalPacked (!fold) uses the true SQ row budget so 4-wave deferQuiet stays intact.
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+                constexpr uint32_t kSparseSqRowBudget =
+                    (shm::UDMA_SQ_BASKBLK_CNT / 4U > MegaMoeTransport::kLegacyDispatchWindowRows + 1U)
+                        ? (shm::UDMA_SQ_BASKBLK_CNT / 4U - MegaMoeTransport::kLegacyDispatchWindowRows - 1U)
+                        : noticeCapacity;
+#else
+                constexpr uint32_t kSparseSqRowBudget = noticeCapacity;
+#endif
+                const uint32_t sparseRowBudget = fold ? noticeCapacity : kSparseSqRowBudget;
                 if (sparseCombine &&
-                    (sparseInFlightRows + (L1_TILE_M_256 / 4U) > noticeCapacity ||
+                    (sparseInFlightRows + (L1_TILE_M_256 / 4U) > sparseRowBudget ||
                      (fold && noticeCount + (L1_TILE_M_256 / 4U) > noticeCapacity))) {
                     flushUrmaCombine(sentWaves);
                 }
