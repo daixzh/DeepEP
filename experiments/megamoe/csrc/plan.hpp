@@ -86,7 +86,10 @@ class BF16SessionContext {
 public:
     BF16SessionContext(const torch::Tensor& like, uintptr_t address, int64_t bytes, int rank, int world);
     uintptr_t data_ptr() const;
-    void release() { table_ = torch::Tensor(); }
+    void release()
+    {
+        table_ = torch::Tensor();
+    }
 
 private:
     friend class BF16Plan;
@@ -105,7 +108,10 @@ public:
              int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0,
              c10::optional<std::shared_ptr<BF16SessionContext>> context = c10::nullopt);
     ~BF16Plan();
-    std::shared_ptr<BF16SessionContext> session_context() const { return context_; }
+    std::shared_ptr<BF16SessionContext> session_context() const
+    {
+        return context_;
+    }
 
     void UseKimiSiTU()
     {
@@ -125,7 +131,8 @@ public:
                           torch::Tensor weight1, torch::Tensor weight2, int64_t max_recv_tokens, double swiglu_limit,
                           const std::string& save_gmm1_output, bool capture_timer, bool save_dispatched_x = true,
                           c10::optional<torch::Tensor> replica_descriptor = c10::nullopt,
-                          const std::vector<torch::Tensor>& shared = {}, const std::vector<torch::Tensor>& home_weights = {},
+                          const std::vector<torch::Tensor>& shared = {},
+                          const std::vector<torch::Tensor>& home_weights = {},
                           c10::optional<torch::Tensor> planner_status = c10::nullopt,
                           bool compact_replica_weights = false, BalancePlan* rank_planner = nullptr,
                           const std::vector<torch::Tensor>& planner_inputs = {}, uint64_t planner_signature = 0,
@@ -135,11 +142,11 @@ public:
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
                             torch::Tensor dispatch_output, int64_t max_recv_tokens, double swiglu_limit,
                             const std::string& save_gmm1_output, bool capture_timer,
-                            c10::optional<torch::Tensor> physical_map = c10::nullopt,
-                            int64_t balance_offset = 0, int64_t home_experts = 0,
-                            const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
-                            bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
-                            bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
+                            c10::optional<torch::Tensor> physical_map = c10::nullopt, int64_t balance_offset = 0,
+                            int64_t home_experts = 0, const std::vector<torch::Tensor>& shared = {},
+                            bool recompute_shared = false, bool source_replay = false,
+                            const std::vector<torch::Tensor>& home_weights = {}, bool compact_replica_weights = false,
+                            bool restore_replicas_in_kernel = false,
                             c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
                             c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt);
 

@@ -13,8 +13,8 @@ struct SharedBF16Launch {
     MegaMoeImpl::SharedBF16Args args{};
     std::vector<torch::Tensor> scratch;
 
-    SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     bool backward, bool recompute = false, uint32_t blocks = 0, bool clearInKernel = false)
+    SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit, bool backward,
+                     bool recompute = false, uint32_t blocks = 0, bool clearInKernel = false)
     {
         if (tensors.empty()) return;
         scratch.reserve(backward ? 4 : 3);
@@ -48,8 +48,8 @@ struct SharedBF16Launch {
         } else {
             args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");
-            const int64_t lines = (2 + MegaMoeImpl::SharedActivationChunks(m)) * blocks +
-                                  MegaMoeImpl::SharedDownRowGroups(m);
+            const int64_t lines =
+                (2 + MegaMoeImpl::SharedActivationChunks(m)) * blocks + MegaMoeImpl::SharedDownRowGroups(m);
             const auto options = like.options().dtype(torch::kInt32);
             const int64_t shape[] = {lines, MegaMoeImpl::INT_CACHELINE};
             scratch.emplace_back(clearInKernel ? torch::empty(shape, options) : torch::zeros(shape, options));

@@ -12,8 +12,9 @@ from ._rank_plan import RANK_PLANNERS
 
 
 @torch.no_grad()
-def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None,
-                      hy4_replay=False):
+def prepare_execution(
+    owner, has_replicas, physical_map, w1, w2, *, direct_home=False, peer_home_weights=None, hy4_replay=False
+):
     if hy4_replay:
         # The online planner fills physical_map after allocation. Restore only
         # the mapped slots on the caller stream once the plan is admitted.
@@ -38,7 +39,11 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
             descriptor = owner._balance.make_forward_descriptor(
                 physical_map, ready, stream_weights=False, peer_home_weights=peer_home_weights
             )
-        elif direct_home and owner.fuse_shared_and_redispatch and not getattr(owner._buffer, "_replica_weight_udma", False):
+        elif (
+            direct_home
+            and owner.fuse_shared_and_redispatch
+            and not getattr(owner._buffer, "_replica_weight_udma", False)
+        ):
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready, stream_weights=True)
         else:
             descriptor = owner._balance.make_forward_descriptor(physical_map, ready)
@@ -53,8 +58,13 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         error = None
         try:
             execution = prepare_execution(
-                owner, call.has_replicas, physical_map, w1, w2,
-                direct_home=call.direct_home, peer_home_weights=call.peer_home_weights,
+                owner,
+                call.has_replicas,
+                physical_map,
+                w1,
+                w2,
+                direct_home=call.direct_home,
+                peer_home_weights=call.peer_home_weights,
             )
         except Exception as failure:
             error = str(failure)
@@ -64,7 +74,11 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     if call.hy4_replay:
         if call.has_replicas:
             owner._balance.restore_replica_weights(w1, w2, physical_map, execution_w1, execution_w2)
-    elif call.has_replicas and call.peer_home_weights is None and (pulls_weights or not (call.direct_home and shared_weights)):
+    elif (
+        call.has_replicas
+        and call.peer_home_weights is None
+        and (pulls_weights or not (call.direct_home and shared_weights))
+    ):
         if call.execution is None and not pulls_weights:
             owner._balance.publish_weights(w1, w2)
         else:
@@ -79,7 +93,11 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     options = {}
     if call.direct_home:
         options["home_weights"] = [w1, w2]
-        if owner.physical_slots > owner.home_experts and execution_w1 is not w1 and execution_w1.shape[0] == owner.replica_slots:
+        if (
+            owner.physical_slots > owner.home_experts
+            and execution_w1 is not w1
+            and execution_w1.shape[0] == owner.replica_slots
+        ):
             options["compact_replica_weights"] = True
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
@@ -88,15 +106,30 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     )
     if call.rank_launch is not None:
         logical, mapping, work, signature, proportional, prefix = call.rank_launch
-        options.update(rank_planner=owner._native_rank_plan, planner_inputs=(logical, mapping, work),
-                       planner_signature=signature, rank_proportional=proportional, rank_prefix=prefix)
+        options.update(
+            rank_planner=owner._native_rank_plan,
+            planner_inputs=(logical, mapping, work),
+            planner_signature=signature,
+            rank_proportional=proportional,
+            rank_prefix=prefix,
+        )
         if async_fast:
             options["async_planner"] = True
     result = native.forward(
-        out, x, physical_ids, p, execution_w1, execution_w2,
-        call.max_recv, call.limit, call.save_type, False,
-        b.save_dispatched_x and not call.hy4_replay and not (shared and getattr(owner, "redispatch_x", True)), descriptor,
-        shared, **options,
+        out,
+        x,
+        physical_ids,
+        p,
+        execution_w1,
+        execution_w2,
+        call.max_recv,
+        call.limit,
+        call.save_type,
+        False,
+        b.save_dispatched_x and not call.hy4_replay and not (shared and getattr(owner, "redispatch_x", True)),
+        descriptor,
+        shared,
+        **options,
     )
     if call.online_plan is not None:
         if async_fast:
@@ -124,8 +157,12 @@ def _recover_weights(ctx):
     call, owner = ctx.call, ctx.owner
     result = call.provider()
     if call.weight_version is not None:
-        if (not isinstance(result, (tuple, list)) or len(result) != 3 or
-                type(result[2]) is not int or result[2] != call.weight_version):
+        if (
+            not isinstance(result, (tuple, list))
+            or len(result) != 3
+            or type(result[2]) is not int
+            or result[2] != call.weight_version
+        ):
             raise ValueError("backward_weights_provider returned a stale weight version")
         result = result[:2]
     if not isinstance(result, (tuple, list)) or len(result) != 2:
@@ -140,14 +177,20 @@ def _recover_weights(ctx):
         raise ValueError("provider returned unexpected shared weights")
     weights = (*routed, *(shared or ()))
     for t, shape in zip(weights, ctx.weight_shapes):
-        if (not isinstance(t, torch.Tensor) or t.device != owner._buffer._device or
-                t.dtype != torch.bfloat16 or t.shape != shape or not t.is_contiguous()):
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.device != owner._buffer._device
+            or t.dtype != torch.bfloat16
+            or t.shape != shape
+            or not t.is_contiguous()
+        ):
             raise ValueError("provider must restore contiguous BF16 weights in the forward layout")
     if call.peer_home_weights is not None:
         if owner._resolve_peer_home_weights(*routed) is not call.peer_home_weights:
             raise ValueError("provider must refill the original symmetric slot")
     if call.weight_grad_out:
         from .balancing import _check_destinations
+
         _check_destinations(call.weight_grad_out, weights)
     return weights
 
@@ -181,8 +224,14 @@ class BalancedBF16Function(torch.autograd.Function):
         # Reusable replica weight buffers are NOT retained across invocations;
         # backward restores active replicas into owner._shared_exec_weights.
         ctx.save_for_backward(
-            p, w1, w2, result.counts,
-            result.saved_state, dispatch, physical_map, physical_ids if ctx.rebuild is not None else None,
+            p,
+            w1,
+            w2,
+            result.counts,
+            result.saved_state,
+            dispatch,
+            physical_map,
+            physical_ids if ctx.rebuild is not None else None,
             *shared[:4],
         )
         ctx.extended = len(shared_weights) > 2
@@ -223,7 +272,11 @@ class BalancedBF16Function(torch.autograd.Function):
                         shared[1:3] = recovered[2:]
                 if shared and call.recompute_shared:
                     shared[3] = shared[0].new_empty((2, p.shape[0], call.shared_width))
-                if dy.dtype != torch.bfloat16 or dy.device != b._device or tuple(dy.shape) != (p.shape[0], owner.hidden):
+                if (
+                    dy.dtype != torch.bfloat16
+                    or dy.device != b._device
+                    or tuple(dy.shape) != (p.shape[0], owner.hidden)
+                ):
                     raise ValueError("balanced backward requires BF16 dY matching the forward output")
                 caller = b._runtime.use_bf16_caller_stream()
                 contiguous_dy = dy.contiguous()
@@ -232,8 +285,11 @@ class BalancedBF16Function(torch.autograd.Function):
             # Catch stale parameters and different microbatch backward order on
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_control
-            signature = None if error else (
-                ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay, call.weight_version
+
+            signature = (
+                None
+                if error
+                else (ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay, call.weight_version)
             )
             if owner.planner in RANK_PLANNERS:
                 if getattr(owner, "async_dispatch", False) and call.provider is None:
@@ -260,15 +316,15 @@ class BalancedBF16Function(torch.autograd.Function):
             if owner.physical_slots > owner.home_experts:
                 if in_kernel_restore:
                     if not compact:
-                        execution_w1[:owner.home_experts].copy_(_w1)
-                        execution_w2[:owner.home_experts].copy_(_w2)
+                        execution_w1[: owner.home_experts].copy_(_w1)
+                        execution_w2[: owner.home_experts].copy_(_w2)
                     if call.peer_home_weights is None:
                         owner._balance.publish_weights(_w1, _w2, physical_map)
                 elif has_replicas:
                     owner._balance.restore_replica_weights(_w1, _w2, physical_map, execution_w1, execution_w2)
                 elif not compact:
-                    execution_w1[:owner.home_experts].copy_(_w1)
-                    execution_w2[:owner.home_experts].copy_(_w2)
+                    execution_w1[: owner.home_experts].copy_(_w1)
+                    execution_w2[: owner.home_experts].copy_(_w2)
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
             destinations = getattr(call, "weight_grad_out", None) or ()
             routed_destinations = destinations[:2]
@@ -277,8 +333,8 @@ class BalancedBF16Function(torch.autograd.Function):
             options = {"source_replay": True} if call.hy4_replay else {}
             if shared:
                 source_x, sw1, sw2, _ = shared
-                shared_grads = shared_destinations if shared_destinations else (
-                    torch.empty_like(sw1), torch.empty_like(sw2)
+                shared_grads = (
+                    shared_destinations if shared_destinations else (torch.empty_like(sw1), torch.empty_like(sw2))
                 )
                 use_replay = bool(getattr(owner, "redispatch_x", True))
                 if use_replay and not ctx.separate:
@@ -299,11 +355,23 @@ class BalancedBF16Function(torch.autograd.Function):
             if routed_destinations:
                 options["weight_grad_out"] = list(routed_destinations)
             result = ctx.native.backward(
-                contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
-                call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
+                contiguous_dy,
+                p,
+                execution_w1,
+                execution_w2,
+                counts,
+                saved,
+                dispatch,
+                call.max_recv,
+                call.limit,
+                call.save_type,
+                False,
+                *tile_args,
+                **options,
             )
             if ctx.restore is not None:
                 from ._shared_training import restore_grads
+
                 restore_grads(ctx.restore, shared_grads)
             if destinations:
                 torch.autograd.graph.increment_version(destinations)
@@ -316,7 +384,7 @@ class BalancedBF16Function(torch.autograd.Function):
             elif has_replicas:
                 dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
-                dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]
+                dw1, dw2 = result.dw1[: owner.home_experts], result.dw2[: owner.home_experts]
             if shared_destinations:
                 shared_grads = (None, None)
             for tensor in (physical_map, execution_w1, execution_w2, *destinations, *(recovered or ())):

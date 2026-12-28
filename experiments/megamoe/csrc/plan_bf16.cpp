@@ -157,8 +157,8 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 #ifdef DEEPEP_MEGAMOE_UDMA
     const char* relay = std::getenv("HY4_P0_RELAY");
     const bool reserveRelay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
-                              world_size == 64 && expert_per_rank == 16 && m >= 8192 &&
-                              k == 1536 && f == 1536 && topk == 16;
+                              world_size == 64 && expert_per_rank == 16 && m >= 8192 && k == 1536 && f == 1536 &&
+                              topk == 16;
 #else
     constexpr bool reserveRelay = false;
 #endif
@@ -170,8 +170,8 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
         const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
         peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
         if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
-            tiling.dispatchRanksPerNode == ranksPerNode &&
-            tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
+            tiling.dispatchRanksPerNode == ranksPerNode && tiling.udmaStages == 31 && tiling.udmaQps > 0 &&
+            tiling.savedGateUpMode == kSaveNone) {
             TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
             tiling.hy4RelayBase = base;
         }

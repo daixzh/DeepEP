@@ -64,13 +64,31 @@ def owner(monkeypatch):
                 shared[3].fill_(x[0, 0])
             out.copy_(x)
             return SimpleNamespace(
-                y=out, counts=torch.ones(w1.shape[0], dtype=torch.int32),
+                y=out,
+                counts=torch.ones(w1.shape[0], dtype=torch.int32),
                 saved_state=torch.tensor([index], dtype=torch.int64),
                 dispatch_output=torch.zeros(1, dtype=torch.uint8) if save_x else None,
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer,
-                     *tile_args, shared=(), source_replay=False, weight_grad_out=None, recompute_shared=False):
+        def backward(
+            self,
+            dy,
+            p,
+            w1,
+            w2,
+            counts,
+            saved,
+            dispatch,
+            cap,
+            limit,
+            mode,
+            timer,
+            *tile_args,
+            shared=(),
+            source_replay=False,
+            weight_grad_out=None,
+            recompute_shared=False,
+        ):
             if shared:
                 if recompute_shared:
                     assert shared[3].shape == (2, dy.shape[0], 64)
@@ -199,7 +217,9 @@ def test_owner_only_gradients_and_logical_inputs_survive(owner, mode, dtype):
     assert torch.equal(w1.grad, torch.full_like(w1, 13))
     assert torch.equal(w2.grad, torch.full_like(w2, 24))
     assert torch.equal(logical_ids, b.topk_idx) and b.last_plan is not None
-    assert events.index("publish") > next(i for i, e in enumerate(events) if e[:2] == ("check", "balanced execution buffers"))
+    assert events.index("publish") > next(
+        i for i, e in enumerate(events) if e[:2] == ("check", "balanced execution buffers")
+    )
 
 
 @pytest.mark.parametrize("which", range(4))
@@ -292,7 +312,9 @@ def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitt
     stream = object()
     b._planner_stream = stream
     monkeypatch.setattr(
-        torch, "npu", SimpleNamespace(stream=lambda current: nullcontext() if current is stream else None),
+        torch,
+        "npu",
+        SimpleNamespace(stream=lambda current: nullcontext() if current is stream else None),
         raising=False,
     )
 
@@ -329,12 +351,16 @@ def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitt
         return result
 
     call = balance._BalancedCall(
-        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
-        direct_home=True, rank_launch=rank_launch,
+        b.max_recv_tokens,
+        0,
+        "bf16",
+        True,
+        (w1, w2, None, None),
+        direct_home=True,
+        rank_launch=rank_launch,
         online_plan=SimpleNamespace(status_words=status, check_status=check_status, accept_status=accept_status),
     )
-    args = (b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p,
-            w1, w2, torch.empty_like(x), (sw1, sw2))
+    args = (b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), (sw1, sw2))
     previous = torch.tensor([3])
     b.last_counts = previous
     if admitted:
@@ -400,6 +426,7 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
     with pytest.raises(ValueError, match="requires need_grad=True"):
         balance.BalancedBF16Buffer(group, 4, 3, 2, 256, 256, replica_slots=1, max_recv_tokens=12, need_grad=False)
 
+
 @pytest.mark.parametrize(
     ("options", "replica_slots", "reserve"),
     [({}, 1, False), ({"replica_weight_udma": True}, 1, True), ({"replica_weight_udma": True}, 0, False)],
@@ -437,9 +464,18 @@ def test_zero_copy_requires_tile_return_and_in_kernel_restore(monkeypatch, gradi
     group = StoreGroup(None, 0, 8, prefix="test")
     with pytest.raises(ValueError, match="SymmetricWeightArena"):
         balance.BalancedBF16Buffer(
-            group, 64, 3, 2, 256, 256, replica_slots=8, max_recv_tokens=12,
-            zero_copy_home_weights=True, external_vmm_buffers=(object(),),
-            gradient_return=gradient_return, in_kernel_backward_restore=restore,
+            group,
+            64,
+            3,
+            2,
+            256,
+            256,
+            replica_slots=8,
+            max_recv_tokens=12,
+            zero_copy_home_weights=True,
+            external_vmm_buffers=(object(),),
+            gradient_return=gradient_return,
+            in_kernel_backward_restore=restore,
         )
 
 
@@ -488,16 +524,26 @@ def test_ep128_proportional_sizing_and_limits(monkeypatch):
         assert home == replicas and home in (7, 8)
         raise NativeSizingReached
 
-    native = SimpleNamespace(balance_protocol=4, max_balance_ep_ranks=64, rank_window_size=lambda w, h: 0,
-                             bf16_balance_buffer_size=size)
+    native = SimpleNamespace(
+        balance_protocol=4, max_balance_ep_ranks=64, rank_window_size=lambda w, h: 0, bf16_balance_buffer_size=size
+    )
     monkeypatch.setattr(balance, "collective_check", check)
     monkeypatch.setattr(api, "_extension", lambda: native)
 
     def create(home, *, world=128, slots=None, planner="moonep_rank_proportional"):
         group = StoreGroup(None, world - 1, world, prefix="test", bf16=True)
-        balance.BalancedBF16Buffer(group, home * world, 8192, 16, 3584, 3072,
-                                   replica_slots=home if slots is None else slots,
-                                   max_recv_tokens=131328, planner=planner, ranks_per_node=8)
+        balance.BalancedBF16Buffer(
+            group,
+            home * world,
+            8192,
+            16,
+            3584,
+            3072,
+            replica_slots=home if slots is None else slots,
+            max_recv_tokens=131328,
+            planner=planner,
+            ranks_per_node=8,
+        )
 
     with pytest.raises(ValueError, match="EP128 needs the large-EP MegaMoE wheel"):
         create(7)
@@ -524,9 +570,11 @@ def test_rebuild_uses_microbatch_physical_ids(owner):
         x, _, w1, w2 = inputs(b, value=i + 1)
         if i:
             b.topk_idx = (b.topk_idx + 1) % b.num_experts
+
         def rebuild(ids, batch=i):
             seen.append((batch, ids.clone()))
             return torch.zeros(1, dtype=torch.uint8)
+
         b.dispatch_rebuilder = rebuild
         y = call(b, w1, w2)
         physical = balance.remap_routes_device(b.topk_idx, b.last_plan, b.rank)
@@ -568,7 +616,14 @@ def test_fast_classmethod_sets_performance_first_defaults(monkeypatch, world, ex
     monkeypatch.setattr(balance.BalancedBF16Buffer, "__init__", fake_init)
     group = StoreGroup(None, 0, world, prefix="test")
     balance.BalancedBF16Buffer.fast(
-        group, world * 4, 1024, 4, 256, 256, max_recv_tokens=8192, symmetric_weight_layers=3,
+        group,
+        world * 4,
+        1024,
+        4,
+        256,
+        256,
+        max_recv_tokens=8192,
+        symmetric_weight_layers=3,
     )
     kw = captured["kwargs"]
     assert kw["planner"] == expected_planner
@@ -600,8 +655,15 @@ def test_fast_bf16_mega_moe_and_weight_grad_out_semantics(owner, tuple_len):
     grad_out = (dw1_buf, dw2_buf) if tuple_len == 2 else (dw1_buf, dw2_buf, sdw1_buf, sdw2_buf)
     v0 = dw1_buf._version
     y = balance.fast_bf16_mega_moe(
-        x, b.topk_idx, p, w1, w2, b,
-        shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=grad_out,
+        x,
+        b.topk_idx,
+        p,
+        w1,
+        w2,
+        b,
+        shared_l1_weights=sw1,
+        shared_l2_weights=sw2,
+        weight_grad_out=grad_out,
     )
     y.backward(torch.ones_like(y))
     assert ("weight_grad_out", 2) in events
@@ -627,7 +689,12 @@ def test_weight_grad_out_validation_rejects_bad_length_and_shape(owner):
         balance.fast_bf16_mega_moe(x, b.topk_idx, p, w1, w2, b, weight_grad_out=(torch.empty_like(w1),))
     with pytest.raises(ValueError, match="must be contiguous BF16"):
         balance.fast_bf16_mega_moe(
-            x, b.topk_idx, p, w1, w2, b,
+            x,
+            b.topk_idx,
+            p,
+            w1,
+            w2,
+            b,
             weight_grad_out=(torch.empty_like(w1, dtype=torch.float32), torch.empty_like(w2)),
         )
 
@@ -652,8 +719,14 @@ def test_async_dispatch_skips_planner_readback(owner):
         return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
 
     c = balance._BalancedCall(
-        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
-        direct_home=True, rank_launch=rank_launch, online_plan=online_plan,
+        b.max_recv_tokens,
+        0,
+        "bf16",
+        True,
+        (w1, w2, None, None),
+        direct_home=True,
+        rank_launch=rank_launch,
+        online_plan=online_plan,
     )
     autograd.forward_call(
         b, SimpleNamespace(forward=launch), c, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), (sw1, sw2)
@@ -669,7 +742,9 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     x, p, w1, w2 = inputs(b)
     status = torch.tensor([1, 0], dtype=torch.int32)
     plan = SimpleNamespace(
-        status_words=status, is_identity=True, check_status=lambda: events.append("readback"),
+        status_words=status,
+        is_identity=True,
+        check_status=lambda: events.append("readback"),
     )
 
     def launch(*args, **kwargs):
@@ -679,8 +754,14 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
         return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
 
     call = balance._BalancedCall(
-        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None), direct_home=True,
-        online_plan=plan, peer_home_weights=object(),
+        b.max_recv_tokens,
+        0,
+        "bf16",
+        True,
+        (w1, w2, None, None),
+        direct_home=True,
+        online_plan=plan,
+        peer_home_weights=object(),
     )
     autograd.forward_call(
         b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), ()
@@ -689,9 +770,15 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     assert plan.is_identity is not asynchronous
 
 
-@pytest.mark.parametrize(("tokens", "ep", "home", "expected"), [
-    (4096, 32, 8, 37888), (8192, 32, 8, 75520), (8192, 64, 8, 75520), (1, 8, 1, 16),
-])
+@pytest.mark.parametrize(
+    ("tokens", "ep", "home", "expected"),
+    [
+        (4096, 32, 8, 37888),
+        (8192, 32, 8, 75520),
+        (8192, 64, 8, 75520),
+        (1, 8, 1, 16),
+    ],
+)
 def test_balanced_capacity(tokens, ep, home, expected):
     assert balance._receive_capacity(tokens, 8, ep, home, home, "moonep_rank_proportional") == expected
     assert balance._receive_capacity(tokens, 8, ep, home, 0, "tile") == tokens * ep * min(8, home)
@@ -715,17 +802,27 @@ def test_slot_reverse_backward(owner, recompute, replay, megatron):
         with torch.no_grad():
             for t in slot:
                 t.fill_(version)
+
         def provider(v=version):
             assert not b._buffer._lock.locked()
             versions.append(v)
             for t in slot:
                 t.fill_(v)
             return slot[:2], slot[2:], v
+
         grads = tuple(torch.empty_like(w) for w in slot)
         y = balance.fast_bf16_mega_moe(
-            x, b.topk_idx, p, *slot[:2], b, weight_layout="megatron" if megatron else "canonical",
-            shared_l1_weights=slot[2], shared_l2_weights=slot[3], backward_weights_provider=provider,
-            weight_version=version, weight_grad_out=grads,
+            x,
+            b.topk_idx,
+            p,
+            *slot[:2],
+            b,
+            weight_layout="megatron" if megatron else "canonical",
+            shared_l1_weights=slot[2],
+            shared_l2_weights=slot[3],
+            backward_weights_provider=provider,
+            weight_version=version,
+            weight_grad_out=grads,
         )
         assert all(t is None or t.data_ptr() not in {w.data_ptr() for w in slot} for t in y.grad_fn.saved_tensors)
         if recompute:
@@ -768,10 +865,13 @@ def test_grad_outputs_reject_overlapping_views(owner):
     assert "publish" not in events
 
 
-@pytest.mark.parametrize(("home", "hidden", "ffn", "save", "cap"), [
-    (8, 1536, 1536, "none", 151552),
-    (7, 3584, 3072, "bf16", None),
-])
+@pytest.mark.parametrize(
+    ("home", "hidden", "ffn", "save", "cap"),
+    [
+        (8, 1536, 1536, "none", 151552),
+        (7, 3584, 3072, "bf16", None),
+    ],
+)
 def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
     # Exercise the real host checks and stop before allocating the 64-rank workspace.
     class ReachedBuffer(Exception):
@@ -788,8 +888,10 @@ def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
         raise ReachedBuffer
 
     native = SimpleNamespace(
-        balance_protocol=4, max_balance_ep_ranks=64,
-        rank_window_size=lambda world, home: 0, bf16_balance_buffer_size=lambda *a: 0,
+        balance_protocol=4,
+        max_balance_ep_ranks=64,
+        rank_window_size=lambda world, home: 0,
+        bf16_balance_buffer_size=lambda *a: 0,
     )
     monkeypatch.setattr(balance, "collective_check", check)
     monkeypatch.setattr(api, "_extension", lambda: native)
@@ -797,9 +899,19 @@ def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
     monkeypatch.setenv("HY4_P0_RELAY", "x" if home == 8 else "off")
     with pytest.raises(ReachedBuffer):
         balance.BalancedBF16Buffer(
-            StoreGroup(None, 0, 64, prefix="test"), 64 * home, 8192, 16, hidden, ffn,
-            planner="moonep_rank_proportional", gmm1_save_type=save, udma_stages=31,
-            max_recv_tokens=cap, ranks_per_node=8, replica_slots=home, gradient_return="tile",
+            StoreGroup(None, 0, 64, prefix="test"),
+            64 * home,
+            8192,
+            16,
+            hidden,
+            ffn,
+            planner="moonep_rank_proportional",
+            gmm1_save_type=save,
+            udma_stages=31,
+            max_recv_tokens=cap,
+            ranks_per_node=8,
+            replica_slots=home,
+            gradient_return="tile",
         )
 
 

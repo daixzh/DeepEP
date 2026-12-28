@@ -57,20 +57,22 @@ __mix__(1, 2) __global__ __aicore__
     // W2 prefetch to Process()'s dynamic W2PanelStepper instead of blocking all 32 AICs
     // behind a synchronous 64-AIV RestoreReplicasDuringShared() inside MegaMoeSharedBF16::Backward.
     const bool deferReplayW2ToStepper =
-        publishDyDuringShared && hasInKernelRestore && useGmDataGrad && !isSaveNone &&
-        tilingData.expertPerRank <= 64U;
+        publishDyDuringShared && hasInKernelRestore && useGmDataGrad && !isSaveNone && tilingData.expertPerRank <= 64U;
     const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads && !deferReplayW2ToStepper;
     const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
     if (deferredSharedGrads) {
         MegaMoeSharedBF16::BackwardPipelinedEntry(tilingData.shared, op.SharedSyncAddr(), &timer);
     } else if (decoupledBeforeProcess) {
-        MegaMoeSharedBF16::BackwardDecoupled(
-            tilingData.shared, op.SharedSyncAddr(), &timer,
-            [&]() __aicore__ { op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone); });
+        MegaMoeSharedBF16::BackwardDecoupled(tilingData.shared, op.SharedSyncAddr(), &timer, [&]() __aicore__ {
+            op.RunAiv0CommDuringShared(hasInKernelRestore, isSaveNone);
+        });
         op.AdvanceAiv1SyncCounter(2);
     } else if (hasShared) {
-        MegaMoeSharedBF16::Backward(tilingData.shared, &timer,
-            [&]() __aicore__ { if (publishDyDuringShared) op.PublishReplay(); },
+        MegaMoeSharedBF16::Backward(
+            tilingData.shared, &timer,
+            [&]() __aicore__ {
+                if (publishDyDuringShared) op.PublishReplay();
+            },
             [&]() __aicore__ {
                 if (publishDyDuringShared) {
                     op.FetchReplayAndPublishDy();
@@ -80,8 +82,8 @@ __mix__(1, 2) __global__ __aicore__
                     }
                 }
             },
-            publishDyDuringShared && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveBf16
-                ? op.SharedSyncAddr() : nullptr);
+            publishDyDuringShared && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveBf16 ? op.SharedSyncAddr()
+                                                                                              : nullptr);
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
@@ -91,8 +93,8 @@ __mix__(1, 2) __global__ __aicore__
         // replace the whole-replay fence before GMM1 recomputation.
         if (!op.Hy4Pipe()) MegaMoeSharedBF16::Fence();
     }
-    op.Process(op.Hy4Pipe() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess,
-               w2PreRestored, w1PreRestored, deferredSharedGrads);
+    op.Process(op.Hy4Pipe() || publishDyDuringShared || decoupledBeforeProcess, decoupledBeforeProcess, w2PreRestored,
+               w1PreRestored, deferredSharedGrads);
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
@@ -111,12 +113,14 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ke
     if (tiling.topkWeightType == 1U) {
         mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
-            training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset, home_experts, tiling);
+            training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset,
+            home_experts, tiling);
 #ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_backward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
-            training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset, home_experts, tiling);
+            training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset,
+            home_experts, tiling);
 #endif
     }
 }
@@ -134,12 +138,14 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ti
     if (tiling.topkWeightType == 1U) {
         mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
-            training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset, home_experts, tiling);
+            training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset,
+            home_experts, tiling);
 #ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_backward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
-            training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset, home_experts, tiling);
+            training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset,
+            home_experts, tiling);
 #endif
     }
 }

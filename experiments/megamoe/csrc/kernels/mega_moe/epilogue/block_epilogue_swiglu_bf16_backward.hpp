@@ -61,7 +61,8 @@ public:
     {
         reductionRows_ = rows;
         // P1 is entered once. Avoid the occupancy search for every 128-row tile.
-        if (hy4Replay && !params_.kimiSiTU && outputF_ == 1536 && params_.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
+        if (hy4Replay && !params_.kimiSiTU && outputF_ == 1536 &&
+            params_.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
             hy4Plan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, 1536U, 2U * AscendC::GetBlockNum());
             hy4Rows_ = true;
         }
@@ -163,8 +164,9 @@ public:
         AscendC::GlobalTensor<bfloat16_t> dhp;
         dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHpBase));
         // Keep the tensor reduction plan tied to all AIV lanes; work ownership is independent.
-        const auto plan = hy4Rows_ ? hy4Plan_ :
-            MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
+        const auto plan =
+            hy4Rows_ ? hy4Plan_
+                     : MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
         const uint32_t width = plan.width;
         const uint16_t parts = f / width;
         uint16_t mainParts = 1, folds = 0;
@@ -227,8 +229,9 @@ public:
                 auto scratch = product.template ReinterpretCast<uint8_t>();
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(result, product, scratch, shape, false);
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
-                AscendC::DataCopyPad(dpPartialsGm_[rowBase_ + row], result,
-                                     AscendC::DataCopyExtParams{1U, take * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
+                AscendC::DataCopyPad(
+                    dpPartialsGm_[rowBase_ + row], result,
+                    AscendC::DataCopyExtParams{1U, take * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
             } else {
                 for (uint32_t offset = 0; offset < take; ++offset) {
                     auto rowProduct = product[offset * f];

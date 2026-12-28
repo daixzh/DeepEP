@@ -99,10 +99,7 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
         return 0
     if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
         return 4
-    raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default) or dense; "
-        f"got {raw!r}"
-    )
+    raise ValueError(f"DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default) or dense; got {raw!r}")
 
 
 def _encode_udma_stages_with_sparse(udma_stages: int, sparse_lanes: int) -> int:
@@ -204,9 +201,23 @@ def _check_fp4_weight_format(weight, name):
         )
 
 
-def _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                      num_shared_experts, mma_type, activation, size, ranks_per_node, timeout, *,
-                      max_tokens, check_world=True):
+def _check_dimensions(
+    integer,
+    num_experts,
+    num_max_tokens_per_rank,
+    num_topk,
+    hidden,
+    intermediate_hidden,
+    num_shared_experts,
+    mma_type,
+    activation,
+    size,
+    ranks_per_node,
+    timeout,
+    *,
+    max_tokens,
+    check_world=True,
+):
     bf16 = mma_type == "bf16xbf16"
     integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
     integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, max_tokens)
@@ -226,11 +237,7 @@ def _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, h
 
 
 def _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type):
-    if (
-        type(need_grad) is not bool
-        or type(debug_collectives) is not bool
-        or type(save_dispatched_x) is not bool
-    ):
+    if type(need_grad) is not bool or type(debug_collectives) is not bool or type(save_dispatched_x) is not bool:
         raise TypeError("need_grad, debug_collectives and save_dispatched_x must be bool")
     if gmm1_save_type not in {"bf16", "none", "mxfp8"}:
         raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
@@ -299,8 +306,21 @@ class SymmBuffer:
         error = None
         udma_qps = token_qps = udma_sparse_lanes = 0
         try:
-            _check_dimensions(integer, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                              num_shared_experts, mma_type, activation, size, ranks_per_node, timeout, max_tokens=65536)
+            _check_dimensions(
+                integer,
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts,
+                mma_type,
+                activation,
+                size,
+                ranks_per_node,
+                timeout,
+                max_tokens=65536,
+            )
             if type(redispatch_x) is not bool:
                 raise TypeError("redispatch_x must be bool")
             if redispatch_x and not (bf16 and need_grad):
@@ -387,8 +407,17 @@ class SymmBuffer:
         if bf16:
             if need_grad:
                 _check_build_mode(True, False)
-            capacity = _bf16_buffer_size(ext, num_max_tokens_per_rank, hidden, intermediate_hidden, num_topk,
-                                         size, num_experts // size, max_recv_tokens, need_grad)
+            capacity = _bf16_buffer_size(
+                ext,
+                num_max_tokens_per_rank,
+                hidden,
+                intermediate_hidden,
+                num_topk,
+                size,
+                num_experts // size,
+                max_recv_tokens,
+                need_grad,
+            )
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -428,7 +457,9 @@ class SymmBuffer:
         try:
             self.allocate_inputs()
             if symmetric_weight_layers:
-                physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+                physical_device = _physical_device_id(
+                    self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+                )
                 self._symmetric_weight_arena = require_native("MegaMoE")._SymmetricWeightArena(
                     symmetric_weight_layers * layer_bytes, physical_device
                 )
@@ -494,7 +525,11 @@ class SymmBuffer:
     def _bf16_symmetric_slot_views(self, slot: int, home: int, ffn: int, hidden: int):
         import torch
 
-        if self._symmetric_weight_arena is None or type(slot) is not int or not 0 <= slot < self._symmetric_weight_layers:
+        if (
+            self._symmetric_weight_arena is None
+            or type(slot) is not int
+            or not 0 <= slot < self._symmetric_weight_layers
+        ):
             raise ValueError("Select a registered symmetric weight layer slot")
         arena = self._symmetric_weight_arena
         keepalive = arena.keepalive()
@@ -505,7 +540,9 @@ class SymmBuffer:
         if w1_bytes + w2_bytes > self._symmetric_weight_layer_bytes:
             raise ValueError("BF16 weights exceed the registered symmetric layer slot")
         w1 = view(self.x, arena.local_address(base, w1_bytes), (home, 2 * ffn, hidden), torch.bfloat16, keepalive)
-        w2 = view(self.x, arena.local_address(base + w1_bytes, w2_bytes), (home, hidden, ffn), torch.bfloat16, keepalive)
+        w2 = view(
+            self.x, arena.local_address(base + w1_bytes, w2_bytes), (home, hidden, ffn), torch.bfloat16, keepalive
+        )
         return w1, w2
 
     def allocate_inputs(self):
@@ -755,8 +792,9 @@ def transform_weights_for_mega_moe(
     fp8 = all(w.ndim == 3 and w.dtype == torch.float8_e4m3fn for w in (w1, w2))
     # W1 can be square (200B). Use W2 to identify the alternate K axis.
     # Independently prepared projections still use their original K-last layout.
-    row_major = (not shared and fp8 and w1.shape[2] % 2 == 0
-                 and tuple(w2.shape) == (w1.shape[0], w1.shape[2] // 2, w1.shape[1]))
+    row_major = (
+        not shared and fp8 and w1.shape[2] % 2 == 0 and tuple(w2.shape) == (w1.shape[0], w1.shape[2] // 2, w1.shape[1])
+    )
     if layout == "tiled" and (shared or not fp8 or any(w.shape[1] % 256 for w in (w1, w2))):
         raise ValueError("Tiled layout requires routed FP8 weights with N divisible by 256")
     if not fp8 and (layout != "auto" or not keep_planar or legacy_batch_size != 256):
@@ -853,18 +891,40 @@ def mega_moe(
             raise ValueError("Use BF16 timer capture and BF16 weight gradients")
         y = torch.empty_like(x) if out is None else out
         counts = run(
-            y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
-            None, "swiglu", activation_clamp, True, weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out, inputs=(x, topk_idx, topk_weights),
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights,
+            shared_l2_weights,
+            None,
+            "swiglu",
+            activation_clamp,
+            True,
+            weight_grad_out=weight_grad_out,
+            shared_x=shared_x,
+            shared_out=shared_out,
+            inputs=(x, topk_idx, topk_weights),
         )
         return counts if shared_x is not None or shared_out is not None else (y, counts)
     training = getattr(sym_buffer, "_training_api", None)
     if training is not None:
         return training.mega_moe(
-            x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer,
-            shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
-            out=out, timer=timer, activation_clamp=activation_clamp,
-            weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
-            shared_x=shared_x, shared_out=shared_out,
+            x,
+            topk_idx,
+            topk_weights,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            out=out,
+            timer=timer,
+            activation_clamp=activation_clamp,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
+            shared_x=shared_x,
+            shared_out=shared_out,
         )
     if weight_grad_dtype is not None or weight_grad_out is not None:
         raise ValueError("Training arguments require W8A8 training")
@@ -910,8 +970,12 @@ def _run(
     if activation_clamp is not None:
         if not w8:
             raise ValueError("Training arguments require W8A8 training")
-        if (isinstance(activation_clamp, bool) or not isinstance(activation_clamp, numbers.Real)
-                or not math.isfinite(activation_clamp) or not 0 < activation_clamp <= 3.4028234663852886e38):
+        if (
+            isinstance(activation_clamp, bool)
+            or not isinstance(activation_clamp, numbers.Real)
+            or not math.isfinite(activation_clamp)
+            or not 0 < activation_clamp <= 3.4028234663852886e38
+        ):
             raise ValueError("activation_clamp must be None or finite positive FP32")
         activation_clamp = float(activation_clamp)
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
@@ -935,7 +999,13 @@ def _run(
         from ._shared_inference import prepare
 
         shared, planes, mx_input, separate_io = prepare(
-            b, data, scales, shared_l1_weights, shared_l2_weights, shared_x, shared_out,
+            b,
+            data,
+            scales,
+            shared_l1_weights,
+            shared_l2_weights,
+            shared_x,
+            shared_out,
             (out, cumulative_stats, data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer),
         )
     else:
@@ -1019,7 +1089,9 @@ def _run(
                 native_args = (False, activation_clamp, shared_mx, b._udma_stages, *separate_io)
             else:
                 b._prepare(data.shape[0])
-            result = b._plan.forward(data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args)
+            result = b._plan.forward(
+                data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, *native_args
+            )
             if cumulative_stats is not None:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
@@ -1108,15 +1180,37 @@ def fp8_fp4_mega_moe(
     training = getattr(sym_buffer, "_training_api", None)
     if training is not None:
         return training.fp8_fp4_mega_moe(
-            y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
-            cumulative_local_expert_recv_stats, recipe, activation, activation_clamp, fast_math,
-            x=x, timer=timer, prepared_weights=prepared_weights, prepared_shared_weights=prepared_shared_weights,
-            backward_weights_provider=backward_weights_provider, weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights,
+            shared_l2_weights,
+            cumulative_local_expert_recv_stats,
+            recipe,
+            activation,
+            activation_clamp,
+            fast_math,
+            x=x,
+            timer=timer,
+            prepared_weights=prepared_weights,
+            prepared_shared_weights=prepared_shared_weights,
+            backward_weights_provider=backward_weights_provider,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
+            shared_x=shared_x,
+            shared_out=shared_out,
         )
-    if any(value is not None for value in (
-        prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
-    )):
+    if any(
+        value is not None
+        for value in (
+            prepared_weights,
+            prepared_shared_weights,
+            backward_weights_provider,
+            weight_grad_dtype,
+            weight_grad_out,
+        )
+    ):
         raise ValueError("Training arguments require W8A8 training")
     if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU, no clamp, default math only")
@@ -1184,7 +1278,9 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
-        weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
+        weight_grad_out=weight_grad_out,
+        shared_x=shared_x,
+        shared_out=shared_out,
     )
     if shared_x is not None or shared_out is not None:
         return result

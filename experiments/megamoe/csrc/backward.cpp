@@ -74,14 +74,13 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(weight2.scalar_type() == torch::kBFloat16, "weight2 must be bfloat16");
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
-                                      topkWeightType, weightLayout.transW);
+                                topkWeightType, weightLayout.transW);
     if (physicalMap) {
         CheckTensor(*physicalMap, 2, "physical_map");
         TORCH_CHECK(physicalMap->device() == gradY.device() && physicalMap->scalar_type() == torch::kInt32 &&
                         physicalMap->size(0) == worldSize && physicalMap->size(1) == expertPerRank,
                     "physical_map must be int32 [EP, physical slots] on the backward device");
-        TORCH_CHECK(homeExperts > 0 && homeExperts < expertPerRank,
-                    "tile gradient return requires replica capacity");
+        TORCH_CHECK(homeExperts > 0 && homeExperts < expertPerRank, "tile gradient return requires replica capacity");
         const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts,
                                                peerHomeWeights.has_value());
         TORCH_CHECK(balanceOffset >= 0 && balanceOffset % 512 == 0 && uint64_t(balanceOffset) >= peer_bytes_ &&
@@ -99,8 +98,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     }
     if (peerHomeWeights.has_value()) {
         CheckTensor(*peerHomeWeights, 2, "peer_home_weights");
-        TORCH_CHECK(peerHomeWeights->device() == gradY.device() &&
-                        peerHomeWeights->scalar_type() == torch::kInt64 && peerHomeWeights->size(0) == 2 &&
+        TORCH_CHECK(peerHomeWeights->device() == gradY.device() && peerHomeWeights->scalar_type() == torch::kInt64 &&
+                        peerHomeWeights->size(0) == 2 &&
                         peerHomeWeights->size(1) == static_cast<int64_t>(MegaMoeBalance::kMaxWorld),
                     "peer_home_weights must be int64 [2, kMaxWorld] on the backward device");
         tiling.peerHomeWeights = reinterpret_cast<uint64_t>(peerHomeWeights->data_ptr());
@@ -114,10 +113,11 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
     if (sourceReplay) {
         TORCH_CHECK(sourceX.scalar_type() == torch::kBFloat16 && sourceX.device() == gradY.device() &&
-                        sourceX.sizes() == gradY.sizes(), "source X must match grad_y's BF16 shape and device");
+                        sourceX.sizes() == gradY.sizes(),
+                    "source X must match grad_y's BF16 shape and device");
         tiling.replaySourceX = reinterpret_cast<uint64_t>(sourceX.data_ptr());
-        dispatchOutput = torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)},
-                                      gradY.options().dtype(torch::kUInt8));
+        dispatchOutput =
+            torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
         c10_npu::NPUCachingAllocator::recordStream(sourceX.storage().data_ptr(), c10_npu::getCurrentNPUStream());
     } else {
         TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
@@ -170,8 +170,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     auto& arena = physicalMap ? backward_workspace_ : transientWorkspace;
     if (!arena.defined() || arena.device() != gradY.device() ||
         static_cast<std::size_t>(arena.numel()) < backwardLayout.totalBytes) {
-        arena = torch::empty({static_cast<int64_t>(backwardLayout.totalBytes)},
-                             gradY.options().dtype(torch::kUInt8));
+        arena = torch::empty({static_cast<int64_t>(backwardLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
         if (physicalMap) backward_workspace_stream_ = stream.unwrap();
     }
     if (physicalMap) {

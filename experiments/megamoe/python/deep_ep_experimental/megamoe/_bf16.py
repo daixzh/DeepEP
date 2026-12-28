@@ -71,8 +71,11 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
     if b._plan_key != key:
         native = require_native("BF16 MegaMoE")
         address = native.megamoe_workspace_address(b._runtime.native)
-        transport = (dict(udma_stages=getattr(b, "_launch_udma_stages", b._udma_stages), udma_qps=b._udma_qps)
-                     if getattr(b, "_udma_stages", 0) else {})
+        transport = (
+            dict(udma_stages=getattr(b, "_launch_udma_stages", b._udma_stages), udma_qps=b._udma_qps)
+            if getattr(b, "_udma_stages", 0)
+            else {}
+        )
         if b._runtime._bf16_context is not None:
             transport["context"] = b._runtime._bf16_context
         plan = _extension().BF16Plan(
@@ -106,8 +109,23 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
     return b._plan
 
 
-def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
-        weight_grad_out=None, inputs=None, shared_x=None, shared_out=None):
+def run(
+    y,
+    w1,
+    w2,
+    b,
+    shared_w1,
+    shared_w2,
+    stats,
+    activation,
+    clamp,
+    fast_math,
+    *,
+    weight_grad_out=None,
+    inputs=None,
+    shared_x=None,
+    shared_out=None,
+):
     from .api import SymmBuffer
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
@@ -146,13 +164,21 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
             raise ValueError("Supply both BF16 shared weights")
         if separate or b.num_shared_experts != 1 or shared_w1.shape[-1] != h or shared_w2.shape[1] != h:
             from ._shared_training import prepare
+
             shared_w1, shared_w2, weight_grad_out, extra = prepare(
-                b.num_shared_experts, x, y, shared_w1, shared_w2, shared_x, shared_out, weight_grad_out,
-                other=(ids, p, w1, w2, stats))
+                b.num_shared_experts,
+                x,
+                y,
+                shared_w1,
+                shared_w2,
+                shared_x,
+                shared_out,
+                weight_grad_out,
+                other=(ids, p, w1, w2, stats),
+            )
         sh = extra[0].shape[1] if separate else h
         width = shared_w2.shape[-1]
-        if (not width or width % 64 or shared_w1.shape != (1, 2 * width, sh)
-                or shared_w2.shape != (1, sh, width)):
+        if not width or width % 64 or shared_w1.shape != (1, 2 * width, sh) or shared_w2.shape != (1, sh, width):
             raise ValueError("Expected [1,2F,H] and [1,H,F] with shared width divisible by 64")
         shared = (shared_w1, shared_w2)
     elif separate or shared_w1 is not None or shared_w2 is not None:
@@ -173,22 +199,38 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared, y)):
+        if any(
+            stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+            for t in (x, ids, p, w1, w2, *shared, y)
+        ):
             raise ValueError("Cumulative stats must not overlap inputs or output")
-    gradients = torch.is_grad_enabled() and (any(t.requires_grad for t in (x, p, w1, w2, *shared)) or (separate and extra[0].requires_grad))
+    gradients = torch.is_grad_enabled() and (
+        any(t.requires_grad for t in (x, p, w1, w2, *shared)) or (separate and extra[0].requires_grad)
+    )
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
     mode = b.gmm1_save_type if gradients else "none"
     destinations = ()
     if weight_grad_out is not None:
-        if not gradients or not isinstance(weight_grad_out, (list, tuple)) or len(weight_grad_out) not in (2, 2 + len(shared)):
+        if (
+            not gradients
+            or not isinstance(weight_grad_out, (list, tuple))
+            or len(weight_grad_out) not in (2, 2 + len(shared))
+        ):
             raise ValueError("weight_grad_out requires training and two routed or all four weight gradients")
         destinations = tuple(weight_grad_out)
-        used = [(t.data_ptr(), t.data_ptr() + t.nbytes) for t in (x, ids, p, w1, w2, *shared, y, stats)
-                if t is not None]
+        used = [
+            (t.data_ptr(), t.data_ptr() + t.nbytes) for t in (x, ids, p, w1, w2, *shared, y, stats) if t is not None
+        ]
         for dst, weight in zip(destinations, (w1, w2, *shared)):
-            if (not isinstance(dst, torch.Tensor) or dst.shape != weight.shape or dst.dtype != weight.dtype
-                    or dst.device != weight.device or not dst.is_contiguous() or dst.requires_grad):
+            if (
+                not isinstance(dst, torch.Tensor)
+                or dst.shape != weight.shape
+                or dst.dtype != weight.dtype
+                or dst.device != weight.device
+                or not dst.is_contiguous()
+                or dst.requires_grad
+            ):
                 raise ValueError("weight_grad_out must match the contiguous BF16 weights and not require gradients")
             ptr = dst.data_ptr()
             if any(ptr < end and ptr + dst.nbytes > start for start, end in used):
@@ -212,8 +254,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
                 options["shared"] = [extra[0] if separate else x, *shared, x.new_empty((2, bs, shared_w2.shape[-1]))]
                 if separate:
                     options["shared"].append(extra[1])
-            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False,
-                                  **options)
+            result = plan.forward(
+                y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, **options
+            )
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

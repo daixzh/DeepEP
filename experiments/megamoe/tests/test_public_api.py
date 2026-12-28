@@ -79,12 +79,27 @@ def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_m
     counts = Tensor([12, 22], "int32")
     plan = Mock()
     plan.forward.return_value = (y, counts)
-    ext = SimpleNamespace(build_mode="full", buffer_size=Mock(return_value=2 << 20),
-                          training_udma_qps=lambda: 32, ffts_config=lambda: 123, Plan=Mock(return_value=plan))
+    ext = SimpleNamespace(
+        build_mode="full",
+        buffer_size=Mock(return_value=2 << 20),
+        training_udma_qps=lambda: 32,
+        ffts_config=lambda: 123,
+        Plan=Mock(return_value=plan),
+    )
     monkeypatch.setattr(flex, "_extension", lambda: ext)
     options = dict(num_shared_experts=1, shared_precision=shared_precision) if shared_precision else {}
-    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8",
-                       forward_dispatch="udma", forward_combine="udma", **options)
+    b = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        17,
+        2,
+        1024,
+        256,
+        mma_type="fp8xfp8",
+        forward_dispatch="udma",
+        forward_combine="udma",
+        **options,
+    )
     try:
         assert type(b) is flex.SymmBuffer and b._training_api is None
         ext.buffer_size.assert_called_once_with(2, 2, 17, 2, 1024, False)
@@ -101,13 +116,39 @@ def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_m
         assert l1[1].shape == (2, 512, 16, 2) and l2[1].shape == (2, 1024, 4, 2)
         sw1 = Tensor(np.zeros((1, 512, 1024)), "bfloat16") if shared_precision else None
         sw2 = Tensor(np.zeros((1, 1024, 256)), "bfloat16") if shared_precision else None
-        result = api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, out=y,
-                              shared_l1_weights=sw1, shared_l2_weights=sw2, activation_clamp=10)
+        result = api.mega_moe(
+            x,
+            b.topk_idx,
+            b.topk_weights,
+            l1,
+            l2,
+            b,
+            out=y,
+            shared_l1_weights=sw1,
+            shared_l2_weights=sw2,
+            activation_clamp=10,
+        )
         assert result == (y, counts)
         expected_mx = shared_mx if shared_precision == "mxfp8" else ()
         plan.forward.assert_called_once_with(
-            x, None, b.topk_idx, b.topk_weights, a[0], d[0], l1[1], l2[1], None,
-            sw1, sw2, None, None, y, False, 10., expected_mx, 3,
+            x,
+            None,
+            b.topk_idx,
+            b.topk_weights,
+            a[0],
+            d[0],
+            l1[1],
+            l2[1],
+            None,
+            sw1,
+            sw2,
+            None,
+            None,
+            y,
+            False,
+            10.0,
+            expected_mx,
+            3,
         )
         with pytest.raises(ValueError, match="activation_clamp"):
             api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, activation_clamp=float("nan"))
