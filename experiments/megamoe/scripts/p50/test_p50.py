@@ -46,7 +46,7 @@ class BuildRecipeTest(unittest.TestCase):
 
     def test_all_payloads_are_required_and_identified(self):
         lock = source()
-        for mode, count in (("full", 7), ("train", 7), ("w8a8_train", 5), ("flexbal_train", 3), ("flexbal_dev", 3)):
+        for mode, count in (("full", 3), ("w8a8_train", 3), ("flexbal_train", 3), ("flexbal_dev", 3)):
             payload = {p.replace("_C.so", "_C.cpython-312-aarch64-linux-gnu.so"): "b" * 64
                        for p in protocol.native_payload_names(mode)}
             self.assertEqual(len(payload), count)
@@ -354,15 +354,16 @@ class TransportTests(unittest.TestCase):
             compare.slot0_context(candidate, dict(protocol.phase_config(candidate, "perf"), routed_scaling_factor=1))
         with self.assertRaises(ValueError):
             compare.slot0_context(dict(candidate, bwd_qp4=False), protocol.phase_config(candidate, "perf"))
-        single = self.discover([*opts, "--train-policy", "single"], build_mode="flexbal_train").lock
+        single = self.discover([*opts, "--train-policy", "single"], build_mode="w8a8_train").lock
         self.assertNotIn("train_policy", single)
         self.assertEqual(protocol.phase_config(single, "perf")["max_recv_tokens"], 78080)
         self.assertEqual(single, self.discover(opts, build_mode="flexbal_dev").lock)
-        self.assertEqual(single, self.discover(opts, build_mode="w8a8_train").lock)
+        self.assertEqual(candidate, self.discover(opts, build_mode="w8a8_train").lock)
+        self.assertEqual(candidate, self.discover(opts, build_mode="full").lock)
         with self.assertRaises(ValueError):
             self.discover(opts, build_mode="flexbal_dev", train_policy="fp32_bf16_replay")
         with self.assertRaises(ValueError):
-            self.discover(["--train-policy", "fp32_bf16_replay", "--bwd-qp4"], build_mode="flexbal_train")
+            self.discover(["--train-policy", "fp32_bf16_replay", "--bwd-qp4"], build_mode="w8a8_train")
         old = self.discover(["--perf-only"], build_mode="flexbal_train", train_policy="fp32_replay").lock
         cfg = protocol.phase_config(old, "perf")
         self.assertEqual((cfg["topk_weight_dtype"], cfg["weight_grad_dtype"], cfg["save_gmm1_output"]),

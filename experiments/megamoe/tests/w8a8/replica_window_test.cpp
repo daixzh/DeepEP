@@ -126,8 +126,7 @@ void BuildWaves(const uint32_t (&rows)[slots], WaveEnd (&waves)[23])
 // The same QP cannot carry two owners or projections across quiet. Track
 // submitted and visible prefixes independently to detect gaps and rewrites.
 void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_t count,
-           uint32_t ffn, uint32_t hidden, uint32_t workers, bool r22 = false,
-           MegaMoeBalance::ForwardReplicaLocal owners = {})
+           uint32_t ffn, uint32_t hidden, uint32_t workers, bool r22 = false, uint32_t shortNode = UINT32_MAX)
 {
     uint32_t lines[slots][2][cubes]{};
     for (uint32_t worker = 0; worker < workers; ++worker) {
@@ -153,7 +152,7 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
                     if (s < required) {
                         assert(b == rows);  // Force the outstanding projection's full tail.
                     } else {
-                        const bool local = owners.first <= uint32_t(e) && uint32_t(e) < owners.first + owners.count;
+                        const bool local = shortNode != UINT32_MAX && uint32_t(e) / home / 8 == shortNode;
                         const uint32_t step = local ? (m ? 1024U : 256U) : (m ? 2048U : 512U);
                         assert(b == (a + step < rows ? a + step : rows));
                     }
@@ -174,7 +173,7 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
                         lines[s][m][line] = b / 256;
                     });
                 };
-                window.Advance(before, end.slot, end.row, slots, ffn, hidden, lookup, submit, retire, owners);
+                window.Advance(before, end.slot, end.row, slots, ffn, hidden, lookup, submit, retire, shortNode);
                 if (r22 && wave == 5 && before) {
                     assert(visible[8][0] == ffn && issued[8][1] == hidden);
                     assert(issued[9][0] == 0 && issued[9][1] == 0);
@@ -230,15 +229,13 @@ int main()
     BuildWaves({239, 288, 301, 29, 1046, 911, 9486, 6, 13051, 7411}, r6);
     assert(r22[5].slot == home && r22[5].row == 512);
     assert(r6[8].slot == home && r6[8].row == 0);
-    using MegaMoeBalance::ForwardReplicaOwners;
-    constexpr auto node = ForwardReplicaOwners(true, 32, 18, 8, home, slots);
-    static_assert(node.first == 128 && node.count == 64);
-    static_assert(ForwardReplicaOwners(false, 32, 18, 8, home, slots).count == 0);
-    constexpr auto wide = ForwardReplicaOwners(true, 16, 12, 8, 16, 32);
-    static_assert(wide.first == 128 && wide.count == 128);
-    constexpr auto small = ForwardReplicaOwners(true, 32, 18, 4, home, slots);
-    static_assert(small.first == 128 && small.count == 32);
-    static_assert(ForwardReplicaOwners(true, 32, 18, 3, home, slots).count == 0);
+    using MegaMoeBalance::ForwardReplicaShortNode;
+    constexpr auto node = ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 3584, 1792);
+    static_assert(node == 2);
+    static_assert(ForwardReplicaShortNode(false, 32, 18, 8, home, slots, 3584, 1792) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 7168, 2560) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 16, 12, 8, 16, 32, 3584, 1792) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 32, 18, 4, home, slots, 3584, 1792) == UINT32_MAX);
     // P50corr rank 18 has enough home work to prefetch both full projections.
     WaveEnd r18[23];
     BuildWaves({774, 6241, 1567, 7032, 4087, 2569, 7548, 2312, 638}, r18);
@@ -255,7 +252,6 @@ int main()
         CheckGuestPrefixes(workers);
         Check({174, -1, -1, -1, -1, -1, -1, -1}, r18, 23, 1792, 3584, workers, false, node);
         Check(mixed, mixedWaves, 16, 1792, 3584, workers, false, node);
-        Check(mixed, mixedWaves, 16, 2560, 7168, workers, false, node);
         Check(mixed, mixedWaves, 16, 1792, 3584, workers);
         CheckGetRanges(workers, 3584, 1792);
         CheckGetRanges(workers, 7168, 2304);

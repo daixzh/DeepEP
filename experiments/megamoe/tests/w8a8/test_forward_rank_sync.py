@@ -19,13 +19,11 @@ def test_count_tags_use_physical_input_epoch():
     send = (DEVICE / "stage/mega_moe_send_mask.hpp").read_text(encoding="utf-8")
     for lane in ("GetBlockIdx()", "targetServerIdx", "aivCoreIdx"):
         assert f"ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, {lane})" in send
-    for variant in ("flexbal", "native"):
-        kernels = CSRC / "w8a8" / variant / "kernels/mega_moe"
-        dispatch = read_source(kernels / "stage/mega_moe_token_dispatch.hpp")
-        assert "ForwardCountTag<false>(params.peermemInfo.rankSyncInWorldPtr, 0U)" in dispatch
+    dispatch = read_source(DEVICE / "stage/mega_moe_token_dispatch.hpp")
+    assert "ForwardCountTag<false>(params.peermemInfo.rankSyncInWorldPtr, 0U)" in dispatch
 
 
-@pytest.mark.parametrize("variant", ["core", "flexbal", "native"])
+@pytest.mark.parametrize("variant", ["core", "w8a8"])
 def test_forward_rank_sync(tmp_path, variant):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
@@ -34,7 +32,6 @@ def test_forward_rank_sync(tmp_path, variant):
     command = [compiler] if compiler else [zig, "c++"]
     kernels = DEVICE
     if variant != "core":
-        kernels = CSRC / "w8a8" / variant / "kernels/mega_moe"
         entry = (kernels / "mega_moe_w8a8_forward.cpp").read_text(encoding="utf-8")
         assert "#define DEEPEP_MEGAMOE_W8A8_TRAINING 1" in entry
         command.append("-DDEEPEP_MEGAMOE_W8A8_TRAINING=1")

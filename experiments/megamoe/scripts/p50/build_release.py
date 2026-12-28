@@ -72,7 +72,7 @@ def render(base, kind, candidate, bundle_hash, sdk=None):
         require(script.count(legacy) == 1, "Unexpected launch barrier template")
         script = script.replace(legacy, "")
     mode = candidate.get("build_mode", "full")
-    require(mode in ("flexbal_dev", "flexbal_train", "w8a8_train", "train", "full"),
+    require(mode in ("w8a8_train", "full", "flexbal_train", "flexbal_dev"),
             "P50 requires a W8A8 training build")
     script = script.replace("DEEPEP_MEGAMOE_TIMER_DETAIL=OFF",
                             f"DEEPEP_MEGAMOE_TIMER_DETAIL={detail}\nexport DEEPEP_MEGAMOE_BUILD_MODE={mode}")

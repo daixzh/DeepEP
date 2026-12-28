@@ -1379,16 +1379,11 @@ def test_megamoe_mode_rejected_before_sdk(build, enabled, mode):
                                    "DEEPEP_MEGAMOE_BUILD_MODE": mode})
 
 
-@pytest.mark.parametrize("settings,reason", [
-    ({"DEEPEP_MEGAMOE_UDMA": "OFF"}, "requires DEEPEP_MEGAMOE_UDMA"),
-    ({"DEEPEP_MEGAMOE_BUILD_MODE": "bf16_dev", "DEEPEP_MEGAMOE_UDMA": "OFF"}, "requires DEEPEP_MEGAMOE_UDMA"),
-    ({"DEEPEP_MEGAMOE_BUILD_MODE": "flexbal_dev", "DEEPEP_MEGAMOE_UDMA": "OFF"}, "requires DEEPEP_MEGAMOE_UDMA"),
-])
-def test_flexbal_build_contract_before_sdk(build, settings, reason):
-    with pytest.raises(RuntimeError, match=reason):
+@pytest.mark.parametrize("mode", ["train", "bf16_dev", "flexbal_train", "flexbal_dev"])
+def test_legacy_build_modes_rejected(build, mode):
+    with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_BUILD_MODE must be one of"):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_BUILD_MEGAMOE": "ON",
-                                   "DEEPEP_MEGAMOE_BUILD_MODE": "flexbal_train", "DEEPEP_MEGAMOE_UDMA": "ON",
-                                   **settings})
+                                   "DEEPEP_MEGAMOE_BUILD_MODE": mode, "DEEPEP_MEGAMOE_UDMA": "ON"})
 
 
 @pytest.mark.parametrize("timer,base", [("OFF", "megamoe"), ("ON", "megamoe-timer")])
@@ -1399,7 +1394,7 @@ def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, mon
     monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
     legacy = {"enabled": True, "timer": timer == "ON"}
     keys = {"full": build.build_cache_key({"megamoe": legacy})}
-    for mode in (None, "train", "bf16_train", "bf16_dev", "w8a8_train", "flexbal_train", "flexbal_dev", "full"):
+    for mode in (None, "bf16_train", "w8a8_train", "full"):
         if mode is None:
             monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)
         else:

@@ -23,8 +23,8 @@ def expected_placement(routes, hidden, ffn, capacity):
     rows = 4096 * 8
     if capacity < rows:
         raise ValueError("Receive capacity below mean load")
-    # HomeRowBudget in moonep_small_replicas.hpp is 200B-specific.
-    budget = min(256, capacity - rows) if hidden == 3584 else 0
+    # Mirror MegaMoeBalance::HomeRowBudget in moonep_small_replicas.hpp (world=32, home=8, avg=32768).
+    budget = min(256, capacity - rows, rows // 64)
     home = np.arange(256) // 8
     allocation = np.zeros((256, 32), dtype=np.int64)
     allocation[np.arange(256), home] = totals

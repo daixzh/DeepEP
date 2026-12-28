@@ -17,21 +17,20 @@ from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 from deep_ep_experimental.megamoe.timer.bf16.trace_parser import decode
 
 
-KERNELS = Path(__file__).resolve().parents[2] / "csrc/w8a8"
+KERNELS = Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe"
 
 
-@pytest.mark.parametrize("abi", ["native", "flexbal"])
-def test_device_timer_enums(abi):
-    header = read_source(KERNELS / abi / "kernels/mega_moe/timer/ascend_timer.hpp")
-    for kind, expected in (("FixedTiming", p.W8A8_FIXED_NAMES),
-                           ("DynamicTimingType", p.dynamic_names(36 if abi == "native" else 46))):
+def test_device_timer_enums():
+    header = read_source(KERNELS / "timer/ascend_timer.hpp")
+    for kind, expected in (("FixedTiming", p.UNIFIED_FIXED_NAMES),
+                           ("DynamicTimingType", p.dynamic_names(55))):
         body = re.search(r"enum " + kind + r"\s*\{(.*?)\};", header, re.S)[1]
         assert re.findall(r"^    ([A-Z0-9_]+)", body, re.M)[:-1] == expected
 
 
 def test_planner_marks():
-    header = (KERNELS.parent / "kernels/mega_moe/common/moonep_rank_layout.hpp").read_text(encoding="utf-8")
-    common = header.split("#define DEEPEP_RANK_MARKS(X)", 1)[1]
+    header = (KERNELS / "common/moonep_rank_layout.hpp").read_text(encoding="utf-8")
+    common = header.split("#define DEEPEP_RANK_MARKS(X)", 1)[1].split("enum RankMark", 1)[0]
     assert tuple(re.findall(r"^    X\((\w+)\)", common, re.M)) == p.RANK_PLANNER_MARKS
     assert int(re.search(r"kRankBlocks = (\d+)", header)[1]) == p.RANK_PLANNER_LANES
 
@@ -95,22 +94,25 @@ class _Tensor(np.ndarray):
         return np.asarray(self)
 
 
-@pytest.mark.parametrize("module,abi,soname,placement", [
-    ("_C", "flexbal", "libmegamoe_kernel.so", True),
-    ("_C", "flexbal", "libmegamoe_kernel.so", False),
-    ("_flexbal_C", "flexbal", "libmegamoe_w8a8_flexbal.so", True),
-    ("_native_C", "native", "libmegamoe_w8a8_native.so", False),
+@pytest.mark.parametrize("w8a8,abi,placement", [
+    (True, "w8a8", True),
+    (True, "w8a8", False),
+    (False, "bf16", True),
 ])
-def test_capture_uses_writer_and_preserves_planner(tmp_path, module, abi, soname, placement):
-    host = tmp_path / (module + ".so")
+def test_capture_uses_writer_and_preserves_planner(tmp_path, monkeypatch, w8a8, abi, placement):
+    from deep_ep_experimental.megamoe import api as megamoe_api
+
+    host = tmp_path / "_C.so"
+    soname = "libmegamoe_kernel.so"
     host.write_bytes(b"host")
     (tmp_path / soname).write_bytes(b"device")
-    ext = SimpleNamespace(__name__="pkg." + module, __file__=str(host), timer_enabled=True)
-    op = SimpleNamespace(_training_api=SimpleNamespace(_extension=lambda: ext),
+    ext = SimpleNamespace(__name__="pkg._C", __file__=str(host), timer_enabled=True)
+    monkeypatch.setattr(megamoe_api, "_extension", lambda: ext)
+    op = SimpleNamespace(_w8a8_training=w8a8,
                          _runtime=SimpleNamespace(rank=0, world_size=32),
                          _check_ready=lambda: None, flexbal=placement)
     with TimerCapture(op) as capture:
-        raw = _binary(42, 0x10002) if abi == "flexbal" else _binary(32, 2)
+        raw = _binary(51, 0x10002, fixed=35)
         raw[4] = 0
         capture.forward = np.asarray(raw).view(_Tensor)
         if op.flexbal:

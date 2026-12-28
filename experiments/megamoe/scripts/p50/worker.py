@@ -105,7 +105,7 @@ def runtime(kind, lock, *, launched=False):
             "Missing native forward transport evidence")
     expected = expected_transport_flags(lock)
     if lock.get("train_policy"):
-        require(_C.build_mode == "flexbal_train", "Wrong wheel for FP32 replay")
+        require(_C.build_mode in ("w8a8_train", "full", "flexbal_train"), "Wrong wheel for FP32 replay")
         if not launched:
             require(not any(k.startswith(("DEEPEP_MEGAMOE_FLEXBAL_FWD_", "DEEPEP_MEGAMOE_FLEXBAL_BWD_"))
                             for k in os.environ), "Train replay must use wheel defaults")

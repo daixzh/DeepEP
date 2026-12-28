@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
-api = importlib.import_module("deep_ep_experimental.megamoe._flexbal.api")
-op = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8")
+api = importlib.import_module("deep_ep_experimental.megamoe._w8a8_api")
+op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
 
 H, F = 192, 64
 
@@ -22,17 +22,17 @@ def _gate_up(rows, width, save_mode):
     return torch.zeros(rows, 2 * width + width // 16, dtype=torch.uint8)
 
 
-@pytest.mark.parametrize("abi,flexbal", [("_native", False), ("_flexbal", False), ("_flexbal", True)])
+@pytest.mark.parametrize("flexbal", [False, True])
 @pytest.mark.parametrize("bs,override", [(8, False), (5, False), (5, True)])
-def test_buffered_x_gradient(monkeypatch, abi, flexbal, bs, override):
-    api = importlib.import_module(f"deep_ep_experimental.megamoe.{abi}.api")
-    module = importlib.import_module("._w8a8_flexbal" if flexbal else "._w8a8", api.__package__)
+def test_buffered_x_gradient(monkeypatch, flexbal, bs, override):
+    w8_api = importlib.import_module("deep_ep_experimental.megamoe._w8a8_api")
+    module = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal" if flexbal else "deep_ep_experimental.megamoe._w8a8")
     received = []
 
     def capture(y, x, *args, **kwargs):
         received.append(x)
 
-    monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(w8_api, "SymmBuffer", SimpleNamespace)
     monkeypatch.setattr(module, "run", capture)
     x = torch.ones(8, H, dtype=torch.bfloat16, requires_grad=True)
     buf = SimpleNamespace(
@@ -40,11 +40,11 @@ def test_buffered_x_gradient(monkeypatch, abi, flexbal, bs, override):
         x=x, topk_idx=torch.zeros(8, 1, dtype=torch.int32), topk_weights=torch.ones(8, 1),
     )
     supplied = torch.zeros(bs, H, dtype=x.dtype, requires_grad=True) if override else None
-    api.fp8_fp4_mega_moe(torch.empty(bs, H, dtype=x.dtype), None, None, buf, x=supplied)
+    w8_api.fp8_fp4_mega_moe(torch.empty(bs, H, dtype=x.dtype), None, None, buf, x=supplied)
     source = supplied if override else x
     (value,) = received
     assert value.data_ptr() == source.data_ptr()
-    if bs == len(source) and (override or abi == "_flexbal"):
+    if bs == len(source):
         assert value is source
     assert value.shape == (bs, H)
     (grad,) = torch.autograd.grad(value, source, torch.ones_like(value))
@@ -75,17 +75,17 @@ def _prepared(stream, shared):
     )
 
 
-@pytest.mark.parametrize("abi", ["_native", "_flexbal"])
 @pytest.mark.parametrize("save_mode", ["bf16", "mxfp8", "none"])
 @pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
-def test_deferred_prepared_weights(monkeypatch, abi, save_mode, with_shared, shared_recompute):
-    api = importlib.import_module(f"deep_ep_experimental.megamoe.{abi}.api")
-    op = importlib.import_module("._w8a8", api.__package__)
+def test_deferred_prepared_weights(monkeypatch, save_mode, with_shared, shared_recompute):
+    api = importlib.import_module("deep_ep_experimental.megamoe._w8a8_api")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
     recompute = save_mode == "none"
     waits, calls = [], []
     stream = SimpleNamespace(wait_event=waits.append, record_event=lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(api, "W8A8Buffer", SimpleNamespace)
     extension = SimpleNamespace(_StreamAllocations=lambda: SimpleNamespace(remember=lambda tensors: None))
     monkeypatch.setattr(op, "_extension", lambda: extension)
     monkeypatch.setattr(op, "_shared_operand", lambda x: (x, x))
@@ -249,8 +249,8 @@ def test_single_block_mx_direction(monkeypatch):
 @pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
 def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, shared_recompute, save_mode):
-    symm_buffer_type = api.SymmBuffer
-    flex = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal")
+    symm_buffer_type = api.W8A8Buffer
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     h, f, e = 256, 256, 2
     slot_bytes = 6 * e * h * f * 33 // 32
     arena_slab = torch.empty(slot_bytes, dtype=torch.uint8)
@@ -276,6 +276,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     monkeypatch.setattr(api, "npu_api", lambda: torch.npu)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(api, "W8A8Buffer", SimpleNamespace)
 
     def fake_block_quant(weight):
         m, k = weight.shape[-2:]
@@ -432,6 +433,7 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     )
     monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
     monkeypatch.setattr(api, "SymmBuffer", _Buf)
+    monkeypatch.setattr(api, "W8A8Buffer", _Buf)
 
     x = torch.ones((2, h), dtype=torch.bfloat16, requires_grad=True)
     x_input = x
@@ -508,8 +510,8 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
 
 @pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
 def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch, save_mode):
-    symm_buffer_type = api.SymmBuffer
-    flex = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal")
+    symm_buffer_type = api.W8A8Buffer
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     h, f, e = 256, 256, 2
     slot_bytes = 6 * e * h * f * 33 // 32
     arena_slab = torch.empty(slot_bytes, dtype=torch.uint8)
@@ -535,6 +537,7 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch, save_m
     monkeypatch.setattr(api, "npu_api", lambda: fake_npu)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(api, "W8A8Buffer", SimpleNamespace)
     monkeypatch.setattr(
         flex, "_block_quant", lambda *_: (_ for _ in ()).throw(AssertionError("unexpected re-quantization"))
     )

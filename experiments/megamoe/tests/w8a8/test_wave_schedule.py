@@ -133,7 +133,7 @@ def test_physical_wave_coverage():
 
 def test_g2_sequence_slot_isolation():
     """Verify G2_SEQUENCE handoff slots 0..5 cannot alias DB_SEQUENCE and host/device replay flags align."""
-    stage = (Path(__file__).resolve().parents[2] / "csrc/w8a8/flexbal/kernels/mega_moe/stage"
+    stage = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/stage"
              / "mega_moe_w8a8_schedule_backward.hpp")
     source = stage.read_text(encoding="utf-8")
     # Both ownerDp (slots 2,3,5) and ownerFold (slot 4) must require a.experts >= 6U.
