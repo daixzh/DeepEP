@@ -53,6 +53,7 @@ class _BalancedCall:
     rank_launch: tuple | None = None
     training: api._TrainingOptions = api._TrainingOptions()
     weight_grad_out: tuple | None = None
+    shared_limit: float | None = None
     provider: object = None
     weight_version: int | None = None
     shared_width: int = 0
@@ -818,6 +819,7 @@ def balanced_bf16_mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
+    shared_activation_clamp=None,
     backward_weights_provider=None,
     weight_version=None,
     weight_layout="canonical",
@@ -825,6 +827,7 @@ def balanced_bf16_mega_moe(
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
     Planning changes physical destinations without changing logical routing.
+    shared_activation_clamp inherits activation_clamp by default. Set it to 0 to disable shared clipping.
     Set weight_layout="megatron" for routed [E,H,2F], [E,F,H] storage.
     A single shared expert accepts either orientation, inferred from both matrices.
     Optional backward_weights_provider() returns ((w1,w2), (sw1,sw2) or None).
@@ -938,6 +941,11 @@ def balanced_bf16_mega_moe(
             if k3_situ and (activation_clamp is not None or fused or owner.gmm1_save_type != "bf16"):
                 raise ValueError("K3 SiTU requires unclipped BF16, with shared experts in MM")
             b._k3_situ = k3_situ
+            shared_limit = None
+            if shared_activation_clamp is not None:
+                shared_limit = float(shared_activation_clamp)
+                if not fused or shared_limit < 0 or not math.isfinite(c_float(shared_limit).value):
+                    raise ValueError("shared_activation_clamp requires shared fusion and a finite nonnegative float")
             limit = 0.0 if activation_clamp is None else float(activation_clamp)
             if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
                 raise ValueError("activation_clamp must be a finite nonnegative float")
@@ -1010,6 +1018,7 @@ def balanced_bf16_mega_moe(
                 bs,
                 gradients,
                 limit,
+                shared_limit,
                 str(getattr(owner.topk_weights, "dtype", None)),
                 owner._sequence,
                 owner.gradient_return,
@@ -1100,6 +1109,7 @@ def balanced_bf16_mega_moe(
                 weight_version=weight_version,
                 shared_width=shared_width,
                 recompute_shared=recompute_shared,
+                shared_limit=shared_limit,
             )
         else:
             if rank_mode:
@@ -1126,6 +1136,7 @@ def balanced_bf16_mega_moe(
                     weight_version=weight_version,
                     shared_width=shared_width,
                     recompute_shared=recompute_shared,
+                    shared_limit=shared_limit,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -1173,6 +1184,7 @@ def fast_bf16_mega_moe(
     peer_home_weights=None,
     shared_x=None,
     shared_out=None,
+    shared_activation_clamp=None,
     backward_weights_provider=None,
     weight_version=None,
     weight_layout="canonical",
@@ -1198,6 +1210,7 @@ def fast_bf16_mega_moe(
             sym_buffer,
             plan=plan,
             activation_clamp=activation_clamp,
+            shared_activation_clamp=shared_activation_clamp,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
             peer_home_weights=peer_home_weights,

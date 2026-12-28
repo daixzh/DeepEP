@@ -196,7 +196,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
                                 c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights,
                                 BalancePlan* rankPlanner, const std::vector<torch::Tensor>& plannerInputs,
-                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix, bool asyncPlanner)
+                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix, bool asyncPlanner,
+                                c10::optional<double> sharedActivationClamp)
 {
     TORCH_CHECK(rankPlanner ? plannerStatus && plannerInputs.size() == 3 : plannerInputs.empty(),
                 "a fused BF16 rank launch requires status, logical IDs, mapping and workspace");
@@ -290,7 +291,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         tiling.plannerStatus = reinterpret_cast<uint64_t>(plannerStatus->data_ptr());
         c10_npu::NPUCachingAllocator::recordStream(plannerStatus->storage().data_ptr(), stream);
     }
-    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, clearInKernel);
+    SharedBF16Launch local(shared, x, sharedActivationClamp.value_or(swigluLimit), false, false, block_dim,
+                           clearInKernel);
     tiling.shared = local.args;
     bool statusRecorded = false;
     if (rankPlanner) {

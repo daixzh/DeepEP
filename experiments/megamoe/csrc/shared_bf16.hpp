@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
+#include <cmath>
 #include "host_utils.hpp"
 #include "shared_bf16_launch.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -23,6 +24,7 @@ struct SharedBF16Launch {
         TORCH_CHECK(tensors.size() >= 4U + suffix, "Missing shared tensors");
         const size_t size = tensors.size() - suffix;
         TORCH_CHECK(size == (backward ? 6U : 4U), "Incomplete BF16 shared expert state");
+        TORCH_CHECK(std::isfinite(limit) && limit >= 0.0f, "Invalid shared activation clamp");
         args.megatron = shared::SetLayout(args, tensors, like, limit, recompute, separate, true);
         const int64_t m = args.m, h = args.h, f = args.f;
         const auto input = shared::BindInputs(tensors, like, [](const torch::Tensor& tensor) {

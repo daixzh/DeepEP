@@ -36,7 +36,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay,
                                   const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights,
                                   bool restoreReplicasInKernel, c10::optional<torch::Tensor> peerHomeWeights,
-                                  c10::optional<std::vector<torch::Tensor>> weightGradOut)
+                                  c10::optional<std::vector<torch::Tensor>> weightGradOut,
+                                  c10::optional<double> sharedActivationClamp)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -114,7 +115,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     (!restoreReplicasInKernel && shared.empty() && weightLayout.transW),
                 "expert backward pipeline requires canonical weights restored before backward");
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
-    SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
+    SharedBF16Launch local(shared, gradY, sharedActivationClamp.value_or(swigluLimit), true, recomputeShared);
     tiling.shared = local.args;
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
     if (sourceReplay) {

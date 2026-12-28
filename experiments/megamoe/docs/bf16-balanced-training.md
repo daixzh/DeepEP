@@ -18,6 +18,20 @@
 
 BF16 Python 和扩展需来自同一套协议 7 的 wheel。此前使用 `HY4_P0_RELAY=x` 的调用方应移除该环境变量，并在每个 rank 显式设置所需参数。旧变量仅触发迁移提示，不参与调度。单机只启用回放和反向流水时，应保持 `x_relay=False`。
 
+### 共享专家输入和裁剪
+
+使用单独的共享专家输入时，设置 `fuse_shared_and_redispatch=True`，在调用 `balanced_bf16_mega_moe` 时传入 `shared_x`、`shared_l1_weights` 和 `shared_l2_weights`。返回值为路由输出和共享输出。反向回放的是路由输入，两个分支的输入宽度可以不同。使用共享融合时，不可同时开启 `expert_backward_pipeline` 或 `x_relay`。
+
+`activation_clamp` 控制路由专家。新增的 `shared_activation_clamp` 控制共享专家，前反向保持相同设置。省略或传入 `None` 时沿用路由阈值，传入 `0.0` 时关闭共享专家裁剪。正阈值限制 Gate 上界和 Up 的正负范围。独立阈值需要匹配版本的 Python 和 BF16 扩展。
+
+```python
+routed, shared = balanced_bf16_mega_moe(
+    out, w1, w2, buffer, activation_clamp=10.0,
+    shared_x=shared_input, shared_l1_weights=shared_gate_up,
+    shared_l2_weights=shared_down, shared_activation_clamp=0.0,
+)
+```
+
 ### 构建与约束
 
 按 [MegaMoE 构建说明](../README.md) 构建，使用以下值覆盖示例中的同名选项。所有 rank 使用同一版 Python、Host 和 Device 代码。

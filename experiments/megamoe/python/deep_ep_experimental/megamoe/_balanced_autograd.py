@@ -91,6 +91,8 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         if len(shared_weights) > 2 and shared_weights[3] is not None:
             shared.append(shared_weights[3])
     options = {}
+    if call.shared_limit is not None:
+        options["shared_activation_clamp"] = call.shared_limit
     if call.direct_home:
         options["home_weights"] = [w1, w2]
         if (
@@ -297,6 +299,7 @@ class BalancedBF16Function(torch.autograd.Function):
                     ctx.sequence,
                     call.save_type,
                     call.limit,
+                    call.shared_limit,
                     bool(shared),
                     call.training,
                     call.weight_version,
@@ -366,6 +369,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["peer_home_weights"] = call.peer_home_weights
             if routed_destinations:
                 options["weight_grad_out"] = list(routed_destinations)
+            if call.shared_limit is not None:
+                options["shared_activation_clamp"] = call.shared_limit
             result = ctx.native.backward(
                 contiguous_dy,
                 p,
