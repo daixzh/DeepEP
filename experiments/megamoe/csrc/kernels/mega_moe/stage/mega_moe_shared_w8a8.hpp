@@ -897,52 +897,74 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
                     Reg::Duplicate(absMask, uint32_t(0x7fffffffu), allU32);
                     Reg::Duplicate(amax0, uint32_t(0u), allU32);
                     Reg::Duplicate(amax1, uint32_t(0u), allU32);
-                    for (uint16_t r = 0U; r < valid32_16; ++r) {
-                        const uint32_t inRow = (rBase + uint32_t(r)) * cols;
-                        const uint32_t outRow = uint32_t(r) * cols;
-                        Reg::RegTensor<bfloat16_t> tmp0;
-                        Reg::RegTensor<float> gf0, uf0, t0, sig0, silu0, h0;
-                        Reg::RegTensor<uint32_t> hAbs0;
-                        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, gPtr + inRow);
-                        Reg::Cast<float, bfloat16_t, toFloat>(gf0, tmp0, mask);
-                        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, uPtr + inRow);
-                        Reg::Cast<float, bfloat16_t, toFloat>(uf0, tmp0, mask);
-                        Reg::Min(gf0, gf0, hi, mask);
-                        Reg::Min(uf0, uf0, hi, mask);
-                        Reg::Max(uf0, uf0, lo, mask);
-                        Reg::Muls(t0, gf0, -1.0f, mask);
-                        Reg::Exp(t0, t0, mask);
-                        Reg::Adds(t0, t0, 1.0f, mask);
-                        Reg::Div(sig0, one, t0, mask);
-                        Reg::Mul(silu0, gf0, sig0, mask);
-                        Reg::Mul(h0, silu0, uf0, mask);
-                        Reg::DataCopy(fpPtr + outRow, h0, mask);
-                        Reg::And(hAbs0, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h0), absMask, allU32);
-                        Reg::Max(amax0, amax0, hAbs0, allU32);
-                        if (cols16 > 64U) {
-                            Reg::RegTensor<bfloat16_t> tmp1;
-                            Reg::RegTensor<float> gf1, uf1, t1, sig1, silu1, h1;
-                            Reg::RegTensor<uint32_t> hAbs1;
+                    if (cols16 > 64U) {
+                        for (uint16_t r = 0U; r < valid32_16; ++r) {
+                            const uint32_t inRow = (rBase + uint32_t(r)) * cols;
+                            const uint32_t outRow = uint32_t(r) * cols;
+                            Reg::RegTensor<bfloat16_t> tmp0, tmp1;
+                            Reg::RegTensor<float> gf0, gf1, uf0, uf1, t0, t1, sig0, sig1, silu0, silu1, h0, h1;
+                            Reg::RegTensor<uint32_t> hAbs0, hAbs1;
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, gPtr + inRow);
                             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp1, gPtr + inRow + 64U);
+                            Reg::Cast<float, bfloat16_t, toFloat>(gf0, tmp0, mask);
                             Reg::Cast<float, bfloat16_t, toFloat>(gf1, tmp1, mask);
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, uPtr + inRow);
                             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp1, uPtr + inRow + 64U);
+                            Reg::Cast<float, bfloat16_t, toFloat>(uf0, tmp0, mask);
                             Reg::Cast<float, bfloat16_t, toFloat>(uf1, tmp1, mask);
+                            Reg::Min(gf0, gf0, hi, mask);
                             Reg::Min(gf1, gf1, hi, mask);
+                            Reg::Min(uf0, uf0, hi, mask);
                             Reg::Min(uf1, uf1, hi, mask);
+                            Reg::Max(uf0, uf0, lo, mask);
                             Reg::Max(uf1, uf1, lo, mask);
+                            Reg::Muls(t0, gf0, -1.0f, mask);
                             Reg::Muls(t1, gf1, -1.0f, mask);
+                            Reg::Exp(t0, t0, mask);
                             Reg::Exp(t1, t1, mask);
+                            Reg::Adds(t0, t0, 1.0f, mask);
                             Reg::Adds(t1, t1, 1.0f, mask);
+                            Reg::Div(sig0, one, t0, mask);
                             Reg::Div(sig1, one, t1, mask);
+                            Reg::Mul(silu0, gf0, sig0, mask);
                             Reg::Mul(silu1, gf1, sig1, mask);
+                            Reg::Mul(h0, silu0, uf0, mask);
                             Reg::Mul(h1, silu1, uf1, mask);
+                            Reg::DataCopy(fpPtr + outRow, h0, mask);
                             Reg::DataCopy(fpPtr + outRow + 64U, h1, mask);
+                            Reg::And(hAbs0, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h0), absMask, allU32);
                             Reg::And(hAbs1, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h1), absMask, allU32);
+                            Reg::Max(amax0, amax0, hAbs0, allU32);
                             Reg::Max(amax1, amax1, hAbs1, allU32);
                         }
+                        Reg::DataCopy(amaxPtr, amax0, allU32);
+                        Reg::DataCopy(amaxPtr + 64U, amax1, allU32);
+                    } else {
+                        for (uint16_t r = 0U; r < valid32_16; ++r) {
+                            const uint32_t inRow = (rBase + uint32_t(r)) * cols;
+                            const uint32_t outRow = uint32_t(r) * cols;
+                            Reg::RegTensor<bfloat16_t> tmp0;
+                            Reg::RegTensor<float> gf0, uf0, t0, sig0, silu0, h0;
+                            Reg::RegTensor<uint32_t> hAbs0;
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, gPtr + inRow);
+                            Reg::Cast<float, bfloat16_t, toFloat>(gf0, tmp0, mask);
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, uPtr + inRow);
+                            Reg::Cast<float, bfloat16_t, toFloat>(uf0, tmp0, mask);
+                            Reg::Min(gf0, gf0, hi, mask);
+                            Reg::Min(uf0, uf0, hi, mask);
+                            Reg::Max(uf0, uf0, lo, mask);
+                            Reg::Muls(t0, gf0, -1.0f, mask);
+                            Reg::Exp(t0, t0, mask);
+                            Reg::Adds(t0, t0, 1.0f, mask);
+                            Reg::Div(sig0, one, t0, mask);
+                            Reg::Mul(silu0, gf0, sig0, mask);
+                            Reg::Mul(h0, silu0, uf0, mask);
+                            Reg::DataCopy(fpPtr + outRow, h0, mask);
+                            Reg::And(hAbs0, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h0), absMask, allU32);
+                            Reg::Max(amax0, amax0, hAbs0, allU32);
+                        }
+                        Reg::DataCopy(amaxPtr, amax0, allU32);
                     }
-                    Reg::DataCopy(amaxPtr, amax0, allU32);
-                    if (cols16 > 64U) Reg::DataCopy(amaxPtr + 64U, amax1, allU32);
                 }
                 PipeBarrier<PIPE_V>();
             }

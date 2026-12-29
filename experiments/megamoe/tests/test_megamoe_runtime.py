@@ -328,7 +328,8 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
 @pytest.mark.parametrize(
     ("env", "dense", "expected"),
     [
-        (None, "0", 4),
+        (None, "0", 0),
+        ("auto", "0", 0),
         ("on_demand", "0", 4),
         ("sparse", "0", 4),
         ("sparse4", "0", 4),
@@ -351,7 +352,7 @@ def test_megamoe_udma_sparse_qp_mode_resolution(monkeypatch, env, dense, expecte
     assert _resolve_megamoe_udma_sparse_lanes(32, 32) == expected
     assert _resolve_megamoe_udma_sparse_lanes(56, 32) == expected
     assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=64) == expected
-    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=32) == (0 if env is None else expected)
+    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=32) == expected
     assert _resolve_megamoe_udma_sparse_lanes(0, 32) == 0
     assert _resolve_megamoe_udma_sparse_lanes(36, 36) == 0
     encoded = _encode_udma_stages_with_sparse(31, expected)
@@ -403,7 +404,7 @@ def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config[:-1] + (4,))
     assert preflight("sparse4w12") == preflight(" 4+12 ") == (error, config[:-1] + (12,))
     error64, config64 = preflight("", ep=64)
-    assert not error64 and config64[-3:] == (32, 56 if flexbal else 32, 4)
-    assert preflight("dense", ep=64) == (error64, config64[:-1] + (0,))
+    assert not error64 and config64[-3:] == (32, 56 if flexbal else 32, 0)
+    assert preflight("on_demand", ep=64) == (error64, config64[:-1] + (4,))
     assert "DEEPEP_MEGAMOE_UDMA_QP_MODE" in preflight("invalid")[0]
     assert "DEEPEP_SHMEM_DENSE_QPS" in preflight("", "bad")[0]

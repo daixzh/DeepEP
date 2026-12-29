@@ -73,12 +73,8 @@ _SPARSE_LANES_TO_MODE = {0: 0, 4: 1, 12: 2}
 
 
 def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size: int = 0) -> int:
-    """Resolve MegaMoE sparse per-peer UDMA QP spec (0=dense, 4=4+8, 12=4+12).
-
-    When DEEPEP_MEGAMOE_UDMA_QP_MODE is unset (or "auto"), default to dense for
-    EP <= 32 (where full 32/56 QPs initialize quickly and avoid sparse QP
-    throughput loss) and on_demand (4+8) for large EP > 32 (EP64/EP128).
-    """
+    """Resolve MegaMoE sparse per-peer UDMA QP spec (0=dense default, 4=4+8, 12=4+12)."""
+    del world_size
     if not udma_qps:
         return 0
     dense = os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0")
@@ -87,17 +83,15 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size
     if token_qps != 32 or dense == "1":
         return 0
     raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
-    mode = (raw or "").strip().lower()
-    if not mode or mode == "auto":
-        return 0 if 0 < world_size <= 32 else 4
-    if mode in ("dense", "0", "off", "legacy"):
+    mode = (raw or "").strip().lower() or "dense"
+    if mode in ("dense", "auto", "0", "off", "legacy"):
         return 0
     if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4", "4+8"):
         return 4
     if mode in ("sparse4w12", "sparse_4_12", "4+12", "12"):
         return 12
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of auto, on_demand, sparse4w12 (4+12), or dense; "
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense (default), on_demand, or sparse4w12 (4+12); "
         f"got {raw!r}"
     )
 
