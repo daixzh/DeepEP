@@ -3095,7 +3095,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                         params_.tilingData->replicaWeightOffset, 0U, bwdUdmaWorkers_,
                         reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), w1UdmaState, timer_,
                         params_.tilingData->dispatchRanksPerNode,
-                        MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages));
+                        MegaMoeTransport::SparseQpSpec(params_.tilingData->udmaStages));
                 }
 #endif
             }

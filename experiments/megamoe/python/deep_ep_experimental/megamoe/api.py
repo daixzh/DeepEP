@@ -69,15 +69,15 @@ def _require_build_mode(mode, bf16_training, w8a8_training):
 
 
 _SPARSE_QP_SHIFT = 30
-_SPARSE_LANES_TO_MODE = {0: 0, 4: 1}
+_SPARSE_LANES_TO_MODE = {0: 0, 4: 1, 12: 2}
 
 
 def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size: int = 0) -> int:
-    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand).
+    """Resolve MegaMoE sparse per-peer UDMA QP spec (0=dense, 4=4+8, 12=4+12).
 
     When DEEPEP_MEGAMOE_UDMA_QP_MODE is unset (or "auto"), default to dense for
     EP <= 32 (where full 32/56 QPs initialize quickly and avoid sparse QP
-    throughput loss) and on_demand (sparse4) for large EP > 32 (EP64/EP128).
+    throughput loss) and on_demand (4+8) for large EP > 32 (EP64/EP128).
     """
     if not udma_qps:
         return 0
@@ -92,10 +92,12 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size
         return 0 if 0 < world_size <= 32 else 4
     if mode in ("dense", "0", "off", "legacy"):
         return 0
-    if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
+    if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4", "4+8"):
         return 4
+    if mode in ("sparse4w12", "sparse_4_12", "4+12", "12"):
+        return 12
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of auto, on_demand, or dense; "
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of auto, on_demand, sparse4w12 (4+12), or dense; "
         f"got {raw!r}"
     )
 

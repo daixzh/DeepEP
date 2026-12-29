@@ -1812,7 +1812,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     // condition excludes any still-pending replica W1.T GET.
                     if (a.backwardTransportFlags & kOwnerGetMask) {
                         gradientTiles_.BindUdma(Addr(a.ownerDwScratch), worker, workers, kOwnerGetLanes,
-                                                MegaMoeTransport::SparseQpLanes(a.udmaStages));
+                                                MegaMoeTransport::SparseQpSpec(a.udmaStages));
                     }
                     // Only inspect the contributor snapshot after all remote epochs
                     // have been acquired. Leave the cursor alone if a late start
@@ -2822,23 +2822,23 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
     PipeBarrier<PIPE_ALL>();
     LocalTensor<uint8_t> wqe{TPosition::VECIN, 0, 512};
     auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
-    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+    const uint32_t sparseSpec = MegaMoeTransport::SparseQpSpec(a.udmaStages);
     const uint32_t totalQps = GetBlockNum() + weightWorkers;
     for (uint32_t slot = home; slot < slots; ++slot) {
         if (!matrix && (w1MteSlots_ & (1U << (slot - home)))) continue;
         const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * slots + slot);
         if (expert < 0) continue;
         const uint32_t owner = static_cast<uint32_t>(expert) / home;
-        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, owner, a.world, a.ranksPerNode, sparseLanes);
+        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, owner, a.world, a.ranksPerNode, sparseSpec);
         uint32_t activeWorker = worker, activeWorkers = weightWorkers;
-        if (sparseLanes > 0U && useUdma) {
+        if (sparseSpec > 0U && useUdma) {
             uint32_t lane = 0U;
             if (!MegaMoeUdmaPlan::WeightPeerLane(a.rank, owner, qp, a.world, a.ranksPerNode,
-                                                 GetBlockNum(), totalQps, sparseLanes, lane)) {
+                                                 GetBlockNum(), totalQps, sparseSpec, lane)) {
                 continue;
             }
             activeWorker = lane;
-            activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes);
+            activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseSpec);
         }
         const auto source = replica_.WeightSource(matrix, static_cast<uint32_t>(expert), plane);
         const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
@@ -3169,9 +3169,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
         // BindUdma checks the spare lane after the weight pulls retire.
         // Zero permits local and remote peers on every bound lane in dense mode.
-        const uint32_t ownerSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
+        const uint32_t ownerSparseSpec = MegaMoeTransport::SparseQpSpec(a.udmaStages);
         gradientTiles_.ownerNodeRanks =
-            (ownerSparseLanes == 0U && (a.backwardTransportFlags & kOwnerAllPeerGet)) ? 0U : a.ranksPerNode;
+            (ownerSparseSpec == 0U && (a.backwardTransportFlags & kOwnerAllPeerGet)) ? 0U : a.ranksPerNode;
 #endif
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -3183,7 +3183,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if ((a.backwardTransportFlags & kOwnerGetMask) && VCore() % 2U == 0 && !OwnsDxCombine() &&
             a.balanceMap && replayByExpert) {
             gradientTiles_.BindUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(), kOwnerGetLanes,
-                                    ownerSparseLanes);
+                                    ownerSparseSpec);
         }
 #endif
         const bool splitOwner = a.balanceMap && gradientTiles_.sharedHomes.Any();

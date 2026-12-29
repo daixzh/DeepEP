@@ -22,13 +22,15 @@ def test_sparse_dispatch_long_unaligned_turn(tmp_path):
 #include "kernels/common/mega_moe_peer_rows.hpp"
 #include "kernels/common/mega_moe_wave_math.hpp"
 #include "runtime/megamoe_udma_plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_peer_cut.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_replica_window.hpp"
 using namespace MegaMoeImpl;
 using U = uint32_t;
 #define __aicore__
 #define __gm__
 constexpr U PipelineTileM = 256, INT_CACHELINE = 8, SYNC_EVENT_ID5 = 5;
-constexpr U expertIdx = 0, expertGlobalRowBegin = 0, rpn = 8, workers = 32, sparseLanes = 4;
+constexpr U expertIdx = 0, expertGlobalRowBegin = 0, rpn = 8, workers = 32;
+U sparseLanes = 4;
 constexpr U winRankAddr = 0, scratch = 0;
 struct { U receiveRows = 24; } context;
 struct { U rankId = 0, worldSize = 16; } common;
@@ -94,14 +96,15 @@ void AtomicAdd(int32_t* ptr, int32_t rows) {
 }
 template<AscendC::HardEvent, U> void SyncFuncStatic() { assert(phase == 2); phase = 3; }
 
-void run(U offset, U n, U peer, U rotation) {
+void run(U offset, U n, U peer, U rotation, U lanes = 4) {
+    sparseLanes = lanes;
     const U limit = offset + n;
     counts.assign((limit / PipelineTileM + 1) * INT_CACHELINE, 0);
     copied.assign(limit, 0);
     queuedPerTile.assign(limit / PipelineTileM + 1, 0);
     params.workspaceInfo.flagDispatchToGmm1Ptr = counts.data();
     for (U owner = 0; owner < workers; ++owner) {
-        const U qp = owner, lanePhase = rotation;
+        const U qp = owner, lanePhase = lanes == 4 ? rotation : 0U;
         publications = flushes = 0;
         batchHasRemote = batchHasLocal = false;
 #include "span.inc"
@@ -112,7 +115,7 @@ void run(U offset, U n, U peer, U rotation) {
             common.rankId, peer, qp, common.worldSize, rpn, workers, sparseLanes, lane);
         if (active) {
             const auto part = peer == common.rankId ? GetBalancedTokenRange(n, owner, workers)
-                                                    : GetBalancedTokenRange(n, (lane + rotation) % 4, 4);
+                                                    : GetBalancedTokenRange(n, (lane + lanePhase) % lanes, lanes);
             const U start = offset + part.start;
             assert(publications == (part.count ? (start + part.count - 1) / PipelineTileM - start / PipelineTileM + 1 : 0));
         } else assert(!publications && !flushes);
@@ -128,6 +131,7 @@ void run(U offset, U n, U peer, U rotation) {
 void test_cross_tile_multipeer_batching() {
     common.rankId = 0;
     common.worldSize = 32;
+    sparseLanes = 4;
     // Two remote peers in the same quartet across Tile 0 (row 0..47) and Tile 1 (row 256..303),
     // 48 rows each => 12 rows/lane => 24 rows total <= receiveRows (24) => MUST merge into 1 flush!
     U peerA = 0, peerB = 0;
@@ -273,8 +277,57 @@ void test_sparse_3octet_replica_window() {
     }
 }
 
+void test_weight_half_zero_collision() {
+    for (U world : {8U, 16U, 32U, 64U, 128U}) {
+        for (U rank = 0; rank < world; ++rank) {
+            for (U peer = 0; peer < world; ++peer) {
+                const U h = MegaMoeUdmaPlan::SparsePeerWeightHalf(rank, peer, 8U);
+                assert(h < 2U && h == MegaMoeUdmaPlan::SparsePeerWeightHalf(peer, rank, 8U));
+            }
+            for (U base = 0; base < world; base += 2U) {
+                const U p0 = GetDispatchPeer(base, rank, world, 8U);
+                const U p1 = GetDispatchPeer(base + 1U, rank, world, 8U);
+                assert(MegaMoeUdmaPlan::SparsePeerWeightHalf(rank, p0, 8U) !=
+                       MegaMoeUdmaPlan::SparsePeerWeightHalf(rank, p1, 8U));
+            }
+        }
+    }
+}
+
+void test_forward_peer_cut_n_exact() {
+    struct VecPrefix {
+        std::vector<int32_t> v;
+        int32_t GetValue(U idx) const { return v[idx]; }
+    };
+    struct VecCounts {
+        VecPrefix prefix;
+        U expertRankBegin;
+        U Get(U p) const {
+            const U idx = expertRankBegin + p;
+            return U(prefix.GetValue(idx)) - (idx ? U(prefix.GetValue(idx - 1U)) : 0U);
+        }
+    };
+    for (U peers : {8U, 16U, 32U, 64U}) {
+        VecCounts c{{}, 0};
+        U acc = 0;
+        for (U p = 0; p < peers; ++p) {
+            U cnt = (p == 0 || p == 3) ? 0U : (p == 1 ? 317U : (p * 13U) % 41U + 1U);
+            acc += cnt;
+            c.prefix.v.push_back(int32_t(acc));
+        }
+        const PeerRowLimits limits = GetPeerRowLimits(c, peers);
+        for (U r = 0; r <= limits.total; r += 37U) {
+            const PeerRowCut a = ForwardPeerCutN(c, limits, peers, r);
+            const PeerRowCut b = GetPeerRowCut(c, peers, limits, r);
+            assert(a.rounds == b.rounds && a.extraPeers == b.extraPeers);
+        }
+    }
+}
+
 int main() {
     test_quartet_hash_balance_and_inverse();
+    test_weight_half_zero_collision();
+    test_forward_peer_cut_n_exact();
     test_cross_tile_multipeer_batching();
     test_sparse_3octet_replica_window();
     common.rankId = 0;
@@ -282,8 +335,8 @@ int main() {
     for (U offset : {0U, 1U, 255U, 256U, 511U})
         for (U n : {0U, 1U, 31U, 255U, 256U, 257U, 32768U, 32769U, 131073U})
             for (U rotation = 0; rotation < 4; ++rotation)
-                run(offset, n, 8U, rotation);
-    run(255U, 32 * 33 * PipelineTileM + 7, 0U, 0U);
+                run(offset, n, 8U, rotation, 4U);
+    run(255U, 32 * 33 * PipelineTileM + 7, 0U, 0U, 4U);
 }
 """
     compiler = shutil.which("g++") or shutil.which("clang++")
@@ -295,7 +348,8 @@ int main() {
     exe = tmp_path / ("sparse_tiles.exe" if os.name == "nt" else "sparse_tiles")
     cmd = [compiler] if compiler else [zig, "c++"]
     repo = Path(__file__).resolve().parents[4]
-    subprocess.run([*cmd, "-std=c++17", "-O2", "-UNDEBUG", f"-I{tmp_path}", f"-I{repo / 'csrc'}",
-                    f"-I{repo / 'experiments/megamoe/csrc'}", str(src_file), "-o", str(exe)],
+    subprocess.run([*cmd, "-std=c++17", "-O2", "-UNDEBUG", f"-I{tmp_path}", f"-I{repo}", f"-I{repo / 'csrc'}",
+                    f"-I{repo / 'experiments/megamoe/csrc'}",
+                    f"-I{repo / 'experiments/megamoe/csrc/kernels/mega_moe/common'}", str(src_file), "-o", str(exe)],
                    check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=15)
