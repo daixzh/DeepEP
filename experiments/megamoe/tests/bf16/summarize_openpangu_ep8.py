@@ -33,7 +33,7 @@ def main():
         }
         gate = [read(root / "gate" / f"{arm}-{r}.json") for r in range(8)]
         assert all(all(i["passed"] for i in g.get("metrics", {}).values()) for g in gate)
-        assert all(g["forward_schedule"] == 1 for g in gate)
+        assert all(g["forward_schedule"] == 0 for g in gate)
         if arm != "off":
             assert all(
                 len(g["metrics"]) == 17 and g["input_sha256"] == read(root / "gate" / f"off-{r}.json")["input_sha256"]

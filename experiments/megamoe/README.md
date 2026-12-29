@@ -37,7 +37,7 @@ BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + �
 
 ```bash
 export DEEPEP_NPU_ARCH=Ascend950 DEEPEP_BUILD_MEGAMOE=ON
-export DEEPEP_MEGAMOE_UDMA=ON DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1
+export DEEPEP_MEGAMOE_UDMA=ON
 export DEEPEP_MEGAMOE_BUILD_MODE=bf16_train DEEPEP_MEGAMOE_TIMER=OFF
 export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/deepep-bf16"
 mkdir -p -m 700 "$DEEPEP_MEGAMOE_OBJECT_CACHE"
@@ -269,7 +269,7 @@ BF16 前反向在框架当前 NPU 流上执行。同一 `SymmBuffer` 切换调�
 
 #### BF16 前向缓冲
 
-前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理固定使用模式 0，训练默认也使用模式 0；训练构建时设置 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1` 可切到模式 1。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
+前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理与训练统一使用交错流水模式（与 W8A8 交错 Wave 调度对齐，不再区分 0/1 编译开关）。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
 
 量化与 BF16 共用专家内的路由索引、peer 映射和行区间计算。量化路径搬运 token 和 scale，BF16 训练搬运 X 和配对的路由权重 p；源 rank 按原 TopK slot 顺序用 FP32 累加各路结果。两者的 SwiGLU 共用数学公式，量化路径使用默认除法，BF16 使用高精度除法。
 

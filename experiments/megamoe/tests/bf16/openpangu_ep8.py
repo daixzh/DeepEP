@@ -119,8 +119,8 @@ def run(args, diagnostic=None):
     _C = _extension()
     timeout = timedelta(seconds=150)
     dist.init_process_group("gloo", timeout=timeout)
-    if dist.get_world_size() != 8 or _C.bf16_forward_schedule != 1:
-        raise ValueError("requires EP8 and training forward schedule 1")
+    if dist.get_world_size() != 8 or _C.bf16_forward_schedule != 0:
+        raise ValueError("requires EP8 and unified interleaved BF16 forward schedule 0")
     hccl = dist.new_group(backend="hccl", timeout=timeout)
     route = np.load(args.routes)
     xids = torch.from_numpy(route["logical_ids"][rank])

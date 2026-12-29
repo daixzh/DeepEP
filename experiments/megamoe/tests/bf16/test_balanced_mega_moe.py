@@ -31,7 +31,7 @@ def arguments():
     parser.add_argument("--topk", type=int, default=2)
     parser.add_argument("--save", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--probability-dtype", choices=("bf16", "fp32"), default="fp32")
-    parser.add_argument("--expect-schedule", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--expect-schedule", type=int, choices=(0,), default=0)
     parser.add_argument("--tile-rows", type=int, default=256)
     parser.add_argument("--min-transfer-rows", type=int, default=256)
     parser.add_argument("--clamp", type=float, default=0.0)

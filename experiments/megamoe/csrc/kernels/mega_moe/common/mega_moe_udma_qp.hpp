@@ -52,13 +52,13 @@ MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
            (t.epWorldSize == 8U || t.epWorldSize == 128U) && t.routeWeightBeforeGmm2;
 }
 
-// Generalized multi-node staged BF16 training transport (paired weight+X GET).
+// Generalized multi-node BF16 training transport (paired weight+X GET).
 // Queue depth is dynamically bounded by Bf16DispatchPairFits(rows, kIndexBatch).
 template <class T>
 MEGA_MOE_UDMA_QP_HD constexpr bool Bf16LargeEpTrainingTransport(const T& t)
 {
     return t.dispatchRanksPerNode > 0U && t.epWorldSize > t.dispatchRanksPerNode &&
-           (t.epWorldSize % t.dispatchRanksPerNode) == 0U && t.forwardSchedule == 1U && t.routeWeightBeforeGmm2;
+           (t.epWorldSize % t.dispatchRanksPerNode) == 0U && t.routeWeightBeforeGmm2;
 }
 
 MEGA_MOE_UDMA_QP_HD constexpr bool Bf16DispatchPairFits(uint32_t rows, uint32_t xRequestLimit)

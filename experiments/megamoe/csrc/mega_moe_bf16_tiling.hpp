@@ -55,7 +55,7 @@ struct MegaMoeBf16TilingData {
     // TopK weights and their gradients: 0=BF16, 1=FP32. GMM operands stay BF16.
     uint32_t topkWeightType{0};
     uint32_t mGroupsPerWave{0};
-    // 0: interleave GMM1/GMM2 Waves; 1: finish local GMM1 before GMM2.
+    // Reserved (always 0: unified interleaved GMM1/GMM2 Wave schedule, aligned with W8A8).
     uint32_t forwardSchedule{0};
     // Training multiplies p before GMM2; inference weights each route during Unpermute.
     uint32_t routeWeightBeforeGmm2{1};

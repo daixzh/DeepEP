@@ -24,7 +24,7 @@ HY4-Flash 的 BF16 优化最初基于 [ba28c4ac](https://github.com/wanhaozhang/
 
 ## 启用条件
 
-使用 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0` 和 `DEEPEP_MEGAMOE_UDMA=ON` 重新编译 Host 和 Device。所有 rank 加载同版 Python 和动态库，在初始化进程前统一设置以下开关。
+使用 `DEEPEP_MEGAMOE_UDMA=ON` 重新编译 Host 和 Device（BF16 前向已统一为交错流水）。所有 rank 加载同版 Python 和动态库，在初始化进程前统一设置以下开关。
 
 ```bash
 export HY4_P0_RELAY=x

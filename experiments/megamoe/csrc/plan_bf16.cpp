@@ -169,7 +169,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
         constexpr uint32_t ranksPerNode = 8;
         const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
         peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
-        if (m == 8192 && !tiling.kimiSiTU && tiling.forwardSchedule == 0 &&
+        if (m == 8192 && !tiling.kimiSiTU &&
             tiling.dispatchRanksPerNode == ranksPerNode &&
             tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
             TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
@@ -204,7 +204,7 @@ torch::Tensor MakeBF16Context(const torch::Tensor& like, void* symmetric_buffer,
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
 {
     using namespace MegaMoeBF16Impl;
-    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave, tiling.forwardSchedule);
+    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave);
     const ForwardTransientWorkspaceLayout transient(tiling.n, tiling.expertPerRank, scratch.hpRows);
     const auto expertWeightBytes = tiling.routeWeightBeforeGmm2 ? TopkWeightBytes(tiling.topkWeightType) : 0U;
     const Wave::ForwardWorkspaceLayout layout(transient.totalBytes, tiling.maxOutputSize, tiling.expertPerRank,
@@ -423,15 +423,13 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
 {
     TORCH_CHECK(address_ != 0, "BF16 Plan has been closed");
     MegaMoeBf16TilingData tiling{};
-    static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
-                  "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
     TORCH_CHECK(!kimi_situ_ || (limit == 0 && save_type != "mxfp8"), "SiTU needs unclipped BF16");
     tiling.kimiSiTU = kimi_situ_ ? 1U : 0U;
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     tiling.udmaStages = udma_stages_;
     tiling.udmaQps = udma_qps_;
-    tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
+    tiling.forwardSchedule = 0U;
     const auto host =
         MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
                        weight_before_gmm2_ ? save_type : "none",

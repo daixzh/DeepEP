@@ -136,7 +136,7 @@ def owner(monkeypatch):
         def close(self):
             events.append("balance close")
 
-    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Native, bf16_forward_schedule=1))
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Native, bf16_forward_schedule=0))
     monkeypatch.setattr(bf16, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
     b = api.SymmBuffer.__new__(api.SymmBuffer)
     b._device, b._lock = torch.device("cpu"), threading.Lock()

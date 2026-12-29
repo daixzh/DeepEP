@@ -240,7 +240,7 @@ PYBIND11_MODULE(_C, module)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.attr("balance_protocol") = 4;
     module.attr("_k3_balanced_situ") = 1;
-    module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
+    module.attr("bf16_forward_schedule") = 0;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),
                py::arg("intermediate"), py::arg("topk"), py::arg("world"), py::arg("local_experts"),
                py::arg("max_recv"), py::arg("need_grad") = true);

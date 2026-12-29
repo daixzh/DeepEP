@@ -14,7 +14,7 @@ def test_replay_is_limited_to_the_hy4_training_contract():
     buffer = SimpleNamespace(save_dispatched_x=True, _udma_stages=31, _replica_weight_udma=False, ranks_per_node=8)
     owner = SimpleNamespace(
         _buffer=buffer, _hy4_relay=True, planner="moonep_rank_proportional",
-        world_size=64, forward_schedule=0, home_experts=8, replica_slots=8,
+        world_size=64, home_experts=8, replica_slots=8,
         hidden=1536, intermediate_hidden=1536, num_topk=16, gradient_return="tile",
         gmm1_save_type="none", fuse_shared_and_redispatch=False,
     )
@@ -26,7 +26,7 @@ def test_replay_is_limited_to_the_hy4_training_contract():
     assert not _hy4_replay_enabled(owner, 8192, False, None)
     assert not _hy4_replay_enabled(owner, 8192, True, object())
     for obj, changes in (
-        (owner, dict(_hy4_relay=False, planner="tile", world_size=8, forward_schedule=1,
+        (owner, dict(_hy4_relay=False, planner="tile", world_size=8,
                      home_experts=4, replica_slots=4, hidden=3584, intermediate_hidden=3072, num_topk=8,
                      gmm1_save_type="bf16", gradient_return="staged", fuse_shared_and_redispatch=True)),
         (buffer, dict(ranks_per_node=4, save_dispatched_x=False, _udma_stages=0, _replica_weight_udma=True)),

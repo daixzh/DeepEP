@@ -93,7 +93,7 @@ def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
     return (
         online_rank and getattr(owner, "_hy4_relay", False) and b.ranks_per_node == 8
         and not getattr(owner, "_k3_situ", False)
-        and owner.planner == "moonep_rank_proportional" and owner.forward_schedule == 0
+        and owner.planner == "moonep_rank_proportional"
         and owner.world_size == 64 and owner.home_experts == owner.replica_slots == 8
         and bs == 8192 and owner.hidden == owner.intermediate_hidden == 1536 and owner.num_topk == 16
         and owner.gmm1_save_type == "none" and owner.gradient_return == "tile"
@@ -442,7 +442,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
 
     @property
     def forward_schedule(self):
-        return int(api._extension().bf16_forward_schedule)
+        return 0
 
     def _validate_inputs(self, bs, *, device_validation=False):
         import torch
@@ -883,7 +883,7 @@ def balanced_bf16_mega_moe(
         hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
         call_key = (signature, online_rank, owner.planner, hy4_replay)
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
-        direct_home = online_rank and (owner.forward_schedule == 1 or hy4_replay)
+        direct_home = online_rank
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None

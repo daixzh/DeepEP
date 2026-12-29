@@ -460,22 +460,20 @@ static void CheckBf16LargeEpTransport()
     using MegaMoeImpl::Bf16DispatchPairFits;
     using MegaMoeImpl::Bf16LargeEpTrainingTransport;
     struct Tiling {
-        uint32_t k, n, topK, dispatchRanksPerNode, epWorldSize, forwardSchedule, routeWeightBeforeGmm2;
+        uint32_t k, n, topK, dispatchRanksPerNode, epWorldSize, routeWeightBeforeGmm2;
     };
     for (const uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
-        for (uint32_t schedule : {0U, 1U}) {
-            for (uint32_t weighted : {0U, 1U}) {
-                const Tiling t{3584, 3584, 8, 8, ep, schedule, weighted};
-                assert(Bf16LargeEpTrainingTransport(t) == (ep > 8U && schedule && weighted));
-                const Tiling general{4096, 4096, 6, 8, ep, schedule, weighted};
-                assert(Bf16LargeEpTrainingTransport(general) == (ep > 8U && schedule && weighted));
-            }
+        for (uint32_t weighted : {0U, 1U}) {
+            const Tiling t{3584, 3584, 8, 8, ep, weighted};
+            assert(Bf16LargeEpTrainingTransport(t) == (ep > 8U && weighted));
+            const Tiling general{4096, 4096, 6, 8, ep, weighted};
+            assert(Bf16LargeEpTrainingTransport(general) == (ep > 8U && weighted));
         }
     }
-    assert(Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1, 1}));
-    assert(Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 4, 32, 1, 1}));
-    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 0, 32, 1, 1}));
-    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 6, 32, 1, 1}));
+    assert(Bf16LargeEpTrainingTransport(Tiling{3584, 6144, 16, 8, 128, 1}));
+    assert(Bf16LargeEpTrainingTransport(Tiling{4096, 3584, 8, 4, 32, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 0, 32, 1}));
+    assert(!Bf16LargeEpTrainingTransport(Tiling{3584, 3584, 8, 6, 32, 1}));
     for (uint32_t rows = 0; rows <= 130; ++rows) {
         assert(Bf16DispatchPairFits(rows, 64) == (rows > 0 && rows + 1 <= 64));
     }
@@ -618,18 +616,17 @@ int main()
         assert(bf16.totalBytes - bf16.rawUpOffset == bf16.rawUpOffset - bf16.rawGateOffset);
         assert(other.totalBytes - other.rawGateOffset == bf16.totalBytes - bf16.rawGateOffset);
     }
-    // Interleaved Hp follows the reused physical slot; staged Hp keeps its logical row.
+    // Unified interleaved Hp follows the reused physical slot.
     constexpr uint32_t slots = MegaMoeImpl::kWaveScratchSlots;
     constexpr uint32_t groupsPerWave = 3;
     constexpr uint64_t rowsPerWave = groupsPerWave * kGroupRows;
     constexpr uint64_t ringRows = slots * rowsPerWave;
-    constexpr ForwardScratch dense(ringRows, groupsPerWave, 0);
-    constexpr ForwardScratch interleaved(ringRows + 1, groupsPerWave, 0), staged(ringRows + 1, groupsPerWave, 1);
+    constexpr ForwardScratch dense(ringRows, groupsPerWave);
+    constexpr ForwardScratch interleaved(ringRows + 1, groupsPerWave);
     static_assert(dense.slotRows == 0 && dense.Row(slots - 1, ringRows - rowsPerWave, ringRows - 1) == ringRows - 1);
     static_assert(interleaved.rows == ringRows && interleaved.hpRows == ringRows);
-    static_assert(staged.rows == ringRows && staged.hpRows == ringRows + 1);
-    static_assert(interleaved.Row(slots, ringRows, ringRows) == 0 && staged.Row(slots, ringRows, ringRows) == 0);
-    static_assert(interleaved.HpRow(0, ringRows) == 0 && staged.HpRow(0, ringRows) == ringRows);
+    static_assert(interleaved.Row(slots, ringRows, ringRows) == 0);
+    static_assert(interleaved.HpRow(0, ringRows) == 0);
     for (uint32_t sourceRows : {1U, 128U, 768U, 769U, 4096U, 49152U, 65536U}) {
         for (uint32_t capacity : {0U, 1U, 767U, 768U, 4096U, 24576U, 49152U, 65536U}) {
             constexpr uint32_t groups = 3;
