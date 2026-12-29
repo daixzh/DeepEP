@@ -27,6 +27,8 @@ def arguments(argv=None):
     parser.add_argument("--proportional", action="store_true", help="Exercise source-proportional rank planning")
     parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
+    parser.add_argument("--compact-replica-weights", action="store_true")
+    parser.add_argument("--expert-backward-stages", nargs="+", choices=("swiglu", "dw", "dx"))
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
@@ -52,9 +54,20 @@ def arguments(argv=None):
     add_training_options(parser)
     args = parser.parse_args(argv)
     args.training = {k: v for k, v in training_options(args).items() if v}
+    if args.compact_replica_weights:
+        if not args.fuse_shared_and_redispatch:
+            parser.error("--compact-replica-weights requires --fuse-shared-and-redispatch")
+        args.training["compact_replica_weights"] = True
+    stages = args.expert_backward_stages
+    if stages:
+        if not args.expert_backward_pipeline or len(set(stages)) != len(stages):
+            parser.error("stage selection requires --expert-backward-pipeline and distinct stages")
+        args.training["expert_backward_stages"] = tuple(stages)
     if args.training:
-        if not args.proportional or args.fuse_shared_and_redispatch or args.gradient_return != "tile":
-            parser.error("training options require --proportional, tile gradients and no fused shared expert")
+        if not args.proportional or args.gradient_return != "tile":
+            parser.error("training options require --proportional and tile gradients")
+        if args.fuse_shared_and_redispatch and (args.source_replay or args.x_relay):
+            parser.error("shared redispatch cannot use --source-replay or --x-relay")
         if args.expect_schedule != 0:
             parser.error("training options require --expect-schedule 0")
         require_training_config(parser, args, args.save, int(os.environ.get("WORLD_SIZE", 1)), args.ranks_per_node)
@@ -190,10 +203,6 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             )
         elif balanced:
             balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp)
-            if args.training:
-                from replay_checks import check_training
-
-                check_training(y, buffer)
         else:
             bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp)
             if shared:
@@ -203,6 +212,20 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 if args.clamp > 0:
                     gate, up = gate.clamp_max(args.clamp), up.clamp(-args.clamp, args.clamp)
                 y = y + F.linear((F.silu(gate) * up).bfloat16(), shared[1][0])
+        if balanced and args.training:
+            from replay_checks import check_training
+
+            check_training(y, buffer)
+            if fused:
+                ctx = y.grad_fn
+                if buffer.in_kernel_backward_restore or not buffer.redispatch_x or ctx.call.online_plan is not None:
+                    raise AssertionError("shared pipeline did not use admitted placement and pre-backward restore")
+                if ctx.call.direct_home != args.compact_replica_weights or (
+                    ctx.call.direct_home and ctx.call.execution
+                ):
+                    raise AssertionError("shared replica layout mismatch")
+                if buffer.expert_backward_stages != args.training.get("expert_backward_stages"):
+                    raise AssertionError("shared backward stages mismatch")
         return y
 
     try:

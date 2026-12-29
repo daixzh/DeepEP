@@ -58,6 +58,8 @@ class _BalancedCall:
     weight_version: int | None = None
     shared_width: int = 0
     recompute_shared: bool = False
+    expert_backward_mask: int = 7
+    compact_replica_weights: bool = False
 
 
 def _receive_capacity(tokens, topk, world, home, replicas, planner):
@@ -96,12 +98,34 @@ def _check_destinations(destinations, inputs):
         spans.append((begin, end))
 
 
+_EXPERT_STAGES = ("swiglu", "dw", "dx")
+
+
+def _expert_mask(pipeline, stages):
+    if stages is None:
+        return 7
+    if not pipeline or not isinstance(stages, (list, tuple)) or not stages:
+        raise ValueError("expert_backward_stages requires expert_backward_pipeline and a nonempty list of stages")
+    mask = 0
+    for stage in stages:
+        if not isinstance(stage, str) or stage not in _EXPERT_STAGES:
+            raise ValueError("expert_backward_stages accepts only swiglu, dw and dx")
+        bit = 1 << _EXPERT_STAGES.index(stage)
+        if mask & bit:
+            raise ValueError("duplicate expert_backward_stages entry")
+        mask |= bit
+    return mask
+
+
 def _training_options(
     source_replay,
     expert_backward_pipeline,
     x_relay,
     *,
     fused,
+    redispatch_x,
+    compact_replica_weights,
+    async_dispatch,
     planner,
     need_grad,
     save_mode,
@@ -112,9 +136,9 @@ def _training_options(
     world,
     ranks_per_node,
 ):
-    # The existing fused shared-expert path owns its replay; it uses neither
-    # the split payload nor the compact preloaded replica weights.
+    # Fused experts use the shared replay protocol even when weights are preloaded.
     for name, value in (
+        ("compact_replica_weights", compact_replica_weights),
         ("source_replay", source_replay),
         ("expert_backward_pipeline", expert_backward_pipeline),
         ("x_relay", x_relay),
@@ -122,12 +146,16 @@ def _training_options(
         if type(value) is not bool:
             raise TypeError(f"{name} must be bool")
     options = api._TrainingOptions(source_replay, expert_backward_pipeline, x_relay)
-    if not any(options):
+    if not any(options) and not compact_replica_weights:
         return options
-    if fused or planner != "moonep_rank_proportional" or zero_copy or replica_weight_udma:
+    if compact_replica_weights and not fused:
+        raise ValueError("compact_replica_weights requires shared fusion; source_replay already uses compact weights")
+    if fused and (source_replay or x_relay or not redispatch_x or async_dispatch):
         raise ValueError(
-            "training options require online proportional planning without shared fusion, VMM or weight UDMA"
+            "shared fusion training options require redispatch_x without source_replay, x_relay or async_dispatch"
         )
+    if planner != "moonep_rank_proportional" or zero_copy or replica_weight_udma:
+        raise ValueError("training options require online proportional planning without VMM or weight UDMA")
     if not need_grad or save_mode != "none" or gradient_return != "tile":
         raise ValueError("training options require gradients, gmm1_save_type='none' and tile gradients")
     if udma_stages not in (None, 31):
@@ -204,8 +232,9 @@ class BalancedBF16Buffer:
     to request asynchronous UDMA GET when ForwardDispatch UDMA and spare QPs are available.
 
     redispatch_x controls the existing fused shared-expert path only.
-    For non-fused online planning opt in to source replay (source_replay), expert
-    scheduling (expert_backward_pipeline) and node proxies (x_relay).
+    expert_backward_pipeline enables swiglu, dw and dx by default. Select a
+    subset with expert_backward_stages. Fused redispatch can independently
+    preload compact_replica_weights. source_replay and x_relay are non-fused only.
     Set the same options on every rank when constructing the buffer.
     """
 
@@ -231,6 +260,8 @@ class BalancedBF16Buffer:
         redispatch_x: bool = True,
         source_replay: bool = False,
         expert_backward_pipeline: bool = False,
+        expert_backward_stages: tuple[str, ...] | list[str] | None = None,
+        compact_replica_weights: bool = False,
         x_relay: bool = False,
         gradient_return: str = "tile",
         in_kernel_backward_restore: bool = True,
@@ -339,6 +370,9 @@ class BalancedBF16Buffer:
                 expert_backward_pipeline,
                 x_relay,
                 fused=fuse_shared_and_redispatch,
+                redispatch_x=redispatch_x,
+                compact_replica_weights=compact_replica_weights,
+                async_dispatch=async_dispatch,
                 planner=planner,
                 need_grad=need_grad,
                 save_mode=gmm1_save_type,
@@ -349,7 +383,12 @@ class BalancedBF16Buffer:
                 world=world,
                 ranks_per_node=ranks_per_node,
             )
-            if any(training):
+            backward_mask = _expert_mask(expert_backward_pipeline, expert_backward_stages)
+            if any(training) or compact_replica_weights:
+                if (fuse_shared_and_redispatch or backward_mask != 7) and not getattr(
+                    api._extension(), "bf16_shared_pipeline", False
+                ):
+                    raise RuntimeError("rebuild the BF16 wheel with shared pipeline support")
                 if api._extension().bf16_forward_schedule != 0:
                     raise ValueError(
                         "balanced training options require a rebuild with DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0"
@@ -357,7 +396,7 @@ class BalancedBF16Buffer:
                 udma_stages = 31
                 # Per-expert dX needs dZ readiness in physical slot order, not
                 # the dynamic replica order used by in-kernel weight restore.
-                if training.source_replay or training.expert_backward_pipeline:
+                if training.source_replay or training.expert_backward_pipeline or compact_replica_weights:
                     in_kernel_backward_restore = False
             if type(async_dispatch) is not bool:
                 raise TypeError("async_dispatch must be bool")
@@ -394,6 +433,8 @@ class BalancedBF16Buffer:
             udma_stages,
             replica_weight_udma,
         )
+        if error is None and (compact_replica_weights or expert_backward_stages is not None):
+            signature += (compact_replica_weights, backward_mask)
         if shared_gmm1_save_type != "bf16" or async_dispatch:
             signature += (shared_gmm1_save_type, async_dispatch)
         if symmetric_weight_layers:
@@ -468,6 +509,9 @@ class BalancedBF16Buffer:
         self.redispatch_x = redispatch_x
         self.source_replay = training.source_replay
         self.expert_backward_pipeline = expert_backward_pipeline
+        self.expert_backward_stages = tuple(expert_backward_stages) if expert_backward_stages is not None else None
+        self._expert_backward_mask = backward_mask
+        self.compact_replica_weights = compact_replica_weights
         self.x_relay = x_relay
         self.async_dispatch = async_dispatch
         self._slot_lock = RLock()
@@ -851,9 +895,11 @@ def balanced_bf16_mega_moe(
         separate = shared_x is not None or shared_out is not None
         fused = owner.fuse_shared_and_redispatch
         training = getattr(b, "_training_options", api._TrainingOptions())
+        compact = getattr(owner, "compact_replica_weights", False)
+        preload = training.source_replay or compact
         try:
-            if any(training):
-                if plan is not None or peer_home_weights is not None or k3_situ or fused:
+            if any(training) or compact:
+                if plan is not None or peer_home_weights is not None or k3_situ:
                     raise ValueError("balanced training options require online planning without fixed or peer weights")
                 if (
                     owner.planner != "moonep_rank_proportional"
@@ -861,6 +907,8 @@ def balanced_bf16_mega_moe(
                     or owner.gmm1_save_type != "none"
                 ):
                     raise ValueError("recreate the balanced buffer before changing its training configuration")
+                if fused and (training.source_replay or training.x_relay or not owner.redispatch_x):
+                    raise ValueError("shared fusion requires native redispatch_x")
                 if training.source_replay and owner.dispatch_rebuilder is not None:
                     raise ValueError("clear dispatch_rebuilder when source_replay is enabled")
             b._runtime.ensure_alive()
@@ -879,8 +927,10 @@ def balanced_bf16_mega_moe(
             if weight_layout not in ("canonical", "megatron"):
                 raise ValueError("weight_layout must be canonical or megatron")
             megatron = weight_layout == "megatron"
-            if megatron and (training.source_replay or training.expert_backward_pipeline):
-                raise ValueError("source_replay and expert_backward_pipeline require canonical routed weights")
+            if megatron and (preload or training.expert_backward_pipeline):
+                raise ValueError(
+                    "source_replay, compact weights and expert_backward_pipeline require canonical routed weights"
+                )
             a, d = _weight_shapes(home, h, f, megatron)
             shared_megatron = False
             for name, weight, shape in (("W1", l1_weights, a), ("W2", l2_weights, d)):
@@ -1036,12 +1086,13 @@ def balanced_bf16_mega_moe(
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
         call_key = (signature, online_rank, owner.planner, training)
-        direct_home = online_rank and (owner.forward_schedule == 1 or training.source_replay)
+        direct_home = online_rank and (owner.forward_schedule == 1 or preload)
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
-        defer_status = direct_home and (fused or async_home)
+        # Compact restore reads the admitted map before the routed kernel is launched.
+        defer_status = direct_home and not preload and (fused or async_home)
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
@@ -1060,7 +1111,7 @@ def balanced_bf16_mega_moe(
                     l2_weights,
                     direct_home=direct_home,
                     peer_home_weights=peer_home_weights,
-                    source_replay=training.source_replay,
+                    preload_replicas=preload,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -1104,6 +1155,8 @@ def balanced_bf16_mega_moe(
                 peer_home_weights,
                 rank_launch,
                 training=training,
+                expert_backward_mask=getattr(owner, "_expert_backward_mask", 7),
+                compact_replica_weights=compact,
                 weight_grad_out=weight_grad_out,
                 provider=backward_weights_provider,
                 weight_version=weight_version,

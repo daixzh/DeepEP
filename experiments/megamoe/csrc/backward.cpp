@@ -37,7 +37,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights,
                                   bool restoreReplicasInKernel, c10::optional<torch::Tensor> peerHomeWeights,
                                   c10::optional<std::vector<torch::Tensor>> weightGradOut,
-                                  c10::optional<double> sharedActivationClamp)
+                                  c10::optional<double> sharedActivationClamp, int64_t expertBackwardMask)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -108,13 +108,21 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                                    c10_npu::getCurrentNPUStream());
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
+    TORCH_CHECK(shared.empty() || !(tiling.bf16Switches & kMegaMoeBf16XRelay), "shared experts cannot use X relay");
     TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay) ||
                     (sourceReplay && compactReplicaWeights && shared.empty() && !restoreReplicasInKernel),
                 "source replay requires source X and preloaded compact weights");
-    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) ||
-                    (!restoreReplicasInKernel && shared.empty() && weightLayout.transW),
-                "expert backward pipeline requires canonical weights restored before backward");
-    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
+    const bool pipeline = tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline;
+    TORCH_CHECK(expertBackwardMask > 0 && expertBackwardMask <= 7 && (pipeline || expertBackwardMask == 7),
+                "invalid expert backward stages for this plan");
+    if (pipeline) {
+        TORCH_CHECK(!restoreReplicasInKernel && weightLayout.transW && (shared.empty() || sourceReplay),
+                    "expert backward pipeline requires canonical preloaded weights and shared redispatch when fused");
+        // The shared kernel finishes its own replay and publishes dY before the routed pipeline starts.
+        tiling.bf16Switches |= ExpertBackwardStages(static_cast<uint32_t>(expertBackwardMask));
+    }
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights,
+                    !shared.empty() && sourceReplay && !restoreReplicasInKernel && !peerHomeWeights);
     SharedBF16Launch local(shared, gradY, sharedActivationClamp.value_or(swigluLimit), true, recomputeShared);
     tiling.shared = local.args;
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
@@ -172,7 +180,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                 "invalid MegaMoe BF16 backward workspace initialization range");
     // Source replay should release the routed scratch before the next forward.
     // Keep the in-kernel control clear under both allocation policies.
-    const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay);
+    const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay) &&
+                           !(compactReplicaWeights && !shared.empty() && tiling.forwardSchedule == 0);
     torch::Tensor transientWorkspace;
     auto& arena = keepArena ? backward_workspace_ : transientWorkspace;
     if (!arena.defined() || arena.device() != gradY.device() ||

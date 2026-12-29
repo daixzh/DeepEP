@@ -4,23 +4,29 @@
 
 ## 配置
 
-下表适用于不融合共享专家的在线比例规划训练。
+下表适用于在线比例规划训练。启用共享融合时，路由专家使用原生重分发，不能启用独立的源输入回放或跨节点中转。
 
 | 构造参数 | 默认行为 | 开启后的行为 |
 | --- | --- | --- |
 | `source_replay` | 关闭 | 保存分发前的 X，反向重新分发。直接读取 Home 权重，前反向按需恢复紧凑副本，使用独立的 X 和 dY 区域 |
 | `expert_backward_pipeline` | 关闭 | 均衡 SwiGLU 反向行数。在有副本梯度映射且满足内核条件时，按专家 dZ 就绪顺序推进 dX，并按实际行数和矩阵分块调度 dW |
+| `expert_backward_stages` | `None` | 开启流水后默认启用全部阶段。可传入非空且不重复的列表或元组，从 `swiglu`（按行均衡）、`dw`（权重梯度分块均衡）、`dx`（逐专家输入梯度）中选择 |
+| `compact_replica_weights` | 关闭 | 共享融合、原生重分发时，直接读取 Home 权重，只为副本槽分配执行权重。可独立于反向流水开启 |
 | `x_relay` | 关闭 | 将 X 分段发给各远端节点的代理，再由目的卡在节点内合并连续行读取。仅当反向也重分发 X 时才中转反向 X。dY 保持直传 |
 
 ### 兼容性
 
-`redispatch_x` 继续控制融合共享专家时的原生重分发，默认开启。非融合时，即使显式传入 `redispatch_x=True`，也不会开启新增路径。启用 `fuse_shared_and_redispatch` 时应关闭表中的三项。
+`redispatch_x` 继续控制融合共享专家时的原生重分发，默认开启。非融合时，即使显式传入 `redispatch_x=True`，也不会开启新增路径。启用 `fuse_shared_and_redispatch` 时应关闭 `source_replay` 和 `x_relay`。非共享融合的紧凑副本由 `source_replay` 负责，不需要也不能再设置 `compact_replica_weights=True`。
 
 BF16 训练要求 `api_protocol=7` 和 `balance_protocol=4`。从旧版升级时请重新构建并安装完整 wheel。此前使用 `HY4_P0_RELAY=x` 的调用方应移除该环境变量，并在每个 rank 显式设置所需参数。旧变量仅触发迁移提示，不参与调度。单机只启用回放和反向流水时，应保持 `x_relay=False`。
 
 ### 共享专家输入和裁剪
 
-使用单独的共享专家输入时，设置 `fuse_shared_and_redispatch=True`，在调用 `balanced_bf16_mega_moe` 时传入 `shared_x`、`shared_l1_weights` 和 `shared_l2_weights`。返回值为路由输出和共享输出。反向回放的是路由输入，两个分支的输入宽度可以不同。使用共享融合时，不可同时开启 `expert_backward_pipeline` 或 `x_relay`。
+使用单独的共享专家输入时，设置 `fuse_shared_and_redispatch=True`，在调用 `balanced_bf16_mega_moe` 时传入 `shared_x`、`shared_l1_weights` 和 `shared_l2_weights`。返回值为路由输出和共享输出。反向回放的是路由输入，两个分支的输入宽度可以不同。共享融合与反向流水或紧凑副本组合时，设置 `redispatch_x=True`、`async_dispatch=False`。扩展必须提供 `bf16_shared_pipeline` 能力。
+
+共享融合的重分发仍使用原来的 X、dY 发布顺序。紧凑模式先确认规划成功，再按物理映射预载副本。反向在调用流恢复权重，不使用核内异步恢复。逐专家 dX 沿用就绪标志和 Gate 复用条件，没有副本梯度映射或形状不符时退回原先的全局等待。选择阶段表示允许相应调度，实际命中仍需结合路由和设备计时确认。
+
+可使用 `tests/bf16/test_balanced_mega_moe.py` 的 `--proportional --save none --expect-schedule 0 --fuse-shared-and-redispatch --expert-backward-pipeline --compact-replica-weights` 验证组合。追加 `--expert-backward-stages swiglu dw` 可单独验证两项均衡。
 
 `activation_clamp` 控制路由专家。新增的 `shared_activation_clamp` 控制共享专家，前反向保持相同设置。省略或传入 `None` 时沿用路由阈值，传入 `0.0` 时关闭共享专家裁剪。正阈值限制 Gate 上界和 Up 的正负范围。独立阈值需要匹配版本的 Python 和 BF16 扩展。
 
@@ -41,16 +47,16 @@ export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0
 export DEEPEP_MEGAMOE_UDMA=ON
 ```
 
-BF16 训练默认构建模式 1。表中三个选项使用模式 0 的交错调度，启用前请按上面的参数重新构建并安装。运行时设置环境变量不会切换已编译的调度。不启用这三个选项时，原有模式 1 的行为不变。
+BF16 训练默认构建模式 1。表中选项使用模式 0 的交错调度，启用前请按上面的参数重新构建并安装。运行时设置环境变量不会切换已编译的调度。不启用这些选项时，原有模式 1 的行为不变。
 
-上游的 `planner_mode` 和 `locality_quota` 可与这三个选项一起配置，默认分别为 `"default"` 和 `False`。所有 rank 必须使用相同的规划参数。偏载通信分段开关 `DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT` 沿用上游默认值，可单独设为 `0` 关闭，不改变回放、反向流水或中转设置。
+上游的 `planner_mode` 和 `locality_quota` 可与这些选项一起配置，默认分别为 `"default"` 和 `False`。所有 rank 必须使用相同的规划参数。偏载通信分段开关 `DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT` 沿用上游默认值，可单独设为 `0` 关闭，不改变回放、反向流水或中转设置。
 
 开启表中任意选项时，需满足以下条件。
 
 - 使用 `planner="moonep_rank_proportional"` 在线规划、BF16 SwiGLU。`hidden` 和 `intermediate_hidden` 为 256 的正整数倍，TopK 为 1 到 32 且不大于逻辑专家数。仍须满足底层 BF16 内核的 UB、路由和容量约束。
 - 支持 EP8、16、32、64、128。每卡 Home 专家与副本槽数量相等，每类 1 至 32 个，全组物理槽不超过 2048。
-- 使用 `gmm1_save_type="none"`、`gradient_return="tile"`。省略 `udma_stages` 时采用全部五个阶段，显式设置时须为 31。关闭副本权重 UDMA、VMM 和共享专家融合，不传固定计划或远端 Home 权重。
-- 开启回放或逐专家反向流水时，路由专家使用 `weight_layout="canonical"`，由调用流在反向前恢复副本权重，自动关闭核内恢复。开启回放时不要设置外部 `dispatch_rebuilder`。
+- 使用 `gmm1_save_type="none"`、`gradient_return="tile"`。省略 `udma_stages` 时采用全部五个阶段，显式设置时须为 31。关闭副本权重 UDMA 和 VMM，不传固定计划或远端 Home 权重。
+- 开启源输入回放、紧凑副本或逐专家反向流水时，路由专家使用 `weight_layout="canonical"`，由调用流在反向前恢复副本权重，自动关闭核内恢复。开启回放时不要设置外部 `dispatch_rebuilder`。
 - 中转要求 EP 跨至少两个节点，同节点 rank 连续，`ranks_per_node` 须为正且整除 EP。每个源 rank 在远端节点选择本地序号相同的代理。单机保持 `x_relay=False`。
 
 #### 形状与调度

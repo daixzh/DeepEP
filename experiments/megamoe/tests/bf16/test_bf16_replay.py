@@ -11,11 +11,12 @@ autograd = import_module("deep_ep_experimental.megamoe._balanced_autograd")
 balancing = import_module("deep_ep_experimental.megamoe.balancing")
 
 
-def capture_options(monkeypatch, *, world=8, homes=8, width=4, schedule=0, **kwargs):
+def capture_options(monkeypatch, *, world=8, homes=8, width=4, schedule=0, shared_pipeline=True, **kwargs):
     """Use the public constructor, stopping just before device allocation."""
     captured = {}
     native = SimpleNamespace(
         bf16_forward_schedule=schedule,
+        bf16_shared_pipeline=shared_pipeline,
         balance_protocol=4,
         max_balance_ep_ranks=128,
         bf16_balance_buffer_size=lambda *a: 0,
@@ -203,7 +204,9 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
         )
 
     def run():
-        execution = autograd.prepare_execution(owner, True, mapping, w1, w2, direct_home=replay, source_replay=replay)
+        execution = autograd.prepare_execution(
+            owner, True, mapping, w1, w2, direct_home=replay, preload_replicas=replay
+        )
         assert execution[0] is scratch[0] and execution[1] is scratch[1]
         call = balancing._BalancedCall(8, 0.0, "none", True, execution, direct_home=replay, training=options)
         native = SimpleNamespace(forward=forward, backward=backward)
@@ -226,6 +229,190 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
         assert torch.all(tensor.grad == 2)
 
 
+@pytest.mark.parametrize("world", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize("compact,pipeline", [(True, False), (False, True), (True, True)])
+def test_shared_options_are_collective(monkeypatch, world, compact, pipeline):
+    settings = dict(fuse_shared_and_redispatch=True, expert_backward_pipeline=pipeline, world=world)
+    config = capture_options(monkeypatch, compact_replica_weights=compact, **settings)
+    assert not config["save_dispatched_x"]
+    assert config["udma_stages"] == 31
+    assert config["_training_options"] == balancing.api._TrainingOptions(False, pipeline, False)
+    if compact:
+        assert config["signature"] != capture_options(monkeypatch, **settings)["signature"]
+    if pipeline:
+        a = capture_options(monkeypatch, expert_backward_stages=["swiglu", "dw"], **settings)
+        b = capture_options(monkeypatch, expert_backward_stages=["dx"], **settings)
+        assert a["signature"] != b["signature"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(shared_pipeline=False),
+        dict(schedule=1),
+        dict(redispatch_x=False),
+        dict(async_dispatch=True),
+        dict(source_replay=True),
+        dict(x_relay=True),
+        dict(replica_weight_udma=True),
+        dict(udma_stages=1),
+        dict(gmm1_save_type="bf16"),
+        dict(gradient_return="staged"),
+        dict(expert_backward_stages=["dw", "dw"]),
+        dict(expert_backward_stages=[]),
+        dict(expert_backward_stages="dx"),
+        dict(expert_backward_stages=["invalid"]),
+        dict(expert_backward_stages=["dx"], expert_backward_pipeline=False),
+        dict(compact_replica_weights=1),
+        dict(compact_replica_weights=True, fuse_shared_and_redispatch=False),
+    ],
+)
+def test_shared_pipeline_contract(monkeypatch, invalid):
+    settings = dict(fuse_shared_and_redispatch=True, expert_backward_pipeline=True)
+    with pytest.raises(ValueError):
+        capture_options(monkeypatch, **{**settings, **invalid})
+
+
+@pytest.mark.parametrize("replicas", [False, True])
+@pytest.mark.parametrize("compact,mask", [(c, m) for c in (False, True) for m in range(int(not c), 8)])
+def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask):
+    """Use the public forward and real autograd with CPU stand-ins for the planner and kernels."""
+    import threading
+    from deep_ep_experimental.megamoe import _bf16
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    owner = object.__new__(balancing.BalancedBF16Buffer)
+    owner.hidden = owner.intermediate_hidden = 64
+    owner.fuse_shared_and_redispatch = owner.redispatch_x = owner.need_grad = True
+    owner.gmm1_save_type = "none"
+    owner.gradient_return = "tile"
+    owner.planner = "moonep_rank_proportional"
+    monkeypatch.setattr(balancing.api, "_extension", lambda: SimpleNamespace(bf16_forward_schedule=0))
+    owner._sequence = 0
+    owner.home_experts = owner.replica_slots = 1
+    owner.physical_slots = 2
+    owner.max_recv_tokens = 16
+    owner.dispatch_rebuilder = None
+    owner.in_kernel_backward_restore = False
+    owner.compact_replica_weights = compact
+    stages = [name for i, name in enumerate(("swiglu", "dw", "dx")) if mask & (1 << i)]
+    owner._expert_backward_mask = balancing._expert_mask(bool(mask), stages or None)
+    owner._validate_inputs = lambda *a, **kw: None
+    owner._buffer = SimpleNamespace(
+        _runtime=SimpleNamespace(ensure_alive=lambda: None, use_bf16_caller_stream=lambda: None),
+        _lock=threading.Lock(),
+        _device=torch.device("cpu"),
+        save_dispatched_x=False,
+        _training_options=balancing.api._TrainingOptions(False, bool(mask), False),
+    )
+    owner.topk_idx = torch.zeros((2, 1), dtype=torch.int32)
+    events = []
+
+    def plan(bs, outputs, signature, weights):
+        events.append("admit")
+        outputs[1][0, 1] = 1 if replicas else -1
+        return SimpleNamespace(is_identity=not replicas)
+
+    def restore(a, b, mapping, u, v):
+        assert replicas and mapping[0, 1] == 1
+        events.append("restore")
+        u.copy_(a)
+        v.copy_(b)
+
+    owner._rank_plan = plan
+    owner._balance = SimpleNamespace(
+        base_offset=16,
+        aic_workers=32,
+        restore_replica_weights=restore,
+        rank_outputs=lambda ids: (ids, torch.zeros((1, 2), dtype=torch.int32), None),
+        rank_control=lambda *args: torch.tensor(0),
+        make_forward_descriptor=lambda *args: torch.ones(1),
+        publish_weights=lambda *a: None,
+    )
+
+    def forward(out, src, ids, p, u, v, cap, limit, mode, timer, save_x, desc, shared, **kw):
+        events.append("forward")
+        assert not save_x and (desc is not None) == (replicas and not compact)
+        assert len(shared) == 5 and shared[0].shape == (2, 128)
+        assert kw["shared_activation_clamp"] == 0 and limit == 10
+        assert kw.get("compact_replica_weights", False) == compact
+        assert u.size(0) == v.size(0) == (1 if compact else 2)
+        assert ("home_weights" in kw) == compact
+        assert "planner_status" not in kw
+        shared[4].copy_(shared[0])
+        return SimpleNamespace(y=out.copy_(src), counts=ids, saved_state=torch.empty(0), dispatch_output=None)
+
+    def backward(dy, p, u, v, counts, saved, dispatch, *args, **kw):
+        events.append("backward")
+        assert dispatch.shape == dy.shape == (2, 64)
+        assert kw["source_replay"] and kw["shared_activation_clamp"] == 0
+        assert not kw.get("restore_replicas_in_kernel", False)
+        assert kw.get("expert_backward_mask", 7) == (mask or 7)
+        assert kw.get("compact_replica_weights", False) == compact
+        assert len(args) == (7 if replicas else 4)
+        a, b = kw.get("home_weights", (u[:1], v[:1]))
+        assert torch.all(a == dispatch[0, 0]) and torch.all(b == dispatch[0, 0])
+        if replicas:
+            assert torch.equal(u[-1:], a) and torch.equal(v[-1:], b)
+        sx, _, _, _, ds1, ds2, sdy, sdx = kw["shared"]
+        assert sx.shape == (2, 128) and sx[0, 0] == dispatch[0, 0] + 2
+        ds1.fill_(1)
+        ds2.fill_(1)
+        sdx.copy_(sdy)
+        if replicas:
+            grads = kw.get("weight_grad_out", (torch.empty_like(a), torch.empty_like(b)))
+        else:
+            assert "weight_grad_out" not in kw
+            grads = [t.new_empty((2, *t.shape[1:])) for t in (a, b)]
+        for grad in grads:
+            grad.fill_(1)
+            grad[1:].fill_(99)
+        return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.ones_like(p), dw1=grads[0], dw2=grads[1])
+
+    native = SimpleNamespace(forward=forward, backward=backward)
+    monkeypatch.setattr(_bf16, "prepare_plan", lambda *a: native)
+    runs = []
+    for value in (3, 5):
+
+        def operand(*shape, val=value):
+            return torch.full(shape, val, dtype=torch.bfloat16, requires_grad=True)
+
+        owner.x = operand(2, 64)
+        owner.topk_weights = torch.ones(2, 1, requires_grad=True)
+        w1, w2 = operand(1, 128, 64), operand(1, 64, 64)
+        sx, sw1, sw2 = operand(2, 128, val=value + 2), operand(1, 128, 128), operand(1, 128, 64)
+        destinations = tuple(torch.zeros_like(t) for t in (w1, w2, sw1, sw2)) if value == 5 else None
+        out, sout = balancing.balanced_bf16_mega_moe(
+            torch.empty_like(owner.x),
+            w1,
+            w2,
+            owner,
+            shared_x=sx,
+            shared_l1_weights=sw1,
+            shared_l2_weights=sw2,
+            activation_clamp=10.0,
+            shared_activation_clamp=0.0,
+            weight_grad_out=destinations,
+        )
+        assert out.grad_fn.call.training.source_replay is False
+        if compact:
+            assert out.grad_fn.call.execution is None
+        runs.append((out, sout, (owner.x, owner.topk_weights, sx), (w1, w2, sw1, sw2), destinations))
+    for out, sout, inputs, weights, destinations in reversed(runs):
+        (out.float().sum() + sout.float().sum()).backward()
+        assert all(torch.all(t.grad == 1) for t in inputs)
+        if destinations:
+            assert all(t.grad is None for t in weights)
+            assert all(torch.all(t == 1) and t._version > 0 for t in destinations)
+        else:
+            assert all(torch.all(t.grad == 1) for t in weights)
+    assert (
+        events
+        == (["admit"] + ["restore"] * int(compact and replicas) + ["forward"]) * 2
+        + (["restore"] * int(replicas) + ["backward"]) * 2
+    )
+
+
 def test_replay_runners_require_the_optimized_path(monkeypatch):
     from test_balanced_mega_moe import arguments
     from test_mega_moe import make_buffer, parse_args
@@ -235,6 +422,12 @@ def test_replay_runners_require_the_optimized_path(monkeypatch):
     shape = "--hidden 1536 --ffn 1536 --seq 512 --topk 16".split()
     options = shape + "--home 8 --replica-slots 8 --proportional --save none --expect-schedule 0".split()
     assert not arguments(options).source_replay
+    shared = options + ["--fuse-shared-and-redispatch", "--compact-replica-weights"]
+    assert arguments(shared).training == {"compact_replica_weights": True}
+    selected = arguments(shared + ["--expert-backward-pipeline", "--expert-backward-stages", "swiglu", "dw"])
+    assert selected.training["expert_backward_stages"] == ("swiglu", "dw")
+    with pytest.raises(SystemExit):
+        arguments(shared + ["--x-relay"])
     options.append("--source-replay")
     assert arguments(options).source_replay
     with pytest.raises(SystemExit):

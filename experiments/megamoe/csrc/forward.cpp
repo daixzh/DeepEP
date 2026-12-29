@@ -254,10 +254,15 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         at::assert_no_overlap(out, *replicaDescriptor);
     }
 
+    TORCH_CHECK(shared.empty() || !(tiling.bf16Switches & kMegaMoeBf16XRelay), "shared experts cannot use X relay");
     TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay) ||
                     (!saveDispatchedX && compactReplicaWeights && shared.empty()),
                 "source replay requires compact preloaded weights without a saved dispatch or shared expert");
-    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
+    TORCH_CHECK(shared.empty() || !(tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) ||
+                    (!saveDispatchedX && weightLayout.transW),
+                "shared expert backward pipeline requires redispatch and canonical weights");
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights,
+                    !shared.empty() && !saveDispatchedX && !replicaDescriptor && !plannerStatus);
     for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);

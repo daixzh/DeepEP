@@ -16,6 +16,7 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     module.attr("api_protocol") = 7;
+    module.attr("bf16_shared_pipeline") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
     module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
     module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
@@ -168,7 +169,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
              py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false,
              py::arg("peer_home_weights") = c10::nullopt, py::arg("weight_grad_out") = c10::nullopt,
-             py::arg("shared_activation_clamp") = c10::nullopt)
+             py::arg("shared_activation_clamp") = c10::nullopt, py::arg("expert_backward_mask") = 7)
         .def("close", &BF16Plan::close);
 #endif
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });

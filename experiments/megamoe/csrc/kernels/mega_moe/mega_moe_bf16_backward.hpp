@@ -164,15 +164,15 @@ public:
                savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone && params_.tilingData->replaySourceX != 0ULL &&
                params_.tilingData->shared.w1 == 0ULL && params_.tilingData->restoreReplicasInKernel == 0U;
     }
-    __aicore__ inline bool ExpertBackwardPipeline() const
+    __aicore__ inline bool HasBackwardStage(uint32_t stage) const
     {
-        return (params_.tilingData->bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) != 0;
+        return (params_.tilingData->bf16Switches & stage) != 0;
     }
     // The dW panel distribution depends on the AIC count, not the EP group size.
     __aicore__ inline bool UseExpertDx() const
     {
-        return ExpertBackwardPipeline() && Bf16Training::FitsExpertDx(k_, n_ / 2U) && gradients_.home > 0U &&
-               gradients_.map != nullptr && !dynamicReplicaSchedule_ && !usePerExpertBorrow_ &&
+        return HasBackwardStage(kMegaMoeBf16ExpertDx) && Bf16Training::FitsExpertDx(k_, n_ / 2U) &&
+               gradients_.home > 0U && gradients_.map != nullptr && !dynamicReplicaSchedule_ && !usePerExpertBorrow_ &&
                !staggeredReplicaSchedule_ && params_.peerRowsGroups == 0U &&
                (params_.tilingData->udmaStages & ~MegaMoeTransport::kSparseQpMask) == 31U &&
                params_.tilingData->transW && MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
@@ -1674,7 +1674,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
         uint64_t routedRows = 0;
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) routedRows += groupList_.GetValue(expert);
         epilogueOp_.SetReductionRows(routedRows < maxOutputSize_ ? routedRows : maxOutputSize_,
-                                     ExpertBackwardPipeline());
+                                     HasBackwardStage(kMegaMoeBf16BalanceSwiglu));
     }
     uint32_t nonemptyOrdinal = 0;
     uint32_t precedingTiles = 0;
@@ -3169,8 +3169,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     WaitForVector(BW_P1_EVENT + FLAG_ID_MAX);
                 }  // AIV1 wrote the last dZ tile
             }
-            if (ExpertBackwardPipeline() && gradients_.map && !dynamicReplicaSchedule_ && params_.tilingData->transW &&
-                blockNum_ <= 256U) {
+            if (HasBackwardStage(kMegaMoeBf16BalanceDw) && gradients_.map && !dynamicReplicaSchedule_ &&
+                params_.tilingData->transW && blockNum_ <= 256U) {
                 PlanDw();
             }
             if (!UseExpertDx()) {

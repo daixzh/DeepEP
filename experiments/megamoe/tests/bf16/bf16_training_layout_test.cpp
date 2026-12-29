@@ -1,6 +1,7 @@
 // Verify that peer payloads, local dY and remote relay slots do not overlap.
 #include "common/mega_moe_bf16_x_relay.hpp"
 #include "common/mega_moe_bf16_training.hpp"
+#include "mega_moe_bf16_tiling.hpp"
 #include <algorithm>
 #include <array>
 #include <random>
@@ -91,6 +92,16 @@ static void CheckDw()
 static void CheckShapes()
 {
     using namespace Bf16Training;
+    static_assert(ExpertBackwardStages(1) == kMegaMoeBf16BalanceSwiglu);
+    static_assert(ExpertBackwardStages(2) == kMegaMoeBf16BalanceDw);
+    static_assert(ExpertBackwardStages(4) == kMegaMoeBf16ExpertDx);
+    for (uint32_t mask = 0; mask < 8; ++mask) {
+        const auto stages = ExpertBackwardStages(mask);
+        assert(bool(stages & kMegaMoeBf16ExpertDx) == bool(mask & 4));
+        assert(bool(stages & kMegaMoeBf16BalanceDw) == bool(mask & 2));
+        assert(bool(stages & kMegaMoeBf16BalanceSwiglu) == bool(mask & 1));
+        assert(!(stages & (kMegaMoeBf16SourceReplay | kMegaMoeBf16XRelay | kMegaMoeBf16ClearBwdControl)));
+    }
     static_assert(UsePairedTails(72, 36, 32));
     static_assert(!UsePairedTails(72, 36, 16));
     static_assert(!UsePairedTails(128, 64, 32));

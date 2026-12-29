@@ -29,7 +29,17 @@ enum MegaMoeBf16Switch : uint32_t {
     kMegaMoeBf16SourceReplay = 1U << 2,
     kMegaMoeBf16ExpertBackwardPipeline = 1U << 3,
     kMegaMoeBf16XRelay = 1U << 4,
+    // Per-call switches. The plan and its scratch layout are independent of the selected stages.
+    kMegaMoeBf16BalanceSwiglu = 1U << 5,
+    kMegaMoeBf16BalanceDw = 1U << 6,
+    kMegaMoeBf16ExpertDx = 1U << 7,
 };
+
+constexpr uint32_t ExpertBackwardStages(uint32_t mask)
+{
+    return ((mask & 1U) ? kMegaMoeBf16BalanceSwiglu : 0U) | ((mask & 2U) ? kMegaMoeBf16BalanceDw : 0U) |
+           ((mask & 4U) ? kMegaMoeBf16ExpertDx : 0U);
+}
 
 struct MegaMoeBf16TilingData {
     uint32_t expertPerRank;
