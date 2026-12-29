@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from deep_ep_experimental.megamoe._flexbal.balancing_plan import remap_physical_ids
+from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids
 
 
 def physical_inputs(inputs, plan, rank, group):

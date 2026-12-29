@@ -5,8 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
-from deep_ep_experimental.megamoe._flexbal import _gate_up as flex_gate, _w8a8 as flex
-from deep_ep_experimental.megamoe._native import _gate_up as native_gate, _w8a8 as native
+from deep_ep_experimental.megamoe import _gate_up, _w8a8 as op
 
 
 def test_quantizer_hooks_remain_local_to_each_extension(monkeypatch):
@@ -17,24 +16,20 @@ def test_quantizer_hooks_remain_local_to_each_extension(monkeypatch):
         return quantize
 
     raw = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
-    monkeypatch.setattr(native, "_quantize", tagged(7))
-    monkeypatch.setattr(flex, "_quantize", tagged(11))
-    for op, gate, tag in ((native, native_gate, 7), (flex, flex_gate, 11)):
-        assert torch.all(gate.pack_external(raw, 0) == tag)
-        assert all(torch.all(plane == tag) for plane in op._shared_operand(raw))
+    monkeypatch.setattr(op, "_quantize", tagged(11))
+    assert torch.all(_gate_up.pack_external(raw, 0) == 11)
+    assert all(torch.all(plane == 11) for plane in op._shared_operand(raw))
 
 
 def test_saved_planes_use_the_selected_extensions_dtype(monkeypatch):
-    # A framework can install an alternate backend after both modules were imported.
+    # A framework can install an alternate backend after the module was imported.
     raw = torch.arange(2 * 4 * 64, dtype=torch.float32).view(2, 4, 64)
-    monkeypatch.setattr(flex, "torch", SimpleNamespace(bfloat16=raw.dtype))
-    gate, up = flex._saved_gate_up_planes(raw, 3, 64, 0)
+    monkeypatch.setattr(op, "torch", SimpleNamespace(bfloat16=raw.dtype))
+    gate, up = op._saved_gate_up_planes(raw, 3, 64, 0)
     assert torch.equal(gate, raw[0, :3]) and torch.equal(up, raw[1, :3])
-    assert native.torch is torch
 
 
-@pytest.mark.parametrize("op", [native, flex], ids=["native", "dual"])
-def test_forward_order_and_saved_tensor_slots(monkeypatch, op):
+def test_forward_order_and_saved_tensor_slots(monkeypatch):
     events, saved = [], []
     stream = SimpleNamespace(record_event=lambda: events.append("event"))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
@@ -46,7 +41,7 @@ def test_forward_order_and_saved_tensor_slots(monkeypatch, op):
     state = SimpleNamespace(counts=counts, routes=object(), dispatch=object(), scales=object(), gate_up=object())
 
     def launch(*args):
-        assert len(args) == (14 if op is native else 13)
+        assert len(args) == 14
         return state, (), SimpleNamespace(remember=lambda buffers: None)
 
     monkeypatch.setattr(op, "_launch_forward", launch)
@@ -63,16 +58,11 @@ def test_forward_order_and_saved_tensor_slots(monkeypatch, op):
     )
     assert result[0] is out and result[1] is counts
     assert saved[2:4] == [state.dispatch, state.scales] and saved[-1] is state.gate_up
-    if op is native:
-        assert events == [("cpu", True), "event", "offsets"]
-        assert saved[4] is state.routes
-    else:
-        assert events == ["offsets", ("cpu", True), "event"]
-        assert saved[4:7] == [None, None, state.routes]
+    assert events == [("cpu", True), "event", "offsets"]
+    assert saved[4] is state.routes
 
 
-@pytest.mark.parametrize("op", [native, flex], ids=["native", "dual"])
-def test_first_backward_plan_preserves_copy_order_and_failure_rendezvous(monkeypatch, op):
+def test_first_backward_plan_preserves_copy_order_and_failure_rendezvous(monkeypatch):
     events = []
     contiguous = object()
     dy = SimpleNamespace(contiguous=lambda: events.append("copy") or contiguous,
@@ -82,16 +72,14 @@ def test_first_backward_plan_preserves_copy_order_and_failure_rendezvous(monkeyp
     ctx = SimpleNamespace(owner=owner, allocations=SimpleNamespace(remember=events.append))
     plan, payload = op._prepare_backward(ctx, dy, object())
     assert payload is contiguous
-    copy = ["copy", "record", (contiguous,)]
-    assert events == (copy + ["plan"] if op is native else ["plan"] + copy)
-    assert plan is (contiguous if op is native else dy)
+    assert events == ["plan", "copy", "record", (contiguous,)]
+    assert plan is dy
 
     def fail():
         raise RuntimeError("copy failed")
 
     events.clear()
     dy.contiguous = fail
-    monkeypatch.setattr(native, "collective_check", lambda *args: events.append(args))
     with pytest.raises(RuntimeError, match="copy failed"):
         op._prepare_backward(ctx, dy, object())
-    assert events == ([(owner.group, "W8A8 backward plan", "copy failed")] if op is native else ["plan"])
+    assert events == ["plan"]

@@ -93,7 +93,7 @@ struct FusedTrain {
 void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = false)
 {
     using namespace MegaMoeTrainW8A8;
-    using namespace deepep::megamoe_flexbal::flexbal;
+    using namespace deepep::megamoe::flexbal;
     for (const bool wide : {false, true}) {
         const bool split = wide && !sparse;
         for (uint32_t rank : {0U, 1U, 2U, world - 1U}) {

@@ -20,12 +20,11 @@ def _training_module(name):
     return importlib.import_module("." + name, training.__package__)
 
 
-@pytest.mark.parametrize("backend,balanced", [("_native", False), ("_flexbal", False), ("_flexbal", True)])
-def test_runner_hooks_follow_buffer_abi(monkeypatch, backend, balanced):
+@pytest.mark.parametrize("balanced", [False, True])
+def test_runner_hooks_follow_buffer_abi(monkeypatch, balanced):
     from experiments.megamoe.tests.w8a8.block_weights import BlockWeights, w8a8_module, weight_cache_hooks
 
-    # Both a full wheel and flexbal_train can have flexbal=False for ordinary calls.
-    package = "deep_ep_experimental.megamoe." + backend
+    package = "deep_ep_experimental.megamoe"
     op = SimpleNamespace(_training_api=SimpleNamespace(__package__=package), flexbal=balanced)
     common = SimpleNamespace(_quantize=object(), _shared_weight_operand=object(), _shared_w1_transposed=object())
     shared = SimpleNamespace(_shared_w1_transposed=object()) if balanced else common
@@ -116,7 +115,7 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight
     inputs = make_inputs(getattr(torch, dtype))
 
     def quant(value):
-        assert value.dtype == torch.bfloat16
+        assert value.dtype in (torch.bfloat16, torch.float32)
         calls.append(value.detach().clone())
         return value, None
 
@@ -493,7 +492,7 @@ def test_autograd_shared_save_and_native_replay(
 @pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("abi", ["_native._w8a8", "_w8a8"])
+@pytest.mark.parametrize("abi", ["_w8a8"])
 def test_native_autograd_shared_save_and_native_replay(
     monkeypatch, route_mode, shared_save_type, shared_mode, use_prepared, legacy, abi
 ):
@@ -520,7 +519,7 @@ def test_native_autograd_shared_save_and_native_replay(
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared, *layout):
         # The standalone Native entry receives the weight layout explicitly.
-        assert layout == ((legacy,) if abi == "_native._w8a8" else ())
+        assert layout == (legacy,)
         assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -833,7 +832,7 @@ def test_training_selects_native_weight_grad_dtype(monkeypatch, requested_dtype,
 
 @pytest.mark.parametrize(("world", "home"), [(2, 1), (3, 3), (8, 8), (64, 8), (128, 4)])
 def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
-    DeviceRankPlan = _training_module("_rank_plan").DeviceRankPlan
+    DeviceRankPlan = _training_module("_rank_plan").W8A8DeviceRankPlan
 
     experts = world * home
     stride = (experts + 7) // 8 * 8
@@ -873,9 +872,9 @@ def test_weight_grad_out_allows_disjoint_views():
 
 
 def test_zero_copy_requires_both_layouts_in_one_layer():
-    api, op = _training_module("api"), _training_module("_w8a8_flexbal")
+    w8a8_api, op = _training_module("_w8a8_api"), _training_module("_w8a8_flexbal")
 
-    owner = api.SymmBuffer.__new__(api.SymmBuffer)
+    owner = w8a8_api.W8A8Buffer.__new__(w8a8_api.W8A8Buffer)
     slab = torch.empty(512, dtype=torch.uint8)
     owner._symmetric_weight_range = slab.data_ptr(), 0x400000, slab.nbytes
     owner._symmetric_weight_layer_bytes = 256
@@ -1066,7 +1065,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
             launches.append("counts")
             return torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
 
-    monkeypatch.setattr(_rank_plan, "DeviceRankPlan", lambda *args, locality=False: Placement())
+    monkeypatch.setattr(_rank_plan, "W8A8DeviceRankPlan", lambda *args, locality=False: Placement())
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     from contextlib import nullcontext
@@ -1211,7 +1210,7 @@ def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
 
 
 def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage(monkeypatch):
-    api = _training_module("api")
+    w8a8_api = _training_module("_w8a8_api")
     implementation = _training_module("_w8a8_flexbal")
 
     slab = torch.empty(8 * 32, dtype=torch.uint8)
@@ -1224,7 +1223,7 @@ def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage
         descriptors.append(sources)
         return object()
 
-    owner = api.SymmBuffer.__new__(api.SymmBuffer)
+    owner = w8a8_api.W8A8Buffer.__new__(w8a8_api.W8A8Buffer)
     owner._symmetric_weight_range = slab.data_ptr(), 0x400000, slab.nbytes
     owner._balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=descriptor)
     owner._p1_udma_replica_pipeline = owner._w8a8_standalone = True

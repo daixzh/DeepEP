@@ -1,19 +1,34 @@
 """Exercise the W8A8 peer iterator and its unsaved dY caller without a device."""
 
 from pathlib import Path
+import os
+import shutil
 import subprocess
 
 import pytest
 
-from experiments.megamoe.tests.w8a8._compile import compile_harness
-
 
 CSRC = Path(__file__).resolve().parents[2] / "csrc"
+REPO = Path(__file__).resolve().parents[4]
 
 
-@pytest.mark.parametrize("variant", ["native", "flexbal"])
-def test_replay_continuation_skips_all_synchronous_peers(variant):
-    root = CSRC / "w8a8" / variant / "kernels/mega_moe"
+def _compile_and_run(tmp_path: Path, source: str, extra_includes: list[Path]):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    zig = os.environ.get("ZIG_EXE")
+    if not compiler and not zig:
+        pytest.skip("Need a C++17 compiler")
+    src_file = tmp_path / "harness.cpp"
+    src_file.write_text(source, encoding="utf-8")
+    exe = tmp_path / ("harness.exe" if os.name == "nt" else "harness")
+    cmd = [compiler] if compiler else [zig, "c++"]
+    inc_flags = [f"-I{p}" for p in extra_includes]
+    subprocess.run([*cmd, "-std=c++17", "-O2", "-UNDEBUG", *inc_flags, str(src_file), "-o", str(exe)],
+                   check=True, timeout=120)
+    subprocess.run([str(exe)], check=True, timeout=45)
+
+
+def test_replay_continuation_skips_all_synchronous_peers():
+    root = CSRC / "kernels/mega_moe"
     replay = (root / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
     start = replay.index("FusedTrain::ReplaySourceRows(")
     # A second remote span can require a continuation after all same-node
@@ -25,9 +40,8 @@ def test_replay_continuation_skips_all_synchronous_peers(variant):
     assert guard < copy < publish
 
 
-@pytest.mark.parametrize("variant", ["native", "flexbal"])
-def test_sparse_backward_stage_ownership(tmp_path, variant):
-    root = CSRC / "w8a8" / variant / "kernels/mega_moe"
+def test_sparse_backward_stage_ownership(tmp_path):
+    root = CSRC / "kernels/mega_moe"
     schedule = (root / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
     start = schedule.index("template <bool Dy, class Visit>")
     end = schedule.index("\n}", start) + 2
@@ -35,15 +49,11 @@ def test_sparse_backward_stage_ownership(tmp_path, variant):
     start = schedule.index("const uint32_t dyLanes =", end)
     end = schedule.index("PublishFlag(DISPATCH_EXPERT_DONE", start)
     (tmp_path / "unsaved.inc").write_text(schedule[start:end], encoding="utf-8")
-    if variant == "native":
-        raw = schedule[:schedule.index("QuantizeRawRows(worker, GetBlockNum());")]
-    else:
-        raw = (root / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
-        raw = raw[:raw.index("if (!a.replayRows ||", raw.index("FusedTrain::PrepareRawRows("))]
+    raw = (root / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
+    raw = raw[:raw.index("if (!a.replayRows ||", raw.index("FusedTrain::PrepareRawRows("))]
     raw = raw[raw.rindex("if (a.replaySourceX) {"):]
-    if variant == "flexbal":
-        # Only whole-rank copies may fall through to the separate quantization loop.
-        raw += "\nassert(replayed.size() == 1 && replayed[0] == UINT32_MAX);\n"
+    # Only whole-rank copies may fall through to the separate quantization loop.
+    raw += "\nassert(replayed.size() == 1 && replayed[0] == UINT32_MAX);\n"
     (tmp_path / "raw_replay.inc").write_text(raw, encoding="utf-8")
     send = (root / "stage/mega_moe_w8a8_send_backward.hpp").read_text(encoding="utf-8")
     start = send.index("const uint32_t sparseLanes =", send.index("FusedTrain::SendDxRows("))
@@ -59,8 +69,8 @@ def test_sparse_backward_stage_ownership(tmp_path, variant):
 #define __aicore__
 #define DEEPEP_MEGAMOE_UDMA 1
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
-#include "mega_moe_transport.hpp"
-#include "w8a8/common/kernels/mega_moe/common/mega_moe_udma_qp.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 #include "kernels/mega_moe/common/mega_moe_replay_peer_range.hpp"
 
 using namespace MegaMoeTransport;
@@ -69,7 +79,7 @@ namespace MegaMoeTrainTimer { constexpr U AIV_BW_REDISPATCH_X = 0; }
 struct MegaMoeTrainTimerFixedScope { MegaMoeTrainTimerFixedScope(void*, U) {} };
 struct FusedTrain {
     struct { U world, udmaStages, rank = 0, ranksPerNode = 8, maps = 0, mapStride = 1, saveMode = 0,
-               experts = 3, replaySourceX = 1; } a;
+               experts = 3, replaySourceX = 1, dispatchQpPlan = 0; } a;
     U worker = 0;
     static constexpr U workers = 32, perPeer = 65;
     std::vector<U> count, replayed;
@@ -129,6 +139,7 @@ struct FusedTrain {
         count.assign(chunkRows, 0);
         auto rec = [&](U row, U) { assert(row < chunkRows); return row / group; };
         const bool sparse = SparseQpLanes(a.udmaStages) && (a.udmaStages & BackwardCombine);
+        const bool sparseSinglePeer = false;
         for (worker = 0; worker < (sparse ? workers : 1U); ++worker) {
 #include "dx_ranges.inc"
                 assert(end == chunkRows || rec(end, 0) != target);
@@ -173,6 +184,5 @@ int main() {
                 FusedTrain{{ep, WithSparseQpLanes(stages, lanes)}}.run();
 }
 '''
-    includes = [root / "common", CSRC / "kernels/mega_moe/common", CSRC, CSRC.parents[2] / "csrc"]
-    exe = compile_harness(tmp_path, "sparse_dy", source, includes)
-    subprocess.run([str(exe)], check=True, timeout=15)
+    includes = [tmp_path, CSRC, REPO, REPO / "csrc"]
+    _compile_and_run(tmp_path, source, includes)

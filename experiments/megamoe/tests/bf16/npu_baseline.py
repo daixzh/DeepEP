@@ -80,19 +80,16 @@ def shared_bf16_activation(gate, up, limit, *, w8a8=False):
         @staticmethod
         def forward(ctx, gate_up):
             ctx.save_for_backward(gate_up)
-            # The W8A8 kernel uses CANN's default SiLU division even without clipping.
-            if not limit and not w8a8:
-                return _swiglu_fp32(gate_up, 0.0)
+            # Both clipped and unclipped BF16 shared experts use accurate FP32 division.
+            if not w8a8:
+                return _swiglu_fp32(gate_up, limit)
             return _clipped_swiglu_npu(gate_up, limit)
 
         @staticmethod
         def backward(ctx, grad):
             (gate_up,) = ctx.saved_tensors
-            if not limit:
-                # Autograd through division uses the quotient rule. Native shared
-                # training instead evaluates ((dh * up) * sigmoid) * slope before
-                # the BF16 projection gradient, also used with MXFP8 checkpoints.
-                _, dg, du = _shared_swiglu_backward(grad, gate_up, 0.0, w8a8=w8a8)
+            if not w8a8 or not limit:
+                _, dg, du = _shared_swiglu_backward(grad, gate_up, limit, w8a8=w8a8)
                 return torch.cat((dg, du), dim=-1).to(gate_up.dtype)
             return _clipped_swiglu_npu(gate_up, limit, grad)
 
@@ -108,9 +105,8 @@ def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None, *, w8a8=False)
 def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None, *, w8a8=False):
     """Return unweighted FP32 H and BF16 projection gradients."""
     gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit, clip_source)
-    if gate.device.type == "npu" and limit > 0:
-        # Clipped native SwiGLU uses CANN's division and derivative order.
-        # Reapply the original masks after differentiating at the inclusive boundary.
+    if gate.device.type == "npu" and w8a8 and limit > 0:
+        # Clipped W8A8 legacy SwiGLU helper.
         z = torch.cat((gate, up), dim=-1)
         h = _clipped_swiglu_npu(z, limit)
         dg, du = _clipped_swiglu_npu(z, limit, dh).chunk(2, dim=-1)
@@ -118,23 +114,16 @@ def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None, *, w8a8=False):
     denominator = 1.0 + torch.exp(-gate)
     sigmoid = 1.0 / denominator
     if w8a8 and not limit:
-        # A unit Up isolates the SiLU value used in dUp and Hp. The unclipped
-        # dGate still uses the high-precision sigmoid and its original product order.
         silu = _clipped_swiglu_npu(torch.cat((gate, torch.ones_like(gate)), dim=-1), 0.0)
     else:
         silu = gate / denominator
     slope = 1.0 + (1.0 - sigmoid) * gate
     dh = dh.float()
-    # Preserve the FP32 product order of the two shared SwiGLU contracts.
-    if limit > 0:
-        dgate = ((slope * sigmoid) * up) * dh
-        dup = (dh * gate) * sigmoid
-        if limit < torch.finfo(torch.float32).max:
-            dgate = torch.where(gate_mask, dgate, 0.0)
-            dup = torch.where(up_mask, dup, 0.0)
-    else:
-        dgate = ((dh * up) * sigmoid) * slope
-        dup = dh * silu
+    dgate = ((dh * up) * sigmoid) * slope
+    dup = dh * silu
+    if 0 < limit < torch.finfo(torch.float32).max:
+        dgate = torch.where(gate_mask, dgate, 0.0)
+        dup = torch.where(up_mask, dup, 0.0)
     return silu * up, dgate.bfloat16(), dup.bfloat16()
 
 

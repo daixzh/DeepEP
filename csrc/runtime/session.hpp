@@ -36,6 +36,7 @@ private:
         aclrtMemFabricHandle fabric{};
     };
     void release() noexcept;
+    void release_after_abort();
     aclrtContext context_ = nullptr;
     void* source_ = nullptr;
     uintptr_t symmetric_ = 0;
@@ -78,6 +79,8 @@ public:
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier();
     void close();
+    // Requires quiescent application streams and no peer access to the old heap.
+    void abort_local();
     // If initial peer checks fail, all ranks must call this together
     // before the first device barrier or operator launch.
     void abort_initialization();
@@ -200,6 +203,9 @@ private:
     uint64_t allocation_bytes_ = 0;
     bool closed_ = true;
     bool poisoned_ = false;
+    bool megamoe_training_ = false;
+    bool local_abort_started_ = false;
+    bool shmem_aborted_ = false;
     int rank_ = 0;
     int world_ = 0;
     bool udma_ = false;

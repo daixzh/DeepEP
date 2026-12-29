@@ -221,8 +221,8 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
     return physical.reshape(logical_ids.shape).to(torch.int32)
 
 
-class BalancedBF16Buffer:
-    """Collective operator state for EP2/4/8/16/32/64/128 with at most 32 home + 32 replicas.
+class BalancedBF16Buffer(api.SymmBuffer):
+    """Balanced BF16 training buffer (returned by ``SymmBuffer(mma_type='bf16xbf16', flexbal=True)``).
 
     ``num_experts`` is logical. ``x``, ``topk_idx``, and ``topk_weights`` retain
     the ordinary BF16 API meanings; users never provide physical parameters.
@@ -236,7 +236,15 @@ class BalancedBF16Buffer:
     subset with expert_backward_stages. Fused redispatch can independently
     preload compact_replica_weights. source_replay and x_relay are non-fused only.
     Set the same options on every rank when constructing the buffer.
+
+    NOTE: Direct instantiation via ``BalancedBF16Buffer(...)`` / ``BalancedBF16Buffer.fast(...)``
+    is retained as a temporary compatibility shim and is planned for removal before the official
+    release merge; prefer ``SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)``
+    together with ``bf16_mega_moe`` / ``mega_moe``.
     """
+
+    mma_type = "bf16xbf16"
+    flexbal = True
 
     def __init__(
         self,
@@ -246,17 +254,24 @@ class BalancedBF16Buffer:
         num_topk: int,
         hidden: int,
         intermediate_hidden: int,
+        num_shared_experts: int | None = None,
+        mma_type: str = "bf16xbf16",
+        activation: str = "swiglu",
         *,
-        replica_slots: int,
+        replica_slots: int | None = None,
         max_recv_tokens: int | None = None,
         need_grad: bool = True,
+        flexbal: bool = True,
+        flexbal_proportional: bool = False,
+        flexbal_planner: str | None = None,
+        flexbal_locality_quota: bool = False,
+        route_weight_before_gmm2: bool | None = None,
         gmm1_save_type: str = "bf16",
         ranks_per_node: int = 0,
         timeout: int = 120,
-        planner: str = "tile",
+        planner: str | None = None,
         save_dispatched_x: bool = True,
-        fuse_shared_and_redispatch: bool = False,
-        num_shared_experts: int | None = None,
+        fuse_shared_and_redispatch: bool | None = None,
         redispatch_x: bool = True,
         source_replay: bool = False,
         expert_backward_pipeline: bool = False,
@@ -282,8 +297,36 @@ class BalancedBF16Buffer:
 
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or initialized ProcessGroup")
+        if mma_type != "bf16xbf16" or activation != "swiglu":
+            raise ValueError("Balanced BF16 requires mma_type='bf16xbf16' and activation='swiglu'")
+        if route_weight_before_gmm2 is False:
+            raise ValueError("Balanced BF16 training requires route_weight_before_gmm2=True")
         world = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
+        home_default = num_experts // world if world > 0 and num_experts % world == 0 else 0
+        explicit_slots = replica_slots is not None
+        if replica_slots is None:
+            replica_slots = home_default
+        if flexbal_planner is not None:
+            if flexbal_planner in ("tile", "moonep_plus", *RANK_PLANNERS):
+                if planner is None:
+                    planner = flexbal_planner
+            elif planner_mode == "default":
+                planner_mode = {
+                    "device": "default",
+                    "device_v4": "device_v4",
+                    "v4": "device_v4",
+                    "owner_cost": "owner_cost",
+                }.get(flexbal_planner, flexbal_planner)
+        if planner is None:
+            if flexbal_proportional or (not explicit_slots and world in _PROPORTIONAL_EP_SIZES and flexbal):
+                planner = "moonep_rank_proportional"
+            else:
+                planner = "tile"
+        if fuse_shared_and_redispatch is None:
+            fuse_shared_and_redispatch = bool(num_shared_experts)
+        elif not fuse_shared_and_redispatch and num_shared_experts == 0:
+            num_shared_experts = None
         error = None
         try:
             if world not in _SUPPORTED_EP_SIZES:
@@ -355,8 +398,9 @@ class BalancedBF16Buffer:
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
             if planner_mode not in _PLANNER_MODES:
                 raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
-            if type(locality_quota) is not bool:
-                raise TypeError("locality_quota must be bool")
+            if type(locality_quota) is not bool or type(flexbal_locality_quota) is not bool:
+                raise TypeError("locality_quota and flexbal_locality_quota must be bool")
+            locality_quota = locality_quota or flexbal_locality_quota
             # Migration diagnostic only. No execution or allocation option is read from the environment.
             if rank == 0 and os.environ.get("HY4_P0_RELAY") not in (None, "", "off"):
                 warnings.warn(
@@ -495,6 +539,10 @@ class BalancedBF16Buffer:
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.max_recv_tokens, self.need_grad, self.gmm1_save_type = max_recv_tokens, need_grad, gmm1_save_type
+        self.route_weight_before_gmm2 = True
+        self.mma_type = "bf16xbf16"
+        self.flexbal = True
+        self._device = b._device
         self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
@@ -838,6 +886,23 @@ class BalancedBF16Buffer:
             self._shared_exec_weights = cached
         return cached
 
+    @property
+    def instance_id(self):
+        return self._buffer.instance_id
+
+    def freeze_submissions(self):
+        self._buffer.freeze_submissions()
+
+    def abort_local(self):
+        self._buffer.abort_local()
+        if getattr(self, "_balance", None) is not None:
+            self._balance.close()
+        self.x = self.topk_idx = self.topk_weights = None
+        self.last_plan = self.last_counts = self.dispatch_rebuilder = None
+        self._shared_exec_weights = None
+        self._replica_ready_buf = None
+        self._peer_home_weights_cache = {}
+
     def destroy(self):
         """Collective; call after all saved forward contexts have completed."""
         self._buffer.destroy()
@@ -847,6 +912,10 @@ class BalancedBF16Buffer:
         self._shared_exec_weights = None
         self._replica_ready_buf = None
         self._peer_home_weights_cache = {}
+
+    def __del__(self):
+        # Underlying self._buffer owns the runtime lifecycle warning.
+        pass
 
 
 def balanced_bf16_mega_moe(
@@ -869,6 +938,9 @@ def balanced_bf16_mega_moe(
     weight_layout="canonical",
 ):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
+
+    NOTE: Temporary compatibility entry planned for removal before official release;
+    prefer the unified ``bf16_mega_moe(...)`` with ``SymmBuffer(mma_type="bf16xbf16", flexbal=True)``.
 
     Planning changes physical destinations without changing logical routing.
     shared_activation_clamp inherits activation_clamp by default. Set it to 0 to disable shared clipping.
@@ -1243,6 +1315,9 @@ def fast_bf16_mega_moe(
     weight_layout="canonical",
 ):
     """Performance-first functional BF16 MegaMoE entry aligned with W8A8 mega_moe().
+
+    NOTE: Temporary compatibility shim planned for removal before official release;
+    prefer the unified ``mega_moe(...)`` with ``SymmBuffer(mma_type="bf16xbf16", flexbal=True)``.
 
     Accepts explicit (x, topk_idx, topk_weights) and optional pre-allocated (out, weight_grad_out),
     returning the output tensor y directly so frameworks do not need stateful buffer assignments.

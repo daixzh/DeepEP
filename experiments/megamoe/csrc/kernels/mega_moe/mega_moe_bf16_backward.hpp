@@ -3110,7 +3110,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                         gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
                         gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
                         params_.tilingData->replicaWeightOffset, 0U, bwdUdmaWorkers_,
-                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), w1UdmaState, timer_);
+                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), w1UdmaState, timer_,
+                        params_.tilingData->dispatchRanksPerNode,
+                        MegaMoeTransport::SparseQpSpec(params_.tilingData->udmaStages));
                 }
 #endif
             }

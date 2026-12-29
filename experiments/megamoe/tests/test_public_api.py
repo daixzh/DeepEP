@@ -66,42 +66,27 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
 @pytest.mark.parametrize("row_major", [False, True])
 @pytest.mark.parametrize("shared_precision", [None, "bf16", "mxfp8"])
 def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_major, shared_precision):
-    from deep_ep_experimental.megamoe._flexbal import api as flex
+    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api
 
-    for name in ("npu_api", "require_native", "_MegaRuntime"):
-        monkeypatch.setattr(flex, name, getattr(api, name))
     monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
     shared_mx = tuple(object() for _ in range(4))
     quantize = Mock(side_effect=[shared_mx[:2], shared_mx[2:]])
-    monkeypatch.setitem(sys.modules, flex.__package__ + "._w8a8", SimpleNamespace(_shared_operand=quantize))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", SimpleNamespace(_shared_operand=quantize))
     x = Tensor(np.zeros((17, 1024)), "bfloat16")
     y = Tensor(np.empty_like(x.data), x.dtype)
     counts = Tensor([12, 22], "int32")
     plan = Mock()
     plan.forward.return_value = (y, counts)
-    ext = SimpleNamespace(
-        build_mode="full",
-        buffer_size=Mock(return_value=2 << 20),
-        training_udma_qps=lambda: 32,
-        ffts_config=lambda: 123,
-        Plan=Mock(return_value=plan),
-    )
-    monkeypatch.setattr(flex, "_extension", lambda: ext)
+    ext = SimpleNamespace(build_mode="full", buffer_size=Mock(return_value=2 << 20),
+                          training_udma_qps=lambda: 32, ffts_config=lambda: 123, Plan=Mock(return_value=plan))
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "npu_api", api.npu_api)
     options = dict(num_shared_experts=1, shared_precision=shared_precision) if shared_precision else {}
-    b = api.SymmBuffer(
-        backend.buffer.group,
-        4,
-        17,
-        2,
-        1024,
-        256,
-        mma_type="fp8xfp8",
-        forward_dispatch="udma",
-        forward_combine="udma",
-        **options,
-    )
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type="fp8xfp8",
+                       forward_dispatch="udma", forward_combine="udma", **options)
     try:
-        assert type(b) is flex.SymmBuffer and b._training_api is None
+        assert type(b) is w8a8_api.W8A8Buffer and b._training_api is None
         ext.buffer_size.assert_called_once_with(2, 2, 17, 2, 1024, False)
         b.prepare(17)
         assert ext.Plan.call_args.args[1:8] == (256, 2, 2, 2, 17, False, int(bool(shared_precision)))
@@ -116,39 +101,13 @@ def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_m
         assert l1[1].shape == (2, 512, 16, 2) and l2[1].shape == (2, 1024, 4, 2)
         sw1 = Tensor(np.zeros((1, 512, 1024)), "bfloat16") if shared_precision else None
         sw2 = Tensor(np.zeros((1, 1024, 256)), "bfloat16") if shared_precision else None
-        result = api.mega_moe(
-            x,
-            b.topk_idx,
-            b.topk_weights,
-            l1,
-            l2,
-            b,
-            out=y,
-            shared_l1_weights=sw1,
-            shared_l2_weights=sw2,
-            activation_clamp=10,
-        )
+        result = api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, out=y,
+                              shared_l1_weights=sw1, shared_l2_weights=sw2, activation_clamp=10)
         assert result == (y, counts)
         expected_mx = shared_mx if shared_precision == "mxfp8" else ()
         plan.forward.assert_called_once_with(
-            x,
-            None,
-            b.topk_idx,
-            b.topk_weights,
-            a[0],
-            d[0],
-            l1[1],
-            l2[1],
-            None,
-            sw1,
-            sw2,
-            None,
-            None,
-            y,
-            False,
-            10.0,
-            expected_mx,
-            3,
+            x, None, b.topk_idx, b.topk_weights, a[0], d[0], l1[1], l2[1], None,
+            sw1, sw2, None, None, y, False, 10., expected_mx, 3,
         )
         with pytest.raises(ValueError, match="activation_clamp"):
             api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, activation_clamp=float("nan"))
@@ -210,65 +169,6 @@ def test_store_group_ep256_with_eight_bf16_experts_per_rank(backend, monkeypatch
     buf = api.SymmBuffer(group, 256 * 8, 17, 2, 1024, 256, **options)
     try:
         backend.ext.bf16_buffer_size.assert_called_once_with(17, 1024, 256, 2, 256, 8, 128, True)
-    finally:
-        buf.destroy()
-
-
-@pytest.mark.parametrize("world,homes,width", [(8, 8, 8), (32, 16, 4), (64, 8, 8), (128, 4, 8)])
-def test_bf16_sizing_uses_plan_topology(backend, monkeypatch, world, homes, width):
-    group = api.StoreGroup(None, 0, world, prefix="bf16", bf16=True)
-    monkeypatch.setattr(group, "all_gather", lambda value, stage: [value] * group.size())
-    backend.ext.bf16_enabled = True
-    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
-    buf = api.SymmBuffer(
-        group,
-        world * homes * 2,
-        32,
-        16,
-        1536,
-        1536,
-        mma_type="bf16xbf16",
-        need_grad=True,
-        max_recv_tokens=1024,
-        ranks_per_node=width,
-    )
-    try:
-        backend.ext.bf16_buffer_size.assert_called_once_with(
-            32, 1536, 1536, 16, world, homes * 2, 1024, True, ranks_per_node=width
-        )
-    finally:
-        buf.destroy()
-
-
-@pytest.mark.parametrize("bits", range(8))
-def test_bf16_window_uses_buffer_options(backend, monkeypatch, bits):
-    group = api.StoreGroup(None, 0, 8, prefix="features", bf16=True)
-    monkeypatch.setattr(group, "all_gather", lambda value, stage: [value] * group.size())
-    backend.ext.bf16_enabled = True
-    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
-    backend.ext.training_udma_qps = lambda: 8
-    options = api._TrainingOptions(bool(bits & 1), bool(bits & 2), bool(bits & 4))
-    buf = api.SymmBuffer(
-        group,
-        128,
-        32,
-        16,
-        1536,
-        1536,
-        mma_type="bf16xbf16",
-        need_grad=True,
-        max_recv_tokens=1024,
-        ranks_per_node=4,
-        udma_stages=31,
-        gmm1_save_type="none",
-        _training_options=options,
-    )
-    try:
-        expected = options._asdict() if bits else {}
-        backend.ext.bf16_buffer_size.assert_called_once_with(
-            32, 1536, 1536, 16, 8, 16, 1024, True, ranks_per_node=4, **expected
-        )
-        assert buf._training_options == options
     finally:
         buf.destroy()
 

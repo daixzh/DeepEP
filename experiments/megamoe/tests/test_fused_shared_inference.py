@@ -8,8 +8,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from deep_ep_experimental import megamoe
-from deep_ep_experimental.megamoe import api
-from deep_ep_experimental.megamoe._flexbal import _w8a8, api as flex
+from deep_ep_experimental.megamoe import api, _w8a8, _w8a8_api as w8a8_api
 
 
 def _pair(s, n, k):
@@ -36,7 +35,7 @@ def inference(monkeypatch):
                               ensure_alive=lambda: None, closed=False, close=lambda: setattr(runtime, "closed", True))
     counts = torch.tensor([2, 4], dtype=torch.int32)
 
-    def launch(*args):
+    def launch(*args, **kwargs):
         out = args[13] if args[13] is not None else torch.empty_like(x)
         out.fill_(3)
         if len(args) == 20:
@@ -53,11 +52,12 @@ def inference(monkeypatch):
     ext = SimpleNamespace(build_mode="full", buffer_size=lambda *args: runtime.native.capacity,
                           training_udma_qps=lambda: 32, ffts_config=lambda: 123, Plan=Mock(return_value=plan))
     monkeypatch.setattr(api, "build_mode", lambda: "full")
-    monkeypatch.setattr(flex, "_extension", lambda: ext)
-    monkeypatch.setattr(flex, "_MegaRuntime", lambda *a, **kw: runtime)
-    monkeypatch.setattr(flex, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
-    for module in (api, flex):
-        monkeypatch.setattr(module, "npu_api", lambda: npu)
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(api, "_MegaRuntime", lambda *a, **kw: runtime)
+    monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
+    monkeypatch.setattr(api, "npu_api", lambda: npu)
+    monkeypatch.setattr(w8a8_api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "npu_api", lambda: npu)
     recorded = []
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: recorded.append((t, s)))
     monkeypatch.setattr(_w8a8, "_quantize", Mock(side_effect=quantize))
@@ -71,7 +71,7 @@ def inference(monkeypatch):
             b = megamoe.SymmBuffer(group, 4, 3, 2, 1024, 256, num_shared_experts=s, mma_type="fp8xfp8",
                                    shared_precision=precision, forward_dispatch="udma", forward_combine="udma")
         buffers.append(b)
-        assert type(b) is flex.SymmBuffer and b._training_api is None
+        assert type(b) is w8a8_api.W8A8Buffer and b._training_api is None
         return b
 
     x = torch.ones(3, 1024, dtype=torch.bfloat16)

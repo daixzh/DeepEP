@@ -414,7 +414,7 @@ void checkSettings()
         GradientTiles tiles{};
         tiles.Init(windows[0], 0, 8, windows, 0, 32, 16, h, f, true, fp32, transpose, packed);
         assert(tiles.packedPartials == ((packed || fp32) && h == 3584U && f == 1792U));
-        const WindowLayout layout(32, h, f, 8, 8);
+        const WindowLayout layout = WindowLayout::W8A8(32, h, f, 8, 8);
         assert(tiles.partialOffset[0] == layout.grad1Offset && tiles.partialOffset[1] == layout.grad2Offset);
         const uint64_t plane = uint64_t(h) * f * tiles.ElementBytes();
         assert(layout.grad1Offset + 8 * 2 * plane <= layout.grad2Offset);
@@ -695,7 +695,7 @@ void checkSparseOwnerGet()
                     const bool local = world > nodeRanks && peer / nodeRanks == rank / nodeRanks;
                     assert(tiles.CanPullOwner(peer) == (peer != rank && (!local || lane < 8)));
                 }
-                assert(count == (peer == rank ? 0U : 4U));
+                assert(count == (peer == rank ? 0U : MegaMoeUdmaPlan::SparseWeightLanes(4U)));
                 assert(selected == MegaMoeUdmaPlan::WeightPeerMask(rank, peer, world, nodeRanks,
                                                                     workers, qps.qp_num, 4));
             }

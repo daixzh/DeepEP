@@ -1,5 +1,5 @@
 // Copyright (c) 2026, FlexBal contributors
-// Host and device must select the same balance window for each extension.
+// Host and device share one unified balance window layout across BF16 and W8A8.
 #pragma once
 
 #include <cstdint>
@@ -16,14 +16,7 @@ constexpr uint32_t kMaxWorld = 128;
 constexpr uint32_t kMoonEpWorld = 8;
 constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
-// The EP8 planner, local PeerSlots and per-worker owner queues keep their
-// original capacities. E256 can use 64/128 homes at EP4/2, respectively:
-// world * replicas is still 256. These layouts require a matching device build.
-#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-constexpr uint32_t kTrainingHomeCapacity = 128;
-#else
 constexpr uint32_t kTrainingHomeCapacity = kMaxHomeExperts;
-#endif
 
 MEGAMOE_BALANCE_HD constexpr bool FitsBalanceSlots(int64_t world, int64_t home, int64_t copies)
 {
@@ -48,12 +41,8 @@ struct HomeMask {
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
 constexpr uint32_t kReplicaDescriptorWords = 16;
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-constexpr uint32_t kForwardDescriptorWords = kReplicaDescriptorWords;
-#else
 constexpr uint32_t kForwardDescriptorWords = 10;
 constexpr uint32_t kCopyElements = 4096;
-#endif
 
 MEGAMOE_BALANCE_HD constexpr bool SupportsWorldSize(int64_t world)
 {
@@ -109,53 +98,38 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
 struct WindowLayout {
     uint64_t counterOffset;
     uint64_t epochOffset, activeOffset, tileReadyOffset;
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-    // Registered weight planes need no home mirror or publication inbox.
-    uint64_t workerListsOffset, listStride, controlBytes;
-    uint64_t grad1Offset, grad2Offset;
-#else
     uint64_t inboxReadyOffset, workerListsOffset, listStride, controlBytes;
     uint64_t weight1Offset, weight2Offset, grad1Offset, grad2Offset;
     uint64_t weight1Elements, weight2Elements;
-#endif
     uint64_t totalBytes;
 
     MEGAMOE_BALANCE_HD constexpr WindowLayout(uint32_t world, uint32_t hidden, uint32_t ffn, uint32_t home,
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-                                             uint32_t replicas)
-#else
-                                             uint32_t replicas, bool zeroCopyWeights = false)
-#endif
+                                              uint32_t replicas, bool zeroCopyWeights = false,
+                                              uint32_t gradElementBytes = 2)
         : counterOffset(Align(uint64_t(world) * 64)),
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
           activeOffset(epochOffset + (replicas ? 64 : 0)),
           tileReadyOffset(activeOffset + (replicas ? Align((home + replicas) * sizeof(uint32_t), 64) : 0)),
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-          workerListsOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
-                            (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
-#else
           inboxReadyOffset(replicas ? Align(tileReadyOffset + uint64_t(home + replicas) * 64 *
                       (GradientTilesPerPlane(2 * ffn, hidden) + GradientTilesPerPlane(hidden, ffn))) : epochOffset),
           workerListsOffset(inboxReadyOffset + Align(uint64_t(2) * replicas * kMaxVectorCores * 64)),
-#endif
           listStride(world > kMoonEpWorld ? Align(uint64_t(world) * replicas * sizeof(uint32_t), 64) : 0),
-#ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-          controlBytes(Align(workerListsOffset + kMaxVectorCores * listStride)),
-          grad1Offset(controlBytes),
-          // A buffer can receive FP32 or BF16 dW destinations on each call.
-          grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * sizeof(float))),
-          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * sizeof(float)))
-#else
           controlBytes(workerListsOffset + Align(kMaxVectorCores * listStride)),
           weight1Offset(controlBytes),
           weight2Offset(weight1Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * 2 * ffn * hidden * 2))),
           grad1Offset(weight2Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * hidden * ffn * 2))),
-          grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * 2)),
+          grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * gradElementBytes)),
           weight1Elements(uint64_t(2) * ffn * hidden),
           weight2Elements(uint64_t(hidden) * ffn),
-          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * 2))
-#endif
+          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * gradElementBytes))
     {
+    }
+
+    // W8A8 uses registered MXFP8 weights (no mirror) and supports FP32 or BF16 dW destinations.
+    MEGAMOE_BALANCE_HD static constexpr WindowLayout W8A8(uint32_t world, uint32_t hidden, uint32_t ffn,
+                                                          uint32_t home, uint32_t replicas)
+    {
+        return WindowLayout(world, hidden, ffn, home, replicas, true, sizeof(float));
     }
 };
 
@@ -171,10 +145,8 @@ enum ForwardDescriptorWord : uint32_t {
     kHomeExperts = 5,
     kPhysicalExperts = 6,
     kAicWorkers = 7,
-#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
     kInboxReadyOffset = 8,  // Nonzero for in-kernel owner pushes.
     kPeerHomeWeights = 9,   // Optional [2, kMaxWorld] uint64 device table for zero-copy VMM home weights.
-#endif
     kStagedUdmaPull = 10,
     kSymW1 = 11,
     kSymS1 = 12,

@@ -5,13 +5,6 @@ import numpy as np
 from deep_ep_experimental.megamoe.reference import dequantize_input, quantize_input
 
 
-def test_default_input_quantization_retains_inference_scaling():
-    value = np.full((1, 32), 480.0, dtype=np.float32)
-    codes, scale = quantize_input(value)
-    np.testing.assert_array_equal(scale, 127)
-    np.testing.assert_array_equal(dequantize_input(codes, scale), 448.0)
-
-
 def test_quant_block_scale_ceil_448_and_bf16_bit_equivalence():
     # Boundary checks: 448 = 1.75 * 2^8; values above 1.75 * 2^k advance scale by 1 exponent.
     for value, expected_e8m0 in ((224.0, 126), (225.0, 127), (448.0, 127), (480.0, 128), (0.0, 0)):

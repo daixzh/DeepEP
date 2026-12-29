@@ -385,14 +385,14 @@ class Benchmark:
         train = self.args.train_policy or self.config.get("train_policy")
         if train is None and prior:
             train = prior.get("train_policy", "single")
-        eligible = (self.config["candidate"].get("build_mode") == "flexbal_train"
+        eligible = (self.config["candidate"].get("build_mode") in ("w8a8_train", "full", "flexbal_train")
                     and self.lock["model"] == "200b" and self.lock["pipeline"] == "auto"
                     and self.lock["planner"] == "device" and self.lock["route_sha256"] != P90_ROUTE_SHA256)
         if train is None and eligible and self.args.automatic_transport and not self.args.transport_override:
             train = CURRENT_REPLAY
         if train and train != "single":
             require(train in TRAIN_POLICIES and eligible and not self.args.transport_override,
-                    "Train replay requires flexbal_train, 200B P50, device planner and automatic transport")
+                    "Train replay requires w8a8_train/full/flexbal_train, 200B P50, device planner and automatic transport")
             current = train in CURRENT_TRAIN_POLICIES
             profile = "fp32" if current else "legacy"
             require(self.args.explicit_profile in (None, profile), "Numeric profile conflicts with train policy")

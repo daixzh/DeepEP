@@ -55,6 +55,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
         mode = "none"
     k3_situ = getattr(b, "_k3_situ", False)
     training = getattr(b, "_training_options", None)
+    pre_gmm2 = bool(getattr(b, "route_weight_before_gmm2", b.need_grad))
     key = (
         k3_situ,
         training,
@@ -66,6 +67,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
         b.max_recv_tokens,
         p.dtype,
         b.need_grad,
+        pre_gmm2,
         b.ranks_per_node,
         mode,
         limit,
@@ -86,7 +88,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
             b._runtime.rank,
             b._runtime.world_size,
             x[:bs],
-            b.need_grad,
+            pre_gmm2,
             b.ranks_per_node,
             **transport,
             **(training.native_kwargs() if training else {}),

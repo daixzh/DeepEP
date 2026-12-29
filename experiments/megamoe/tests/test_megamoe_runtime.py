@@ -271,11 +271,8 @@ def test_bootstrap_rejects_missing_groupless_or_malformed_explicit_endpoint(monk
 def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, flexbal, legacy):
     """A multi-node group larger than the token QP pool used to open the route log."""
     torch = pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe import SymmBuffer
-    from deep_ep_experimental.megamoe._flexbal import api as balanced
-    from deep_ep_experimental.megamoe._native import api as native
+    from deep_ep_experimental.megamoe import SymmBuffer, api as base_api, _w8a8_api as api
 
-    api = balanced if flexbal else native
     world = 64
     group = SimpleNamespace(size=lambda: world)
     plans = []
@@ -303,13 +300,17 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
             size=size, local_address=lambda *args: 0, symmetric_address=lambda *args: 0
         ),
     )
-    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "_extension", lambda: ext)
     monkeypatch.setattr(api, "_extension", lambda: ext)
-    monkeypatch.setattr(api, "_MegaRuntime", runtime)
+    monkeypatch.setattr(base_api, "_MegaRuntime", runtime)
+    monkeypatch.setattr(base_api, "collective_check", check)
     monkeypatch.setattr(api, "collective_check", check)
+    monkeypatch.setattr(base_api, "require_native", lambda name: core)
     monkeypatch.setattr(api, "require_native", lambda name: core)
+    monkeypatch.setattr(base_api, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
-    monkeypatch.setattr(api.SymmBuffer, "allocate_inputs", lambda self: None)
+    monkeypatch.setattr(api.W8A8Buffer, "allocate_inputs", lambda self: None)
     monkeypatch.setattr(torch, "device", lambda name: SimpleNamespace(index=0))
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda device: None), raising=False)
     monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
@@ -334,6 +335,8 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
         ("dense", "0", 0),
         ("0", "0", 0),
         ("on_demand", "1", 0),
+        ("sparse4w12", "0", 12),
+        ("4+12", "0", 12),
     ],
 )
 def test_megamoe_udma_sparse_qp_mode_resolution(monkeypatch, env, dense, expected):
@@ -347,14 +350,16 @@ def test_megamoe_udma_sparse_qp_mode_resolution(monkeypatch, env, dense, expecte
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", env)
     assert _resolve_megamoe_udma_sparse_lanes(32, 32) == expected
     assert _resolve_megamoe_udma_sparse_lanes(56, 32) == expected
+    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=64) == expected
+    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=32) == (0 if env is None else expected)
     assert _resolve_megamoe_udma_sparse_lanes(0, 32) == 0
     assert _resolve_megamoe_udma_sparse_lanes(36, 36) == 0
     encoded = _encode_udma_stages_with_sparse(31, expected)
     assert (encoded & 31) == 31
-    assert (encoded >> 30) == {0: 0, 4: 1}[expected]
+    assert (encoded >> 30) == {0: 0, 4: 1, 12: 2}[expected]
 
 
-@pytest.mark.parametrize("removed", ["sparse2", "sparse1", "2", "1", "sparse8"])
+@pytest.mark.parametrize("removed", ["sparse2", "sparse1", "2", "1", "sparse8", "8+8"])
 def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
     from deep_ep_experimental.megamoe.api import _resolve_megamoe_udma_sparse_lanes
 
@@ -366,35 +371,39 @@ def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
 @pytest.mark.parametrize("flexbal", [False, True])
 def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe._flexbal import api as balanced
-    from deep_ep_experimental.megamoe._native import api as native
+    from deep_ep_experimental.megamoe import api as base_api, _w8a8_api as api
 
     class Preflight(Exception):
         pass
 
-    api = balanced if flexbal else native
     group = SimpleNamespace(size=lambda: 8)
     ext = SimpleNamespace(training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5)
-    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(base_api, "_extension", lambda: ext)
     monkeypatch.setattr(api, "_extension", lambda: ext)
 
     def check(group, stage, error, config):
         assert stage == "configuration"
         raise Preflight(error, config)
 
+    monkeypatch.setattr(base_api, "collective_check", check)
     monkeypatch.setattr(api, "collective_check", check)
 
-    def preflight(mode, dense="0"):
+    def preflight(mode, dense="0", ep=8):
         monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", dense)
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", mode)
         with pytest.raises(Preflight) as caught:
-            api.SymmBuffer(group, 32, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True,
-                           flexbal=flexbal, ranks_per_node=8)
+            api.W8A8Buffer(SimpleNamespace(size=lambda: ep), max(32, ep), 512, 8, 2048, 1024, mma_type="fp8xfp8",
+                           need_grad=True, flexbal=flexbal, ranks_per_node=8)
         return caught.value.args
 
     error, config = preflight("")
-    assert not error and config[-3:] == (32, 56 if flexbal else 32, 4)
-    assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config)
-    assert preflight("dense") == preflight("on_demand", "1") == (error, config[:-1] + (0,))
+    assert not error and config[-3:] == (32, 56 if flexbal else 32, 0)
+    assert preflight("dense") == preflight("on_demand", "1") == (error, config)
+    assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config[:-1] + (4,))
+    assert preflight("sparse4w12") == preflight(" 4+12 ") == (error, config[:-1] + (12,))
+    error64, config64 = preflight("", ep=64)
+    assert not error64 and config64[-3:] == (32, 56 if flexbal else 32, 4)
+    assert preflight("dense", ep=64) == (error64, config64[:-1] + (0,))
     assert "DEEPEP_MEGAMOE_UDMA_QP_MODE" in preflight("invalid")[0]
     assert "DEEPEP_SHMEM_DENSE_QPS" in preflight("", "bad")[0]

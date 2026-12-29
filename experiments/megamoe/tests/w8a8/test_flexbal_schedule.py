@@ -10,7 +10,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 CSRC = HERE.parents[1] / "csrc"
-FLEX = CSRC / "w8a8" / "flexbal"
+FLEX = CSRC
 
 
 def _run_device_fixture(tmp_path, fixture, w8a8_includes, *, product=False):
@@ -20,11 +20,7 @@ def _run_device_fixture(tmp_path, fixture, w8a8_includes, *, product=False):
         pytest.skip("Need a C++17 compiler")
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
-    # Mirror the FlexBal target and its quoted includes without a device build.
-    command.append("-DDEEPEP_MEGAMOE_W8A8_FLEXBAL=1")
     command.extend(["-iquote", str(HERE.parents[3]), "-I" + str(tmp_path), *[f"-I{d}" for d in w8a8_includes["flexbal"]]])
-    if product:
-        command.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     # Zig c++ -O2 sets NDEBUG. Host fixtures require assertions.
     command.extend(["-std=c++17", "-O2", "-UNDEBUG", str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)])
     subprocess.run(command, check=True, timeout=120)

@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import api as primary_api
-from deep_ep_experimental.megamoe._flexbal import api
+from deep_ep_experimental.megamoe import _w8a8_api as api
 from experiments.megamoe.tests.api_test_support import DTYPES, Tensor, quantized_backend as quantized_backend
 
 
@@ -149,7 +149,6 @@ def _fake_torch(backend_torch, monkeypatch):
 def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers=1):
     monkeypatch.setattr(api, "require_native", primary_api.require_native)
     monkeypatch.setattr(api, "_extension", primary_api._extension)
-    monkeypatch.setattr(api, "_MegaRuntime", primary_api._MegaRuntime)
     world = 2
     events = []
     backend.dist.get_world_size = lambda _: world
@@ -286,7 +285,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
     )
     monkeypatch.setattr(api, "npu_api", lambda: npu_proxy)
 
-    runtime_cls = api._MegaRuntime
+    runtime_cls = primary_api._MegaRuntime
 
     class Runtime(runtime_cls):
         def __init__(self, *args, **kwargs):
@@ -301,7 +300,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
                 self.stream = caller
             return caller
 
-    monkeypatch.setattr(api, "_MegaRuntime", Runtime)
+    monkeypatch.setattr(primary_api, "_MegaRuntime", Runtime)
 
     quant_calls = []
 
@@ -314,8 +313,8 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
             Tensor(np.zeros((rows // 64, cols, 2), np.uint8), "float8_e8m0fnu"),
         )
 
-    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8")
-    flex = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8_flexbal")
+    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
     # CPU autograd tests may have imported these names before the fake backend was installed.
     for module in (w8a8, flex):
         monkeypatch.setattr(module, "torch", torch)
@@ -483,7 +482,7 @@ def test_flexbal_recompute_w1_does_not_pin_w2_replica_arena(backend, monkeypatch
 
 
 def _make_ordinary_prepared(stream, home, f, h, tag):
-    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._flexbal._w8a8")
+    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
 
     def pair(n, k, fill):
         return (
@@ -746,8 +745,8 @@ def test_flexbal_async_prefetch_no_global_stream_serialization(backend, monkeypa
 
 
 def test_flexbal_auto_max_recv_tokens_default(backend, monkeypatch):
-    assert api._default_flexbal_max_recv_tokens(4096, 8, 32, 8) == 37888
-    assert api._default_flexbal_max_recv_tokens(16, 1, 2, 2) == 32
+    assert primary_api._default_flexbal_max_recv_tokens(4096, 8, 32, 8) == 37888
+    assert primary_api._default_flexbal_max_recv_tokens(16, 1, 2, 2) == 32
 
     buf, _, _, _, _, _, _, _, _ = _setup_flexbal_buffer(backend, monkeypatch, layers=1)
     buf.destroy()

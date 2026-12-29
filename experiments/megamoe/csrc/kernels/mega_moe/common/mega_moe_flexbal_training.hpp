@@ -1,13 +1,9 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 #pragma once
 
-// The development build fixes the fused pipeline, not its per-launch dtypes.
+// Unified training path preserves per-launch dtype/layout flexibility.
 namespace MegaMoeFlexTrain {
-#if defined(DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY) && DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-constexpr bool kOnly = true;
-#else
 constexpr bool kOnly = false;
-#endif
 }  // namespace MegaMoeFlexTrain
 
 // Share repeated stage bodies in every W8A8 training entry. Do not

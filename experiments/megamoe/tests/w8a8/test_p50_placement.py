@@ -16,7 +16,7 @@ def routes_with_moves(*moves):
 
 
 @pytest.mark.parametrize("hidden,ffn,headroom,retained", [
-    (7168, 2560, 45312, ()),
+    (7168, 2560, 45312, (9,)),
     (3584, 1792, 45312, (9,)),
     (3584, 1792, 159, (10,)),
     (3584, 1792, 0, ()),

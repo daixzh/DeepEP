@@ -119,6 +119,15 @@ inline void CheckTensor(const torch::Tensor& t, int64_t dims, const char* name)
     TORCH_CHECK(t.dim() == dims, name, " must be ", dims, "D");
 }
 
+inline void CheckTensor(c10::Device device, const torch::Tensor& t, torch::IntArrayRef shape,
+                        c10::ScalarType dtype, const char* name)
+{
+    TORCH_CHECK(t.defined(), name, " must be defined");
+    CheckNpuContiguous(t, name);
+    TORCH_CHECK(t.device() == device && t.scalar_type() == dtype && t.sizes() == shape,
+                name, " must match expected device, dtype and shape");
+}
+
 // The scale axes also distinguish the layouts when the FP8 matrix is square.
 inline bool CheckW8A8ForwardWeight(const torch::Tensor& data, const torch::Tensor& scale,
                                    c10::Device device, int64_t e, int64_t k, int64_t n, const char* name)

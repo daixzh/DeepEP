@@ -263,16 +263,11 @@ def validate_reference(lock, prior):
 
 
 def native_payload_names(mode):
-    """One core extension plus each host/device pair built by W8A8.cmake."""
-    require(mode in ("flexbal_train", "flexbal_dev", "w8a8_train", "train", "full"),
+    """One core extension plus the unified MegaMoE host/device library pair."""
+    require(mode in ("w8a8_train", "full", "flexbal_train", "flexbal_dev"),
             "P50 requires a W8A8 training build")
     root = "deep_ep_experimental/megamoe/"
-    names = {"deep_ep/_C.so", root + "_C.so", root + "libmegamoe_kernel.so"}
-    if mode in ("w8a8_train", "train", "full"):
-        names.update((root + "_native_C.so", root + "libmegamoe_w8a8_native.so"))
-    if mode in ("train", "full"):
-        names.update((root + "_flexbal_C.so", root + "libmegamoe_w8a8_flexbal.so"))
-    return names
+    return {"deep_ep/_C.so", root + "_C.so", root + "libmegamoe_kernel.so"}
 
 
 def validate_proof(proof, lock):

@@ -17,7 +17,7 @@
 namespace {
 using U = uint32_t;
 struct Params {
-    U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8;
+    U world, experts, ffn, rank = 0, maps = 0, mapStride = 1, ranksPerNode = 8, dispatchQpPlan = 0;
     U udmaStages = MegaMoeTransport::kW8A8Default | MegaMoeTransport::kW8A8UdmaTuning |
                    MegaMoeTransport::kW8A8UdmaSchedule;
     U saveMode = 1;
@@ -55,6 +55,7 @@ struct FusedTrain {
     U Rows(U e) const { return rows.at(e); }
     U Begin(U e) const { U n = 0; for (U i = 0; i < e; ++i) n += Rows(i); return n; }
     U Total() const { return Begin(a.experts); }
+    U SourceRow(U e, U peer) const { return Rows(e) * peer / a.world; }
     U I32(U ptr, uint64_t i) const {
         assert(ptr == a.maps && i < Total());
         if (ptr == 3) return static_cast<U>(i / 32U);  // One full self stripe per worker.

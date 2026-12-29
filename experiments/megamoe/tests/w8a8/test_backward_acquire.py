@@ -9,15 +9,13 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 CSRC = HERE.parents[1] / "csrc"
-FLEX = CSRC / "w8a8/flexbal"
-STAGE = "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+SCHEDULE = (CSRC / "kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
 FENCE = "DataSyncBarrier<MemDsbT::ALL>();"
 
 
-def _method(name, variant="flexbal"):
-    schedule = (CSRC / "w8a8" / variant / STAGE).read_text(encoding="utf-8")
-    start = schedule.index("FusedTrain::" + name + "(")
-    return schedule[start:schedule.index("\n}", start) + 2]
+def _method(name):
+    start = SCHEDULE.index("FusedTrain::" + name + "(")
+    return SCHEDULE[start:SCHEDULE.index("\n}", start) + 2]
 
 
 def test_backward_ready_consumers(tmp_path):
@@ -32,10 +30,8 @@ def test_backward_ready_consumers(tmp_path):
     (tmp_path / "early_dy.inc").write_text(dy[start:end], encoding="utf-8")
     for name in ("SendNextDxRowGroup", "WaitDw2InputsWithDw1"):
         (tmp_path / f"{name}.inc").write_text("bool " + _method(name), encoding="utf-8")
-    native = _method("SendNextDxRowGroup", "native").replace("FusedTrain::", "NativeTrain::", 1)
-    (tmp_path / "native_dx.inc").write_text("bool " + native, encoding="utf-8")
     exe = tmp_path / ("acquire.exe" if os.name == "nt" else "acquire")
-    subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", "-I" + str(tmp_path), "-I" + str(FLEX),
+    subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", "-I" + str(tmp_path), "-I" + str(CSRC),
                     "-I" + str(HERE.parents[3]), str(HERE / "backward_acquire_test.cpp"), "-o", str(exe)],
                    check=True, timeout=120)
     subprocess.run([str(exe)], check=True, timeout=15)

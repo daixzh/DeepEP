@@ -10,18 +10,12 @@ from pathlib import Path
 
 
 def _writer(op):
-    """Resolve the provider selected by SymmBuffer, including mixed wheels."""
-    provider = getattr(op, "_training_api", None)
-    if provider is None:
-        from ... import _C
+    """Resolve the unified MegaMoE extension."""
+    from ...api import _extension
 
-        return _C, "bf16", "libmegamoe_kernel.so"
-    extension = provider._extension()
-    # flexbal_train can run flexbal=False using the same FlexBal timer ABI.
-    module = extension.__name__.rsplit(".", 1)[-1]
-    abi = "native" if module == "_native_C" else "flexbal"
-    library = "libmegamoe_kernel.so" if module == "_C" else f"libmegamoe_w8a8_{abi}.so"
-    return extension, abi, library
+    extension = _extension()
+    abi = "w8a8" if getattr(op, "_w8a8_training", False) else "bf16"
+    return extension, abi, "libmegamoe_kernel.so"
 
 
 class TimerCapture:

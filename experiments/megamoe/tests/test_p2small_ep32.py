@@ -35,8 +35,8 @@ def test_worker_checks_w8a8_before_device_access(tmp_path, monkeypatch, capabili
     error = "W8A8 training is disabled" if capability is False else "Expected 8 visible NPUs"
     with pytest.raises(RuntimeError, match=error):
         exec(launch.WORKER, {})
-    extension.build_mode = "flexbal_dev"
-    with pytest.raises(RuntimeError, match="Native EP32"):
+    extension.build_mode = "bf16_train"
+    with pytest.raises(RuntimeError, match="W8A8 training|Native EP32"):
         exec(launch.WORKER, {})
 
 

@@ -1586,9 +1586,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             const auto weightWorkers = ForwardReplicaWeightWorkers();
 #ifdef DEEPEP_MEGAMOE_UDMA
             MegaMoeReplicaForward::AsyncGetService asyncWeights(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers, waveFirst_.expert,
-                params_.tilingData->replicaWeightOffset, timer_, worldSize_, params_.tilingData->dispatchRanksPerNode,
-                MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages));
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers,
+                waveFirst_.expert, params_.tilingData->replicaWeightOffset, timer_,
+                worldSize_, params_.tilingData->dispatchRanksPerNode,
+                MegaMoeTransport::SparseQpSpec(params_.tilingData->udmaStages));
 #endif
             const auto weightsPending = [&]() __aicore__ {
                 if (weightWorkers == 0U) return replicaCopies.Pending() || downWeights.Pending() || push.Pending();

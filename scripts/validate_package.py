@@ -151,23 +151,8 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             if len(extensions) != 1 or any(component + n not in names for n in required):
                 raise RuntimeError("Incomplete MegaMoE wheel")
             expected = {extensions[0], component + "libmegamoe_kernel.so"}
-            # Older wheels did not advertise separate training extensions.
-            mode = info["megamoe"].get("build_mode")
-            variants = []
-            if mode in ("full", "train", "w8a8_train"):
-                variants.append("native")
-            if mode in ("w8a8_train", "flexbal_train", "flexbal_dev") and component + "_flexbal/api.py" not in names:
-                raise RuntimeError("Incomplete MegaMoE primary FlexBal extension")
-            if mode in ("full", "train"):
-                variants.append("flexbal")
-            for variant in variants:
-                prefix = component + f"_{variant}_C."
-                matches = [n for n in libraries if n.startswith(prefix)]
-                if len(matches) != 1 or component + f"_{variant}/api.py" not in names:
-                    raise RuntimeError(f"Incomplete MegaMoE {variant} training extension")
-                expected.update((matches[0], component + f"libmegamoe_w8a8_{variant}.so"))
             if len(libraries) != len(expected) or set(libraries) != expected:
-                raise RuntimeError("Incomplete MegaMoE wheel: expected one device library per Host extension")
+                raise RuntimeError("Incomplete MegaMoE wheel: expected one _C extension and one libmegamoe_kernel.so")
         elif members:
             raise RuntimeError("MegaMoE payload in an OFF wheel; use a fresh build directory")
         component = "deep_ep_experimental/ep_gmm_fused/"
@@ -317,54 +302,42 @@ def resolve_component_paths(env, source):
 
 
 def megamoe_probe(config):
-    """Exercise installed providers together so symbols and ABI mixups cannot hide."""
+    """Exercise the unified MegaMoE extension so symbols and ABI mixups cannot hide."""
     mode = config["build_mode"]
-    if mode not in ("full", "train", "w8a8_train", "bf16_train", "bf16_dev", "flexbal_train", "flexbal_dev"):
+    if mode not in ("full", "w8a8_train", "bf16_train"):
         raise RuntimeError(f"Unknown MegaMoE build mode: {mode!r}")
     return f"""
 import pathlib, sys, torch, torch_npu
 from deep_ep_experimental.megamoe.api import _extension
 
 mode = {mode!r}
-bf16 = mode in ("full", "train", "bf16_train", "bf16_dev")
-timer = {config["timer"]!r}
-detail = {config["timer_detail"]!r}
-udma = {config["udma"]!r}
+infer = mode == "full"
+w8a8 = mode in ("full", "w8a8_train")
+bf16 = mode in ("full", "bf16_train")
+timer = {config['timer']!r}
+detail = {config['timer_detail']!r}
+udma = {config['udma']!r}
 
-def check(module, *, training_bf16=False, infer=False):
-    assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
-    assert module.api_protocol == (7 if training_bf16 else 16)
-    assert module.build_mode == mode and module.timer_enabled is timer
-    assert callable(getattr(module, "training_udma_qps", None)) is udma
-    assert module.inference_enabled is module.quantized_enabled is infer
-    assert module.bf16_training_enabled is module.bf16_enabled is training_bf16
-    assert module.w8a8_training_enabled is (not training_bf16)
-    assert callable(getattr(getattr(module, "Plan", None), "forward", None)) is infer
-    if training_bf16:
-        assert callable(module.BF16Plan.forward) and callable(module.BF16Plan.backward)
-        assert module.balance_protocol == 4 and callable(module.BalancePlan.publish_weights)
-        assert callable(module.BalancePlan.reduce_gradients) and module.timer_detail_enabled is detail
-    else:
-        assert callable(module.Plan.training_forward) and callable(module.W8A8BackwardPlan.backward)
-
-primary = _extension()
+module = _extension()
+assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
+assert module.api_protocol == 16
+assert module.build_mode == mode and module.timer_enabled is timer
+assert module.timer_detail_enabled is detail
+assert callable(getattr(module, "training_udma_qps", None)) is udma
+assert module.inference_enabled is module.quantized_enabled is infer
+assert module.bf16_training_enabled is module.bf16_enabled is bf16
+assert module.w8a8_training_enabled is w8a8
+assert callable(getattr(getattr(module, "Plan", None), "forward", None)) is infer
+assert callable(module.BalancePlan.rank_plan) and module.w8a8_balance_protocol == 5
 if bf16:
-    check(primary, training_bf16=True, infer=mode == "full")
-if mode not in ("bf16_train", "bf16_dev"):
-    from deep_ep_experimental.megamoe._flexbal.api import _extension as flexbal
-    flex = flexbal()
-    assert (flex is primary) is (not bf16)
-    check(flex, infer=mode == "full")
-    assert flex.timer_detail_enabled is detail and flex.w8a8_balance_protocol == 5
-    assert callable(flex.BalancePlan.rank_plan) and callable(flex.flexbal_pipeline_masks)
-    assert callable(flex._stage_mx_replica)
-if mode in ("full", "train", "w8a8_train"):
-    from deep_ep_experimental.megamoe._native.api import _extension as native
-    plain = native()
-    assert plain is not primary and plain is not flex
-    check(plain)
+    assert callable(module.BF16Plan.forward) and callable(module.BF16Plan.backward)
+    assert module.balance_protocol == 4 and callable(module.BalancePlan.publish_weights)
+    assert callable(module.BalancePlan.reduce_gradients)
+if w8a8:
+    assert callable(module.Plan.training_forward) and callable(module.W8A8BackwardPlan.backward)
+    assert callable(module.flexbal_pipeline_masks) and callable(module._stage_mx_replica)
 assert not torch.npu.is_initialized()
-print("Installed MegaMoE providers verified", mode)
+print("Installed MegaMoE provider verified", mode)
 """
 
 

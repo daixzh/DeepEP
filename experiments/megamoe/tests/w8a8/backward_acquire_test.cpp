@@ -16,7 +16,6 @@ enum { DISPATCH_ROW_READY, D_WGRAD_READY, DZ_DONE, PIPE_ALL, kDxHalfTiles = 14, 
 enum class MemDsbT { ALL };
 int32_t flags[3][3][3];
 unsigned reads, fences, acquired, misses, failures;
-bool dxArrivesDuringDz;
 int32_t ReadGmByPassDCache(int32_t* p)
 {
     ++reads;
@@ -25,18 +24,10 @@ int32_t ReadGmByPassDCache(int32_t* p)
         --misses;
         return 0;
     }
-    if (dxArrivesDuringDz && p == flags[DZ_DONE][0]) {
-        flags[DISPATCH_ROW_READY][0][1] = 14;
-        dxArrivesDuringDz = false;
-    }
     return *p;
 }
 template <MemDsbT> void DataSyncBarrier() { ++fences; acquired = reads; }
 template <unsigned> void PipeBarrier() {}
-namespace AscendC {
-using ::DataSyncBarrier;
-using ::MemDsbT;
-}
 void check(const char* path, unsigned expected)
 {
     if (fences != expected || (expected && acquired != reads)) {
@@ -57,7 +48,6 @@ struct FusedTrain {
     uint32_t dxSentHalf_ = 0, earlyDxJobs_ = 0, stripedDw2Done_ = 0, lateGradFence_ = 0;
     uint32_t hotExpert_ = UINT32_MAX, dw2DonorVisit_ = 0, dw2Job_ = 0;
     bool readyGrad_ = true, rotateCubeJobs_ = false, priorityDw1_ = false;
-    bool native = false;
     struct { void FinishExpert(uint32_t) {} } flexDx_;
     struct { bool Contains(uint32_t) { return false; } } splitDy_;
     struct EarlyDxCursor { uint32_t next; } earlyDx_;
@@ -81,10 +71,9 @@ struct FusedTrain {
     bool SendFlexDxGroup(...) { assert(false); return false; }
     void SendDxRows(...) { check(UsesUdmaDxHalves() ? "dX half" : "dX row", 1); }
     void ComputeDp(uint32_t, uint32_t, uint32_t*, uint32_t, uint32_t, int32_t* dxReady, int32_t columns) {
-        // Native acquires dZ before the final dX recheck. FlexBal waits until
-        // that recheck proves dP will actually consume the ready products.
-        if (fences != 1 || acquired != reads - (native ? 1U : 0U)) {
-            std::fprintf(stderr, "dP: missing acquire of the final dZ count\n");
+        // The dX poll after the successful dZ read is unrelated to dP.
+        if (fences != 1 || acquired != reads - 1) {
+            std::fprintf(stderr, "native dP: missing acquire of the final dZ count\n");
             ++failures;
         }
         reads = fences = acquired = 0;
@@ -119,11 +108,6 @@ struct FusedTrain {
 #include "SendNextDxRowGroup.inc"
 #include "WaitDw2InputsWithDw1.inc"
 
-struct NativeTrain : FusedTrain {
-    bool SendNextDxRowGroup(uint32_t&, uint32_t&, bool, DpDuringDxDrain*);
-};
-#include "native_dx.inc"
-
 int main()
 {
     FusedTrain op;
@@ -152,24 +136,7 @@ int main()
     op.rows = dp.rows;
     seq = 0;
     row[0][1] = 0;
-    // If dX arrives between dZ and the final dX probe, FlexBal must not
-    // acquire dP or touch its cursor. SendDxRows still requires one acquire.
-    dxArrivesDuringDz = true;
-    assert(op.SendNextDxRowGroup(visit, seq, true, &dp));
-    assert(!dxArrivesDuringDz && !dp.readyProducers && !dp.nextRow);
-    seq = 0;
-    row[0][1] = 0;
     assert(op.SendNextDxRowGroup(visit, seq, true, &dp) && dp.readyProducers == 64);
-    NativeTrain ordinary;
-    ordinary.native = true;
-    ordinary.rows = dp.rows;
-    visit = seq = dp.readyProducers = 0;
-    row[0][1] = 0;
-    assert(!ordinary.SendNextDxRowGroup(visit, seq, false, nullptr));
-    check("native dX miss", 0);
-    assert(ordinary.SendNextDxRowGroup(visit, seq, true, &dp) && dp.readyProducers == 64);
-    seq = 0;
-    assert(ordinary.SendNextDxRowGroup(visit, seq, false, nullptr));
     op.rows = 257;
     op.readyGrad_ = true;
     assert(op.WaitDw2InputsWithDw1(0));

@@ -1,4 +1,4 @@
-"""Host-only checks for W8A8 selection and the shared public buffer ABI."""
+"""Host-only checks for unified single-_C W8A8/BF16 selection and route_weight_before_gmm2."""
 
 import inspect
 from types import SimpleNamespace
@@ -6,40 +6,37 @@ from unittest.mock import Mock
 
 import pytest
 
-from deep_ep_experimental.megamoe import api
-from deep_ep_experimental.megamoe._native import api as native
+from deep_ep_experimental.megamoe import api, balancing, _w8a8_api as w8a8_api
 
 
 @pytest.mark.parametrize("positional", [True, False])
-@pytest.mark.parametrize("explicit", [True, False])
-def test_native_plan_selected_at_construction(monkeypatch, positional, explicit):
-    monkeypatch.setattr(native.SymmBuffer, "__init__", lambda *a, **kw: None)
-    monkeypatch.setattr(native.SymmBuffer, "__del__", lambda _: None)
+@pytest.mark.parametrize("flexbal", [False, True])
+def test_w8a8_training_uses_unified_w8a8_buffer(monkeypatch, positional, flexbal):
+    monkeypatch.setattr(w8a8_api.W8A8Buffer, "__init__", lambda *a, **kw: None)
+    monkeypatch.setattr(w8a8_api.W8A8Buffer, "__del__", lambda _: None)
     args = (object(), 64, 512, 6, 4096, 2048)
-    options = {"need_grad": True}
-    if explicit:
-        options["flexbal"] = False
+    options = {"need_grad": True, "flexbal": flexbal}
     if positional:
         args += (0, "fp8xfp8")
     else:
         options["mma_type"] = "fp8xfp8"
     buf = api.SymmBuffer(*args, **options)
     assert isinstance(buf, api.SymmBuffer)
-    assert type(buf) is native.SymmBuffer
-    assert buf._training_api is native
+    assert type(buf) is w8a8_api.W8A8Buffer
     assert inspect.signature(api.SymmBuffer).parameters["flexbal"].default is False
-    assert native._MegaRuntime is api._MegaRuntime
-    op = Mock()
-    monkeypatch.setattr(native, "fp8_fp4_mega_moe", op)
-    weights, grad = object(), object()
-    api.fp8_fp4_mega_moe(None, None, None, buf, prepared_weights=weights, weight_grad_out=grad)
-    assert op.call_args.args[3] is buf
-    assert op.call_args.kwargs["prepared_weights"] is weights
-    assert op.call_args.kwargs["weight_grad_out"] is grad
+    assert inspect.signature(api.SymmBuffer).parameters["route_weight_before_gmm2"].default is None
 
 
-@pytest.mark.parametrize("mma,training", [("bf16xbf16", True), ("fp8xfp4", False)])
-def test_original_abis_keep_their_plan(monkeypatch, mma, training):
+def test_bf16_flexbal_routes_to_balanced_bf16_buffer(monkeypatch):
+    monkeypatch.setattr(balancing.BalancedBF16Buffer, "__init__", lambda *a, **kw: None)
+    monkeypatch.setattr(balancing.BalancedBF16Buffer, "__del__", lambda _: None)
+    buf = api.SymmBuffer(object(), 64, 512, 6, 4096, 2048, mma_type="bf16xbf16", need_grad=True, flexbal=True)
+    assert isinstance(buf, api.SymmBuffer)
+    assert type(buf) is balancing.BalancedBF16Buffer
+
+
+@pytest.mark.parametrize("mma,training", [("bf16xbf16", True), ("bf16xbf16", False), ("fp8xfp4", False)])
+def test_native_bf16_and_w4a8_keep_symm_buffer(monkeypatch, mma, training):
     monkeypatch.setattr(api.SymmBuffer, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(api.SymmBuffer, "__del__", lambda _: None)
     buf = api.SymmBuffer(mma_type=mma, need_grad=training)
@@ -47,7 +44,7 @@ def test_original_abis_keep_their_plan(monkeypatch, mma, training):
     assert buf._training_api is None
 
 
-@pytest.mark.parametrize("mode", ["train", "w8a8_train", "flexbal_train", "flexbal_dev", "bf16_train"])
+@pytest.mark.parametrize("mode", ["w8a8_train", "bf16_train"])
 def test_w8a8_inference_requires_full_wheel(monkeypatch, mode):
     monkeypatch.setattr(api, "build_mode", lambda: mode)
     with pytest.raises(RuntimeError, match="inference"):
@@ -59,83 +56,51 @@ def test_reject_non_boolean_selection():
         api.SymmBuffer(mma_type="fp8xfp8", need_grad=True, flexbal=1)
 
 
-def test_flexbal_uses_its_own_plan_and_shared_runtime(monkeypatch):
-    from deep_ep_experimental.megamoe._flexbal import api as flex
+def test_route_weight_before_gmm2_validation(monkeypatch):
+    group = SimpleNamespace(size=lambda: 8)
+    ext = SimpleNamespace(
+        build_mode="full", training_udma_qps=lambda: 32, w8a8_default_udma_stages=31,
+        _inference_max_recv_tokens=lambda *a: 2048,
+    )
+    monkeypatch.setattr(api, "StoreGroup", SimpleNamespace)
+    monkeypatch.setattr(api, "build_mode", lambda: "full")
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "_extension", lambda: ext)
 
-    monkeypatch.setattr(flex.SymmBuffer, "__init__", lambda *a, **kw: None)
-    monkeypatch.setattr(flex.SymmBuffer, "__del__", lambda _: None)
-    buf = api.SymmBuffer(object(), 64, 512, 6, 4096, 2048, mma_type="fp8xfp8", need_grad=True, flexbal=True)
-    assert type(buf) is flex.SymmBuffer
-    assert isinstance(buf, api.SymmBuffer)
-    assert buf._training_api is flex
-    assert flex._MegaRuntime is api._MegaRuntime
-    op = Mock()
-    monkeypatch.setattr(flex, "mega_moe", op)
-    api.mega_moe(None, None, None, None, None, buf)
-    assert op.call_args.args[5] is buf
+    class Checked(Exception):
+        pass
 
+    def check(g, stage, error, config=None):
+        if error:
+            raise ValueError(error)
+        raise Checked(config)
 
-def test_prepared_weight_types_shared_between_variants():
-    pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe._flexbal import _w8a8 as flex
-    from deep_ep_experimental.megamoe._native import _w8a8 as plain
+    monkeypatch.setattr(api, "collective_check", check)
+    monkeypatch.setattr(w8a8_api, "collective_check", check)
 
-    assert flex.PreparedW8A8Weight is plain.PreparedW8A8Weight
-    assert flex.PreparedSharedW8A8Weights is plain.PreparedSharedW8A8Weights
-
-
-@pytest.mark.parametrize("mode", ["flexbal_train", "flexbal_dev", "w8a8_train", "train", "full"])
-def test_flexbal_extension_ownership(monkeypatch, mode):
-    from deep_ep_experimental.megamoe._flexbal import api as flex
-
-    primary = mode not in ("train", "full")
-    main = SimpleNamespace(build_mode=mode, api_protocol=16 if primary else 7)
-    extra = SimpleNamespace(build_mode=mode, api_protocol=16)
-    modules = {api.__package__ + "._C": main}
-    if not primary:
-        modules[".._flexbal_C"] = extra
-    loader = Mock(side_effect=lambda name, *args: modules[name])
-    for module in (api, flex):
-        monkeypatch.setattr(module, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
-        monkeypatch.setattr(module, "importlib", SimpleNamespace(import_module=loader))
-        module._extension.cache_clear()
-    try:
-        assert api.build_mode() == mode
-        assert flex._extension() is (main if primary else extra)
-        assert loader.call_count == (1 if primary else 2)
-        if primary:
-            assert flex.build_mode() == mode
-        api._extension.cache_clear()
-        main.api_protocol = 7 if primary else 6
-        with pytest.raises(RuntimeError, match="versions differ"):
-            api._extension()
-    finally:
-        api._extension.cache_clear()
-        flex._extension.cache_clear()
-
-
-def test_offline_shared_snapshot_uses_flexbal_without_changing_native(monkeypatch):
-    from deep_ep_experimental.megamoe._flexbal import api as flex
-
-    shared = (object(), object())
-    routed = (object(), object())
-    snapshot = Mock()
-    plain = Mock()
-    monkeypatch.setattr(flex, "prepare_w8a8_weights", snapshot)
-    monkeypatch.setattr(native, "prepare_w8a8_weights", plain)
-    assert api.prepare_w8a8_weights(*routed, shared_weights=shared) is snapshot.return_value
-    snapshot.assert_called_once_with(*routed, shared_weights=shared)
-    options = dict(sym_buffer=None, symmetric_layer=None, shared_weights=shared, weight_quant="2d")
-    assert api.prepare_w8a8_weights(*routed, **options) is snapshot.return_value
-    snapshot.assert_called_with(*routed, **options)
-    assert api.prepare_w8a8_weights(*routed) is plain.return_value
-    plain.assert_called_once_with(*routed)
+    # Training rejects route_weight_before_gmm2=False
+    with pytest.raises(ValueError, match="route_weight_before_gmm2"):
+        api.SymmBuffer(group, 16, 128, 2, 1024, 256, mma_type="bf16xbf16", need_grad=True,
+                       max_recv_tokens=256, route_weight_before_gmm2=False)
+    with pytest.raises(ValueError, match="route_weight_before_gmm2"):
+        api.SymmBuffer(group, 16, 128, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
+                       route_weight_before_gmm2=False)
+    # W4A8 rejects route_weight_before_gmm2=True
+    with pytest.raises(ValueError, match="route_weight_before_gmm2|W4A8"):
+        api.SymmBuffer(group, 16, 128, 2, 1024, 256, mma_type="fp8xfp4", need_grad=False,
+                       route_weight_before_gmm2=True)
+    # BF16 and W8A8 inference accept both False (default) and True (train-infer unity)
+    for mma in ("bf16xbf16", "fp8xfp8"):
+        for pre in (False, True):
+            with pytest.raises(Checked):
+                api.SymmBuffer(group, 16, 128, 2, 1024, 256, mma_type=mma, need_grad=False,
+                               route_weight_before_gmm2=pre)
 
 
 @pytest.mark.parametrize("phase", ["both", "forward", "backward", "backward_recompute"])
 def test_offline_shared_phase_reaches_both_quantizers(monkeypatch, phase):
     pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe._flexbal import _w8a8, _w8a8_flexbal
+    from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal
 
     routed, shared = Mock(), Mock()
     monkeypatch.setattr(_w8a8, "prepare_weights", routed)

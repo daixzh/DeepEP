@@ -8,8 +8,8 @@ import pytest
 from experiments.megamoe.tests.w8a8._compile import compile_harness
 
 
-@pytest.mark.parametrize("udma,product", [(False, False), (True, False), (True, True)])
-def test_training_udma_policy(tmp_path, w8a8_includes, udma, product):
+@pytest.mark.parametrize("udma", [False, True])
+def test_training_udma_policy(tmp_path, w8a8_includes, udma):
     # Substitute just the exception macro. The policy and device-side predicates are real headers.
     check = tmp_path / "c10/util/Exception.h"
     check.parent.mkdir(parents=True)
@@ -175,9 +175,11 @@ void checkTrainingQps() {
                 const auto q = W8A8UdmaQueueForOwner(w, rank, ep, 8, 32);
                 const auto bf16 = TrainingUdmaQueueForOwner(w, rank, ep, 8, 32);
                 const auto rotated = (w & ~3U) | ((w + 3U - rank % 4U) % 4U);
-                assert(bf16 == (ep >= 32 ? rotated : w));
-                assert(q == (ep >= 16 ? rotated : w));
-                assert(q / 4 == w / 4);
+                const auto ep16 = (w & ~7U) | (((w & 7U) + 2U * (rank % 4U)) & 7U);
+                assert(bf16 == (ep >= 16 ? rotated : w));
+                assert(q == (ep == 16 ? ep16 : (ep > 16 ? rotated : w)));
+                if (ep != 16) assert(q / 4 == w / 4);
+                else assert(q / 8 == w / 8);
                 narrow += q % 4 == 3;
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 4, 32) == w);
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 8, 16) == w);
@@ -185,13 +187,13 @@ void checkTrainingQps() {
                 assert(W8A8UdmaQueueForOwner(w, rank, 36, 8, 32) == w);
                 assert(W8A8UdmaQueueForOwner(w, rank, ep, 16, 32) == w);
             }
-            if (ep >= 16) assert(narrow == 2);
+            if (ep > 16) assert(narrow == 2);
         }
     }
 }
 
 void check_backward_transport(int expected, bool defaults = false) {
-    using namespace deepep::megamoe_flexbal;
+    using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
     TrainParams a{};
@@ -461,7 +463,7 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
                          int finalPacked = 0, int guestPrefix = 0, int peerCut = 0, int saveBatch = 0, int lag2 = 0,
                          int routeSplit = 0, int burst8 = 0, int sharedEarly = 0) {
     using namespace MegaMoeTransport;
-    using namespace deepep::megamoe_flexbal;
+    using namespace deepep::megamoe;
     assert(!(FlexLaunch(31U, true, true, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, false, true) & kFlexDeferQuiet));
     assert(!(FlexLaunch(31U, false, true, false) & kFlexDeferQuiet));
@@ -520,7 +522,7 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
 // Exercise the same physical, saved-Gate/Up layout in both training builds.
 // The capacity of the 32-entry row-group bitset is inclusive at M8192.
 void check_training_schedule() {
-    using namespace deepep::megamoe_flexbal;
+    using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
     static_assert(flexbal::FitsTrainingShape(32, 16, 256, 8, 3584, 1792));
@@ -569,7 +571,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
-    using namespace deepep::megamoe_flexbal;
+    using namespace deepep::megamoe;
     using namespace MegaMoeTransport;
     using namespace MegaMoeTrainW8A8;
     static_assert(!flexbal::FitsTrainingShape(2, 128, 4096, 8, 3584, 1792));
@@ -699,7 +701,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::string_view(argv[1]) == "paired") {
-        using namespace deepep::megamoe_flexbal;
+        using namespace deepep::megamoe;
         auto toggle = [](const char* key, int enabled) {
 #ifdef _WIN32
             const int rc = _putenv_s(key, enabled ? "1" : "0");
@@ -756,13 +758,13 @@ int main(int argc, char** argv) {
         uint32_t bs = 4096, topK = 8, moeExpertPerRank = 8, hiddenDim = 2 * 1792, aicNum = 32, h = 3584;
     };
     auto configure = [](Tiling t) {
-        deepep::megamoe_flexbal::ConfigureW8A8Dispatch(t);
+        deepep::megamoe::ConfigureW8A8Dispatch(t);
         return t;
     };
     for (uint32_t mask = 0; mask < 256; ++mask) {
         uint8_t stages;
         try {
-            stages = deepep::megamoe_flexbal::W8A8TrainingTransport(mask);
+            stages = deepep::megamoe::W8A8TrainingTransport(mask);
         } catch (const std::runtime_error&) {
             return expected == "error" ? 0 : 1;
         }
@@ -773,7 +775,7 @@ int main(int argc, char** argv) {
         assert(UseW8A8UdmaTuning(stages) == tuned);
         assert(UseW8A8UdmaSchedule(stages) == scheduled);
         for (Stage stage : {BackwardRedispatch, BackwardDispatch}) {
-            using deepep::megamoe_flexbal::W8A8MxRowBytes;
+            using deepep::megamoe::W8A8MxRowBytes;
             const bool packed = scheduled && (mask & stage);
             assert(W8A8MxRowBytes(stages, stage, 3584, false) == (packed ? 3712U : 0U));
             assert(W8A8MxRowBytes(stages, stage, 7168, false) == (packed ? 7424U : 0U));
@@ -823,7 +825,7 @@ int main(int argc, char** argv) {
         // bits. A large native receive window must never enter the four-wave
         // delayed-quiet path. Widening source-owned dY is independent.
         if (mask == 31U) {
-            using namespace deepep::megamoe_flexbal;
+            using namespace deepep::megamoe;
             const bool active = !legacy && kW8A8Default == 31U;
             assert(FlexLaunch(mask, false, false, false) == stages);
             const uint32_t fwd = FlexLaunch(mask, false, true, true);
@@ -903,20 +905,13 @@ int main(int argc, char** argv) {
 }
 '''
     defines = ["DEEPEP_MEGAMOE_UDMA"] if udma else []
-    if product:
-        defines.append("DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
-    output = compile_harness(tmp_path, "policy", source, w8a8_includes["flexbal"], [*defines, "DEEPEP_MEGAMOE_W8A8_FLEXBAL=1"])
+    output = compile_harness(tmp_path, "policy", source, w8a8_includes["flexbal"], defines)
     tuning = "DEEPEP_MEGAMOE_W8A8_UDMA_TUNING"
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
     if udma:
         subprocess.run([str(output), "training"], env=clean, check=True, timeout=10)
-    if product:
-        # Diagnostic environment settings must not affect a production launch.
-        env = {**clean, prefix + "PIPELINE": "legacy", prefix + "BWD_W1_MTE": "0", tuning: "0", schedule: "0"}
-        subprocess.run([str(output)], env=env, check=True, timeout=10)
-        return
     for qp4, mte, expected in ((None, None, "defaults"), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
                                ("1", "1", 3), ("bad", "1", -1), ("1", "bad", -1)):
         env = clean.copy()

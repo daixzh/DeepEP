@@ -1,6 +1,7 @@
 // CPU schedule injection for the two forward barriers sharing a peer line.
 #include <cassert>
 #include <cstdint>
+#include "common/mega_moe_balance_layout.hpp"
 #include <type_traits>
 
 #define __aicore__
