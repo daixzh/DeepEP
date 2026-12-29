@@ -72,8 +72,13 @@ _SPARSE_QP_SHIFT = 30
 _SPARSE_LANES_TO_MODE = {0: 0, 4: 1}
 
 
-def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
-    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand)."""
+def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size: int = 0) -> int:
+    """Resolve MegaMoE sparse per-peer UDMA QP lanes (0=dense, 4=on_demand).
+
+    When DEEPEP_MEGAMOE_UDMA_QP_MODE is unset (or "auto"), default to dense for
+    EP <= 32 (where full 32/56 QPs initialize quickly and avoid sparse QP
+    throughput loss) and on_demand (sparse4) for large EP > 32 (EP64/EP128).
+    """
     if not udma_qps:
         return 0
     dense = os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0")
@@ -82,13 +87,15 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
     if token_qps != 32 or dense == "1":
         return 0
     raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
-    mode = (raw or "").strip().lower() or "on_demand"
+    mode = (raw or "").strip().lower()
+    if not mode or mode == "auto":
+        return 0 if 0 < world_size <= 32 else 4
     if mode in ("dense", "0", "off", "legacy"):
         return 0
     if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4"):
         return 4
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default) or dense; "
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of auto, on_demand, or dense; "
         f"got {raw!r}"
     )
 
@@ -347,7 +354,7 @@ class SymmBuffer:
                 if _reserve_replica_weight_qps and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
-            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。

@@ -260,7 +260,7 @@ class W8A8Buffer(SymmBuffer):
                 # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
                 # Preserve every original token QP and use spare IDs for forward weights.
                 udma_qps = max(udma_qps, min(2 * udma_qps, 56))
-            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps)
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size)
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。

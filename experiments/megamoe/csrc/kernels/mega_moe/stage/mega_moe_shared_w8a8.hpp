@@ -807,44 +807,79 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
     dstDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
     dstScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
 
-    LocalTensor<bfloat16_t> gateUb{TPosition::VECIN, 0U, 64U * 128U};
-    LocalTensor<bfloat16_t> upUb{TPosition::VECIN, 16U * 1024U, 64U * 128U};
-    LocalTensor<float> fp32Ub{TPosition::VECCALC, 32U * 1024U, 32U * 128U};
-    LocalTensor<uint16_t> pairedUb{TPosition::VECCALC, 48U * 1024U, 16U * 128U};
-    LocalTensor<int8_t> outDataUb{TPosition::VECOUT, 52U * 1024U, 128U * 32U};
-    LocalTensor<uint8_t> scale0Ub{TPosition::VECCALC, 56U * 1024U, 128U};
-    LocalTensor<uint8_t> scale1Ub{TPosition::VECCALC, 56U * 1024U + 128U, 128U};
-    LocalTensor<uint16_t> pairScratchUb{TPosition::VECCALC, 56U * 1024U + 512U, 128U};
-    LocalTensor<int8_t> paddedScaleUb{TPosition::VECOUT, 60U * 1024U, 128U * 32U};
+    // 2-slot MTE2 input prefetch (64 KiB) + 2-slot MTE3 output ping-pong (16 KiB) + 22 KiB PIPE_V scratch = 102 KiB.
+    LocalTensor<bfloat16_t> gateUb0{TPosition::VECIN, 0U, 64U * 128U};
+    LocalTensor<bfloat16_t> upUb0{TPosition::VECIN, 16U * 1024U, 64U * 128U};
+    LocalTensor<bfloat16_t> gateUb1{TPosition::VECIN, 32U * 1024U, 64U * 128U};
+    LocalTensor<bfloat16_t> upUb1{TPosition::VECIN, 48U * 1024U, 64U * 128U};
 
-    auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(gateUb.GetPhyAddr());
-    auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(upUb.GetPhyAddr());
+    LocalTensor<int8_t> outDataUb0{TPosition::VECOUT, 64U * 1024U, 128U * 32U};
+    LocalTensor<int8_t> paddedScaleUb0{TPosition::VECOUT, 68U * 1024U, 128U * 32U};
+    LocalTensor<int8_t> outDataUb1{TPosition::VECOUT, 72U * 1024U, 128U * 32U};
+    LocalTensor<int8_t> paddedScaleUb1{TPosition::VECOUT, 76U * 1024U, 128U * 32U};
+
+    LocalTensor<float> fp32Ub{TPosition::VECCALC, 80U * 1024U, 32U * 128U};
+    LocalTensor<uint16_t> pairedUb{TPosition::VECCALC, 96U * 1024U, 16U * 128U};
+    LocalTensor<uint32_t> amaxUb{TPosition::VECCALC, 100U * 1024U, 128U};
+    LocalTensor<uint8_t> scale0Ub{TPosition::VECCALC, 100U * 1024U + 512U, 128U};
+    LocalTensor<uint8_t> scale1Ub{TPosition::VECCALC, 100U * 1024U + 640U, 128U};
+    LocalTensor<uint16_t> pairScratchUb{TPosition::VECCALC, 100U * 1024U + 768U, 128U};
+
     auto* fpPtr = reinterpret_cast<__ubuf__ float*>(fp32Ub.GetPhyAddr());
     auto* pairedPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairedUb.GetPhyAddr());
-    auto* dataPtr = reinterpret_cast<__ubuf__ uint8_t*>(outDataUb.GetPhyAddr());
+    auto* amaxPtr = reinterpret_cast<__ubuf__ uint32_t*>(amaxUb.GetPhyAddr());
     auto* s0Ptr = reinterpret_cast<__ubuf__ uint8_t*>(scale0Ub.GetPhyAddr());
     auto* s1Ptr = reinterpret_cast<__ubuf__ uint8_t*>(scale1Ub.GetPhyAddr());
     auto* psPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairScratchUb.GetPhyAddr());
-    auto* padScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(paddedScaleUb.GetPhyAddr());
 
-    for (uint32_t task = worker; task < totalTasks; task += workers) {
+    auto issueLoad = [&](uint32_t taskIdx, uint32_t inSlot) __aicore__ {
+        const auto ev = inSlot ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t band = taskIdx % bands;
+        const uint32_t token = (taskIdx / bands) * 64U;
+        const uint32_t feature = band * 128U;
+        const uint32_t cols = s.f - feature < 128U ? s.f - feature : 128U;
+        const uint32_t valid64 = s.m > token ? (s.m - token < 64U ? s.m - token : 64U) : 0U;
+        auto& gUb = inSlot ? gateUb1 : gateUb0;
+        auto& uUb = inSlot ? upUb1 : upUb0;
+        WaitFlag<HardEvent::V_MTE2>(ev);
+        if (valid64) {
+            const uint64_t srcOff = uint64_t(token) * s.f + feature;
+            const DataCopyExtParams cp{static_cast<uint16_t>(valid64), cols * 2U, (s.f - cols) * 2U, 0U, 0U};
+            const DataCopyPadExtParams<bfloat16_t> padP{false, 0U, 0U, 0U};
+            DataCopyPad(gUb, gateGm[srcOff], cp, padP);
+            DataCopyPad(uUb, upGm[srcOff], cp, padP);
+        }
+        SetFlag<HardEvent::MTE2_V>(ev);
+    };
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
+
+    uint32_t inSlot = 0U;
+    uint32_t outSlot = 0U;
+    issueLoad(worker, 0U);
+    if (worker + workers < totalTasks) issueLoad(worker + workers, 1U);
+
+    for (uint32_t task = worker; task < totalTasks; task += workers, inSlot ^= 1U) {
+        const auto inEv = inSlot ? EVENT_ID1 : EVENT_ID0;
         const uint32_t band = task % bands;
         const uint32_t token = (task / bands) * 64U;
         const uint32_t feature = band * 128U;
         const uint32_t cols = s.f - feature < 128U ? s.f - feature : 128U;
         const uint32_t valid64 = s.m > token ? (s.m - token < 64U ? s.m - token : 64U) : 0U;
+        auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>((inSlot ? gateUb1 : gateUb0).GetPhyAddr());
+        auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>((inSlot ? upUb1 : upUb0).GetPhyAddr());
 
-        MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
-        if (valid64) {
-            const uint64_t srcOff = uint64_t(token) * s.f + feature;
-            const DataCopyExtParams cp{static_cast<uint16_t>(valid64), cols * 2U, (s.f - cols) * 2U, 0U, 0U};
-            const DataCopyPadExtParams<bfloat16_t> padP{false, 0U, 0U, 0U};
-            DataCopyPad(gateUb, gateGm[srcOff], cp, padP);
-            DataCopyPad(upUb, upGm[srcOff], cp, padP);
-        }
-        MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+        WaitFlag<HardEvent::MTE2_V>(inEv);
+        for (uint32_t half = 0U; half < 2U; ++half, outSlot ^= 1U) {
+            const auto outEv = outSlot ? EVENT_ID3 : EVENT_ID2;
+            auto& outDataUb = outSlot ? outDataUb1 : outDataUb0;
+            auto& paddedScaleUb = outSlot ? paddedScaleUb1 : paddedScaleUb0;
+            auto* dataPtr = reinterpret_cast<__ubuf__ uint8_t*>(outDataUb.GetPhyAddr());
+            auto* padScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(paddedScaleUb.GetPhyAddr());
 
-        for (uint32_t half = 0U; half < 2U; ++half) {
             const uint32_t rBase = half * 32U;
             const uint32_t valid32 = valid64 > rBase ? (valid64 - rBase < 32U ? valid64 - rBase : 32U) : 0U;
             if (valid32) {
@@ -853,42 +888,72 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
                 __VEC_SCOPE__
                 {
                     auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                    auto allU32 = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
                     Reg::RegTensor<float> hi, lo, one;
+                    Reg::RegTensor<uint32_t> absMask, amax0, amax1;
                     Reg::Duplicate(hi, bound, mask);
                     Reg::Duplicate(lo, -bound, mask);
                     Reg::Duplicate(one, 1.0f, mask);
+                    Reg::Duplicate(absMask, uint32_t(0x7fffffffu), allU32);
+                    Reg::Duplicate(amax0, uint32_t(0u), allU32);
+                    Reg::Duplicate(amax1, uint32_t(0u), allU32);
                     for (uint16_t r = 0U; r < valid32_16; ++r) {
-                        for (uint16_t c = 0U; c < cols16; c += 64U) {
-                            const uint32_t inOff = (rBase + uint32_t(r)) * cols + c;
-                            const uint32_t outOff = uint32_t(r) * cols + c;
-                            Reg::RegTensor<bfloat16_t> tmp;
-                            Reg::RegTensor<float> gf, uf, t, sig, silu, h;
-                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, gPtr + inOff);
-                            Reg::Cast<float, bfloat16_t, toFloat>(gf, tmp, mask);
-                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, uPtr + inOff);
-                            Reg::Cast<float, bfloat16_t, toFloat>(uf, tmp, mask);
-                            Reg::Min(gf, gf, hi, mask);
-                            Reg::Min(uf, uf, hi, mask);
-                            Reg::Max(uf, uf, lo, mask);
-                            Reg::Muls(t, gf, -1.0f, mask);
-                            Reg::Exp(t, t, mask);
-                            Reg::Adds(t, t, 1.0f, mask);
-                            Reg::Div(sig, one, t, mask);
-                            Reg::Mul(silu, gf, sig, mask);
-                            Reg::Mul(h, silu, uf, mask);
-                            Reg::DataCopy(fpPtr + outOff, h, mask);
+                        const uint32_t inRow = (rBase + uint32_t(r)) * cols;
+                        const uint32_t outRow = uint32_t(r) * cols;
+                        Reg::RegTensor<bfloat16_t> tmp0;
+                        Reg::RegTensor<float> gf0, uf0, t0, sig0, silu0, h0;
+                        Reg::RegTensor<uint32_t> hAbs0;
+                        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, gPtr + inRow);
+                        Reg::Cast<float, bfloat16_t, toFloat>(gf0, tmp0, mask);
+                        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp0, uPtr + inRow);
+                        Reg::Cast<float, bfloat16_t, toFloat>(uf0, tmp0, mask);
+                        Reg::Min(gf0, gf0, hi, mask);
+                        Reg::Min(uf0, uf0, hi, mask);
+                        Reg::Max(uf0, uf0, lo, mask);
+                        Reg::Muls(t0, gf0, -1.0f, mask);
+                        Reg::Exp(t0, t0, mask);
+                        Reg::Adds(t0, t0, 1.0f, mask);
+                        Reg::Div(sig0, one, t0, mask);
+                        Reg::Mul(silu0, gf0, sig0, mask);
+                        Reg::Mul(h0, silu0, uf0, mask);
+                        Reg::DataCopy(fpPtr + outRow, h0, mask);
+                        Reg::And(hAbs0, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h0), absMask, allU32);
+                        Reg::Max(amax0, amax0, hAbs0, allU32);
+                        if (cols16 > 64U) {
+                            Reg::RegTensor<bfloat16_t> tmp1;
+                            Reg::RegTensor<float> gf1, uf1, t1, sig1, silu1, h1;
+                            Reg::RegTensor<uint32_t> hAbs1;
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp1, gPtr + inRow + 64U);
+                            Reg::Cast<float, bfloat16_t, toFloat>(gf1, tmp1, mask);
+                            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp1, uPtr + inRow + 64U);
+                            Reg::Cast<float, bfloat16_t, toFloat>(uf1, tmp1, mask);
+                            Reg::Min(gf1, gf1, hi, mask);
+                            Reg::Min(uf1, uf1, hi, mask);
+                            Reg::Max(uf1, uf1, lo, mask);
+                            Reg::Muls(t1, gf1, -1.0f, mask);
+                            Reg::Exp(t1, t1, mask);
+                            Reg::Adds(t1, t1, 1.0f, mask);
+                            Reg::Div(sig1, one, t1, mask);
+                            Reg::Mul(silu1, gf1, sig1, mask);
+                            Reg::Mul(h1, silu1, uf1, mask);
+                            Reg::DataCopy(fpPtr + outRow + 64U, h1, mask);
+                            Reg::And(hAbs1, reinterpret_cast<Reg::RegTensor<uint32_t>&>(h1), absMask, allU32);
+                            Reg::Max(amax1, amax1, hAbs1, allU32);
                         }
                     }
+                    Reg::DataCopy(amaxPtr, amax0, allU32);
+                    if (cols16 > 64U) Reg::DataCopy(amaxPtr + 64U, amax1, allU32);
                 }
                 PipeBarrier<PIPE_V>();
             }
-            MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
-            MegaMoeImpl::MxQuant::QuantizeFp32Col32ToMxFp8(fpPtr, pairedPtr, dataPtr, half ? s1Ptr : s0Ptr, valid32,
-                                                            cols);
+            WaitFlag<HardEvent::MTE3_V>(outEv);
+            MegaMoeImpl::MxQuant::QuantizeFp32Col32ToMxFp8FromAmax(fpPtr, amaxPtr, pairedPtr, dataPtr,
+                                                                    half ? s1Ptr : s0Ptr, valid32, cols);
             if (half == 1U) {
                 MegaMoeImpl::MxQuant::PackAndExpandColScalePair(padScalePtr, s0Ptr, s1Ptr, psPtr, cols);
             }
-            MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
+            SetFlag<HardEvent::V_MTE3>(outEv);
+            WaitFlag<HardEvent::V_MTE3>(outEv);
             const uint64_t dataOff = uint64_t(feature) * pad + token + rBase;
             DataCopyPad(dstDataGm[dataOff], outDataUb,
                         DataCopyExtParams{static_cast<uint16_t>(cols), 32U, 0U, pad - 32U, 0U});
@@ -897,9 +962,15 @@ __aicore__ inline void SharedTokenQuantActivationFp32(const SharedBF16Args& s, u
                 DataCopyPad(dstScaleGm[scaleOff], paddedScaleUb,
                             DataCopyExtParams{static_cast<uint16_t>(cols), 2U, 0U, pad / 32U - 2U, 0U});
             }
+            SetFlag<HardEvent::MTE3_V>(outEv);
         }
-        MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
+        SetFlag<HardEvent::V_MTE2>(inEv);
+        if (task + 2U * workers < totalTasks) issueLoad(task + 2U * workers, inSlot);
     }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
     PipeBarrier<PIPE_ALL>();
 }
 #endif

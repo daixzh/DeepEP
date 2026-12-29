@@ -348,6 +348,8 @@ def test_megamoe_udma_sparse_qp_mode_resolution(monkeypatch, env, dense, expecte
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", env)
     assert _resolve_megamoe_udma_sparse_lanes(32, 32) == expected
     assert _resolve_megamoe_udma_sparse_lanes(56, 32) == expected
+    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=64) == expected
+    assert _resolve_megamoe_udma_sparse_lanes(32, 32, world_size=32) == (0 if env is None else expected)
     assert _resolve_megamoe_udma_sparse_lanes(0, 32) == 0
     assert _resolve_megamoe_udma_sparse_lanes(36, 36) == 0
     encoded = _encode_udma_stages_with_sparse(31, expected)
@@ -385,17 +387,20 @@ def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     monkeypatch.setattr(base_api, "collective_check", check)
     monkeypatch.setattr(api, "collective_check", check)
 
-    def preflight(mode, dense="0"):
+    def preflight(mode, dense="0", ep=8):
         monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", dense)
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", mode)
         with pytest.raises(Preflight) as caught:
-            api.W8A8Buffer(group, 32, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True,
-                           flexbal=flexbal, ranks_per_node=8)
+            api.W8A8Buffer(SimpleNamespace(size=lambda: ep), max(32, ep), 512, 8, 2048, 1024, mma_type="fp8xfp8",
+                           need_grad=True, flexbal=flexbal, ranks_per_node=8)
         return caught.value.args
 
     error, config = preflight("")
-    assert not error and config[-3:] == (32, 56 if flexbal else 32, 4)
-    assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config)
-    assert preflight("dense") == preflight("on_demand", "1") == (error, config[:-1] + (0,))
+    assert not error and config[-3:] == (32, 56 if flexbal else 32, 0)
+    assert preflight("dense") == preflight("on_demand", "1") == (error, config)
+    assert preflight("on_demand") == preflight(" SPARSE4 ") == (error, config[:-1] + (4,))
+    error64, config64 = preflight("", ep=64)
+    assert not error64 and config64[-3:] == (32, 56 if flexbal else 32, 4)
+    assert preflight("dense", ep=64) == (error64, config64[:-1] + (0,))
     assert "DEEPEP_MEGAMOE_UDMA_QP_MODE" in preflight("invalid")[0]
     assert "DEEPEP_SHMEM_DENSE_QPS" in preflight("", "bad")[0]

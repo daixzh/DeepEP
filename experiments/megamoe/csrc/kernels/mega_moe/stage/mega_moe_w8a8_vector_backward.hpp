@@ -588,20 +588,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
 #if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
-    BwdSwi swi;
-    BwdSwi::Arguments args;
-    args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
-    args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
-    args.gateScaleGmAddr = Addr(a.sqg);
-    args.upScaleGmAddr = Addr(a.squ);
-    args.gateHighGmAddr = Addr(a.gateHigh);
-    args.upLowGmAddr = Addr(a.upLow);
-    args.upHighGmAddr = Addr(a.upHigh);
-    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    args.savedGateUpMode = SaveMode();
-    swi.Init(args);
-    swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
-    swi.SetDpInput(Addr(a.db));
+    // Avoid constructing BwdSwi on the hot cachedProducts == true path.
 #endif
 
     const auto loadCached = [&](LocalTensor<float> destination, uint32_t row, uint32_t take) __aicore__ {
@@ -703,6 +690,20 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                     DataCopyPad(products[col + half], hi[off], p, pad);
                     SyncFunc<HardEvent::MTE2_V>();
                 } else {
+                    BwdSwi swi;
+                    BwdSwi::Arguments args;
+                    args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
+                    args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
+                    args.gateScaleGmAddr = Addr(a.sqg);
+                    args.upScaleGmAddr = Addr(a.squ);
+                    args.gateHighGmAddr = Addr(a.gateHigh);
+                    args.upLowGmAddr = Addr(a.upLow);
+                    args.upHighGmAddr = Addr(a.upHigh);
+                    args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
+                    args.savedGateUpMode = SaveMode();
+                    swi.Init(args);
+                    swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
+                    swi.SetDpInput(Addr(a.db));
                     swi.LoadDpProducts(row, col, take, cols, products);
                 }
             }

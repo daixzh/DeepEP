@@ -97,31 +97,101 @@ __simd_vf__ inline void SwiGluFp32ToMxFp8Row(__ubuf__ bfloat16_t* gateInput, __u
         uint32_t col = 0;
         for (; col + 128U <= columns; col += 128U) {
             vector_bfloat16_t gateBf16, upBf16;
-            vector_float gate[2], up[2], value[2];
+            vector_float gate0, gate1, up0, up1, val0, val1;
             asc_loadalign(gateBf16, gateInput + row * inputStride + col);
             asc_loadalign(upBf16, upInput + row * inputStride + col);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[0]), reinterpret_cast<vector_bfloat16_t&>(gate[1]),
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate0), reinterpret_cast<vector_bfloat16_t&>(gate1),
                       zeroBf, gateBf16);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[0]), reinterpret_cast<vector_bfloat16_t&>(up[1]),
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up0), reinterpret_cast<vector_bfloat16_t&>(up1),
                       zeroBf, upBf16);
-#pragma unroll
-            for (uint32_t pair = 0; pair < 2; ++pair) {
-                asc_min_scalar(gate[pair], gate[pair], clamp, pairMask);
-                asc_min_scalar(up[pair], up[pair], clamp, pairMask);
-                asc_max_scalar(up[pair], up[pair], -clamp, pairMask);
-                // Match CANN sigmoid_3510_impl.h + npu_swiglu: sig = 1/(1+exp(-g)), silu = g * sig.
-                asc_mul_scalar(value[pair], gate[pair], -1.0f, pairMask);
-                asc_exp(value[pair], value[pair], pairMask);
-                asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
-                asc_div(value[pair], oneFp, value[pair], pairMask);
-                asc_mul(value[pair], gate[pair], value[pair], pairMask);
-                asc_mul(value[pair], value[pair], up[pair], pairMask);
-                if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight, pairMask);
-                QuantizeFp32Pair64Row(output + row * outputStride + col + pair * 64U,
-                                      scales + row * (outputStride / 64U) + col / 64U + pair,
-                                      value[pair], groupMask, pairMask, highGroup, exponentMask,
-                                      maxFp8Exp, invBias, nanScale, zeroU32);
+
+            // Interleave pair 0 and pair 1 across high-latency vector ops (exp/div/reduce_max/cast).
+            asc_min_scalar(gate0, gate0, clamp, pairMask);
+            asc_min_scalar(gate1, gate1, clamp, pairMask);
+            asc_min_scalar(up0, up0, clamp, pairMask);
+            asc_min_scalar(up1, up1, clamp, pairMask);
+            asc_max_scalar(up0, up0, -clamp, pairMask);
+            asc_max_scalar(up1, up1, -clamp, pairMask);
+
+            // Match CANN sigmoid_3510_impl.h + npu_swiglu: sig = 1/(1+exp(-g)), silu = g * sig.
+            asc_mul_scalar(val0, gate0, -1.0f, pairMask);
+            asc_mul_scalar(val1, gate1, -1.0f, pairMask);
+            asc_exp(val0, val0, pairMask);
+            asc_exp(val1, val1, pairMask);
+            asc_add_scalar(val0, val0, 1.0f, pairMask);
+            asc_add_scalar(val1, val1, 1.0f, pairMask);
+            asc_div(val0, oneFp, val0, pairMask);
+            asc_div(val1, oneFp, val1, pairMask);
+            asc_mul(val0, gate0, val0, pairMask);
+            asc_mul(val1, gate1, val1, pairMask);
+            asc_mul(val0, val0, up0, pairMask);
+            asc_mul(val1, val1, up1, pairMask);
+            if constexpr (ApplyRouteWeight) {
+                asc_mul(val0, val0, routeWeight, pairMask);
+                asc_mul(val1, val1, routeWeight, pairMask);
             }
+
+            vector_uint32_t b00, b01, b10, b11;
+            asc_abs(reinterpret_cast<vector_float&>(b00), val0, pairMask);
+            asc_abs(reinterpret_cast<vector_float&>(b10), val1, pairMask);
+            asc_gather(b01, b00, highGroup);
+            asc_gather(b11, b10, highGroup);
+            asc_reduce_max(b00, b00, groupMask);
+            asc_reduce_max(b01, b01, groupMask);
+            asc_reduce_max(b10, b10, groupMask);
+            asc_reduce_max(b11, b11, groupMask);
+            asc_duplicate(b00, b00, pairMask);
+            asc_duplicate(b01, b01, pairMask);
+            asc_duplicate(b10, b10, pairMask);
+            asc_duplicate(b11, b11, pairMask);
+            asc_select(b00, b00, b01, groupMask);
+            asc_select(b10, b10, b11, groupMask);
+
+            vector_bool fin0 = asc_lt(b00, exponentMask, pairMask);
+            vector_bool fin1 = asc_lt(b10, exponentMask, pairMask);
+            asc_add_scalar(b00, b00, 0x001fffffu, pairMask);
+            asc_add_scalar(b10, b10, 0x001fffffu, pairMask);
+            asc_and(b00, b00, exponentMask, pairMask);
+            asc_and(b10, b10, exponentMask, pairMask);
+            asc_max_scalar(b00, b00, 0x04000000u, pairMask);
+            asc_max_scalar(b10, b10, 0x04000000u, pairMask);
+            asc_sub(b00, b00, maxFp8Exp, pairMask);
+            asc_sub(b10, b10, maxFp8Exp, pairMask);
+
+            vector_uint32_t inv0, inv1;
+            asc_sub(inv0, invBias, b00, pairMask);
+            asc_sub(inv1, invBias, b10, pairMask);
+            val0 = asc_select(val0, reinterpret_cast<vector_float&>(zeroU32), fin0);
+            val1 = asc_select(val1, reinterpret_cast<vector_float&>(zeroU32), fin1);
+            inv0 = asc_select(inv0, zeroU32, fin0);
+            inv1 = asc_select(inv1, zeroU32, fin1);
+            asc_mul(val0, val0, reinterpret_cast<vector_float&>(inv0), pairMask);
+            asc_mul(val1, val1, reinterpret_cast<vector_float&>(inv1), pairMask);
+
+            vector_fp8_e4m3fn_t q0, q1;
+            asc_float2e4m3_rn_sat(q0, val0, pairMask, ASC_DISPERSE_FIRST_QUARTER);
+            asc_float2e4m3_rn_sat(q1, val1, pairMask, ASC_DISPERSE_FIRST_QUARTER);
+            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output + row * outputStride + col),
+                                        reinterpret_cast<vector_uint32_t&>(q0), pairMask);
+            asc_storealign_pack_quarter(
+                reinterpret_cast<__ubuf__ uint32_t*>(output + row * outputStride + col + 64U),
+                reinterpret_cast<vector_uint32_t&>(q1), pairMask);
+
+            asc_shiftright_scalar(b00, b00, 23, pairMask);
+            asc_shiftright_scalar(b10, b10, 23, pairMask);
+            b00 = asc_select(b00, nanScale, fin0);
+            b10 = asc_select(b10, nanScale, fin1);
+            asc_gather(b01, b00, highGroup);
+            asc_gather(b11, b10, highGroup);
+            vector_uint8_t packed0, packed1, unused0, unused1;
+            asc_intlv(packed0, unused0, reinterpret_cast<vector_uint8_t&>(b00),
+                      reinterpret_cast<vector_uint8_t&>(b01));
+            asc_intlv(packed1, unused1, reinterpret_cast<vector_uint8_t&>(b10),
+                      reinterpret_cast<vector_uint8_t&>(b11));
+            asc_storealign_1st(scales + row * (outputStride / 64U) + col / 64U,
+                               reinterpret_cast<vector_int16_t&>(packed0), 0);
+            asc_storealign_1st(scales + row * (outputStride / 64U) + col / 64U + 1U,
+                               reinterpret_cast<vector_int16_t&>(packed1), 0);
         }
         if (col < columns) {
             // Trailing 64 columns when columns % 128 == 64.
@@ -156,9 +226,12 @@ __simd_vf__ inline void SwiGluFp32ToMxFp8Row(__ubuf__ bfloat16_t* gateInput, __u
 //   pairedTmp:  [16, cols] uint16_t scratch (4 KiB for cols=128).
 //   outData:    [cols, 32] uint8_t output (4 KiB for cols=128), row-major E4M3FN.
 //   outScale:   [cols] uint8_t output (128 B for cols=128), E8M0 per column.
-__aicore__ inline void QuantizeFp32Col32ToMxFp8(__ubuf__ float* fp32Tile, __ubuf__ uint16_t* pairedTmp,
-                                                __ubuf__ uint8_t* outData, __ubuf__ uint8_t* outScale,
-                                                uint32_t validRows, uint32_t cols)
+//   precomputedAmax: optional [cols] uint32_t unsigned max(|fp32| bits); if non-null, skips Pass 1.
+template <bool HasPrecomputedAmax = false>
+__aicore__ inline void QuantizeFp32Col32ToMxFp8Impl(__ubuf__ float* fp32Tile, __ubuf__ uint16_t* pairedTmp,
+                                                    __ubuf__ uint8_t* outData, __ubuf__ uint8_t* outScale,
+                                                    uint32_t validRows, uint32_t cols,
+                                                    __ubuf__ uint32_t* precomputedAmax = nullptr)
 {
     namespace V = AscendC::Reg;
     static constexpr V::CastTrait kCastFp32ToFp8Zero = {
@@ -202,14 +275,18 @@ __aicore__ inline void QuantizeFp32Col32ToMxFp8(__ubuf__ float* fp32Tile, __ubuf
         V::Duplicate(zeroFp, 0.0f, all);
 
         for (uint16_t c = 0; c < cols16; c += 64U) {
-            // Pass 1: column-wise unsigned max of |fp32| bits across validRows (<= 32).
             V::RegTensor<uint32_t> amax;
-            V::Duplicate(amax, uint32_t(0u), allU32);
-            for (uint16_t r = 0; r < valid16; ++r) {
-                V::RegTensor<uint32_t> raw, absBits;
-                V::DataCopy(raw, reinterpret_cast<__ubuf__ uint32_t*>(fp32Tile + uint32_t(r) * cols + c));
-                V::And(absBits, raw, absMask, allU32);
-                V::Max(amax, amax, absBits, allU32);
+            if constexpr (HasPrecomputedAmax) {
+                V::DataCopy(amax, precomputedAmax + c);
+            } else {
+                // Pass 1: column-wise unsigned max of |fp32| bits across validRows (<= 32).
+                V::Duplicate(amax, uint32_t(0u), allU32);
+                for (uint16_t r = 0; r < valid16; ++r) {
+                    V::RegTensor<uint32_t> raw, absBits;
+                    V::DataCopy(raw, reinterpret_cast<__ubuf__ uint32_t*>(fp32Tile + uint32_t(r) * cols + c));
+                    V::And(absBits, raw, absMask, allU32);
+                    V::Max(amax, amax, absBits, allU32);
+                }
             }
 
             // Exact scale_alg=1 E8M0 and inverse scale per column.
@@ -233,35 +310,69 @@ __aicore__ inline void QuantizeFp32Col32ToMxFp8(__ubuf__ float* fp32Tile, __ubuf
             auto& invFp = reinterpret_cast<V::RegTensor<float>&>(invBits);
 
             // Pass 2: quantize row pairs (2k, 2k+1) and pack {q[2k], q[2k+1]} into uint16_t.
-            for (uint16_t k = 0; k < 16U; ++k) {
-                const uint32_t r0 = 2U * uint32_t(k);
-                const uint32_t r1 = r0 + 1U;
-                V::RegTensor<uint32_t> q0u, q1u, pairU;
-                if (r0 < validRows) {
-                    V::RegTensor<float> v0;
-                    V::RegTensor<fp8_e4m3fn_t> q0;
+            if (validRows == 32U) {
+                for (uint16_t k = 0; k < 16U; k += 2U) {
+                    const uint32_t r0 = 2U * uint32_t(k);
+                    V::RegTensor<float> v0, v1, v2, v3;
+                    V::RegTensor<fp8_e4m3fn_t> q0, q1, q2, q3;
+                    V::RegTensor<uint32_t> pair0, pair1;
                     V::DataCopy(v0, fp32Tile + r0 * cols + c);
+                    V::DataCopy(v1, fp32Tile + (r0 + 1U) * cols + c);
+                    V::DataCopy(v2, fp32Tile + (r0 + 2U) * cols + c);
+                    V::DataCopy(v3, fp32Tile + (r0 + 3U) * cols + c);
                     V::Select<float>(v0, v0, zeroFp, finite);
-                    V::Mul(v0, v0, invFp, all);
-                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q0, v0, all);
-                    q0u = reinterpret_cast<V::RegTensor<uint32_t>&>(q0);
-                } else {
-                    q0u = zeroU32;
-                }
-                if (r1 < validRows) {
-                    V::RegTensor<float> v1;
-                    V::RegTensor<fp8_e4m3fn_t> q1;
-                    V::DataCopy(v1, fp32Tile + r1 * cols + c);
                     V::Select<float>(v1, v1, zeroFp, finite);
+                    V::Select<float>(v2, v2, zeroFp, finite);
+                    V::Select<float>(v3, v3, zeroFp, finite);
+                    V::Mul(v0, v0, invFp, all);
                     V::Mul(v1, v1, invFp, all);
+                    V::Mul(v2, v2, invFp, all);
+                    V::Mul(v3, v3, invFp, all);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q0, v0, all);
                     V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q1, v1, all);
-                    q1u = reinterpret_cast<V::RegTensor<uint32_t>&>(q1);
-                    V::Or(pairU, q0u, q1u, allU32);
-                } else {
-                    pairU = q0u;
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q2, v2, all);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q3, v3, all);
+                    V::Or(pair0, reinterpret_cast<V::RegTensor<uint32_t>&>(q0),
+                          reinterpret_cast<V::RegTensor<uint32_t>&>(q1), allU32);
+                    V::Or(pair1, reinterpret_cast<V::RegTensor<uint32_t>&>(q2),
+                          reinterpret_cast<V::RegTensor<uint32_t>&>(q3), allU32);
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k) * cols + c, reinterpret_cast<V::RegTensor<uint16_t>&>(pair0), allU32);
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k + 1U) * cols + c, reinterpret_cast<V::RegTensor<uint16_t>&>(pair1),
+                        allU32);
                 }
-                V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
-                    pairedTmp + uint32_t(k) * cols + c, reinterpret_cast<V::RegTensor<uint16_t>&>(pairU), allU32);
+            } else {
+                for (uint16_t k = 0; k < 16U; ++k) {
+                    const uint32_t r0 = 2U * uint32_t(k);
+                    const uint32_t r1 = r0 + 1U;
+                    V::RegTensor<uint32_t> q0u, q1u, pairU;
+                    if (r0 < validRows) {
+                        V::RegTensor<float> v0;
+                        V::RegTensor<fp8_e4m3fn_t> q0;
+                        V::DataCopy(v0, fp32Tile + r0 * cols + c);
+                        V::Select<float>(v0, v0, zeroFp, finite);
+                        V::Mul(v0, v0, invFp, all);
+                        V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q0, v0, all);
+                        q0u = reinterpret_cast<V::RegTensor<uint32_t>&>(q0);
+                    } else {
+                        q0u = zeroU32;
+                    }
+                    if (r1 < validRows) {
+                        V::RegTensor<float> v1;
+                        V::RegTensor<fp8_e4m3fn_t> q1;
+                        V::DataCopy(v1, fp32Tile + r1 * cols + c);
+                        V::Select<float>(v1, v1, zeroFp, finite);
+                        V::Mul(v1, v1, invFp, all);
+                        V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q1, v1, all);
+                        q1u = reinterpret_cast<V::RegTensor<uint32_t>&>(q1);
+                        V::Or(pairU, q0u, q1u, allU32);
+                    } else {
+                        pairU = q0u;
+                    }
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k) * cols + c, reinterpret_cast<V::RegTensor<uint16_t>&>(pairU), allU32);
+                }
             }
         }
     }
@@ -278,6 +389,20 @@ __aicore__ inline void QuantizeFp32Col32ToMxFp8(__ubuf__ float* fp32Tile, __ubuf
     AscendC::TransDataTo5HD<uint16_t>(
         dstList, srcList, AscendC::TransDataTo5HDParams{false, false, static_cast<uint8_t>(cols / 16U), 16, 1});
     AscendC::PipeBarrier<PIPE_V>();
+}
+
+__aicore__ inline void QuantizeFp32Col32ToMxFp8(__ubuf__ float* fp32Tile, __ubuf__ uint16_t* pairedTmp,
+                                                __ubuf__ uint8_t* outData, __ubuf__ uint8_t* outScale,
+                                                uint32_t validRows, uint32_t cols)
+{
+    QuantizeFp32Col32ToMxFp8Impl<false>(fp32Tile, pairedTmp, outData, outScale, validRows, cols);
+}
+
+__aicore__ inline void QuantizeFp32Col32ToMxFp8FromAmax(__ubuf__ float* fp32Tile, __ubuf__ uint32_t* precomputedAmax,
+                                                        __ubuf__ uint16_t* pairedTmp, __ubuf__ uint8_t* outData,
+                                                        __ubuf__ uint8_t* outScale, uint32_t validRows, uint32_t cols)
+{
+    QuantizeFp32Col32ToMxFp8Impl<true>(fp32Tile, pairedTmp, outData, outScale, validRows, cols, precomputedAmax);
 }
 
 // Pack two 32-row scale vectors (scale0[cols], scale1[cols]) into 32-byte padded UB rows

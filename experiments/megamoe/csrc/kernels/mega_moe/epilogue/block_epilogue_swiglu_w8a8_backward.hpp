@@ -786,13 +786,36 @@ private:
         }
     }
 
-    // Slice variant of ComputeContiguousGrad: processes [firstRow..firstRow+mSize) x [band..band+cols)
-    // and emits FP32 dP products + FP32 Hp directly into UB without rounding Hp to BF16.
+    // Fused 64-column slice: computes dGate/dUp, FP32 dP products, and column-axis
+    // FP32 -> MXFP8 Hp in a single register pass (accumulating column amax on the fly
+    // so Pass 1 UB re-read is eliminated).
     template <bool RawGateUp = false, bool Clip = false>
-    __aicore__ inline void ComputeContiguousGradSliceFp32Hp(uint16_t mSize, uint16_t nSize, uint32_t firstRow,
-                                                            uint32_t band, uint16_t cols, __ubuf__ float* dpOut,
-                                                            __ubuf__ float* hpFp32Out)
+    __aicore__ inline void ComputeContiguousGradAndQuantHp64(uint16_t mSize, uint16_t nSize, uint32_t firstRow,
+                                                             uint32_t band, __ubuf__ float* dpOut,
+                                                             __ubuf__ float* hpFp32Out, __ubuf__ uint16_t* pairedTmp,
+                                                             __ubuf__ uint8_t* outData, __ubuf__ uint8_t* outScale)
     {
+        namespace V = AscendC::Reg;
+        static constexpr V::CastTrait kCastFp32ToFp8Zero = {
+            V::RegLayout::ZERO, V::SatMode::SAT, V::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+        static constexpr V::CastTrait kCastFp32ToFp8One = {
+            V::RegLayout::ONE, V::SatMode::SAT, V::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+
+        if (mSize == 0U) {
+            __VEC_SCOPE__
+            {
+                auto allU32 = V::CreateMask<uint32_t, V::MaskPattern::ALL>();
+                V::RegTensor<uint32_t> zeroU32;
+                V::Duplicate(zeroU32, uint32_t(0u), allU32);
+                for (uint16_t w = 0U; w < 512U; w += 64U) {
+                    V::DataCopy(reinterpret_cast<__ubuf__ uint32_t*>(outData) + w, zeroU32, allU32);
+                }
+                V::DataCopy<uint8_t, V::StoreDist::DIST_PACK4_B32>(
+                    outScale, reinterpret_cast<V::RegTensor<uint8_t>&>(zeroU32), allU32);
+            }
+            return;
+        }
+
         constexpr float kOne = 1.0F;
         __ubuf__ bfloat16_t* dH = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
@@ -804,87 +827,197 @@ private:
         const float limit = params_.swigluLimit;
         __VEC_SCOPE__
         {
-            for (uint16_t row = 0; row < mSize; ++row) {
-                auto pMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                AscendC::Reg::RegTensor<float> pFp;
-                if (params_.topkWeightType) {
-                    AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(pFp,
-                                                                                        weights32 + firstRow + row);
-                } else {
-                    AscendC::Reg::RegTensor<bfloat16_t> pBf;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(
-                        pBf, weights16 + firstRow + row);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, pMask);
-                }
-                for (uint16_t c = 0; c < cols; c += 64U) {
-                    const uint32_t offset = (firstRow + row) * nSize + band + c;
-                    const uint32_t sliceOff = uint32_t(row) * cols + c;
-                    auto mask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                    AscendC::Reg::RegTensor<bfloat16_t> dhBf, gateBf, upBf;
-                    AscendC::Reg::RegTensor<float> dHpRaw, dHFp, gateFp, upFp;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(dhBf, dH + offset);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(gateBf, gate + offset);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(upBf, up + offset);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dHpRaw, dhBf, mask);
-                    AscendC::Reg::Mul(dHFp, dHpRaw, pFp, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp, gateBf, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp, upBf, mask);
-                    AscendC::Reg::RegTensor<float> oneFp, neg, exp, denom, sig, silu, h, hp, product;
-                    AscendC::Reg::RegTensor<float> oneMinusS, inner, term, dUpFp, dGateFp, gateC, upC;
-                    AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
-                    AscendC::Reg::Duplicate(oneFp, kOne, mask);
-                    AscendC::Reg::MaskReg gateInside, upInside;
-                    if constexpr (Clip) {
-                        AscendC::Reg::RegTensor<float> upper, lower;
-                        AscendC::Reg::Duplicate(upper, limit, mask);
-                        AscendC::Reg::Duplicate(lower, -limit, mask);
-                        AscendC::Reg::Min(gateC, gateFp, upper, mask);
-                        AscendC::Reg::Max(upC, upFp, lower, mask);
-                        AscendC::Reg::Min(upC, upC, upper, mask);
-                        if constexpr (RawGateUp) {
-                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(gateInside, gateFp, gateC, mask);
-                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(upInside, upFp, upC, mask);
-                        }
-                    } else {
-                        gateC = gateFp;
-                        upC = upFp;
-                    }
-                    AscendC::Reg::Muls(neg, gateC, -kOne, mask);
-                    AscendC::Reg::Exp(exp, neg, mask);
-                    AscendC::Reg::Adds(denom, exp, kOne, mask);
-                    AscendC::Reg::Div(sig, oneFp, denom, mask);
-                    AscendC::Reg::Mul(silu, gateC, sig, mask);
-                    AscendC::Reg::Mul(h, silu, upC, mask);
-                    AscendC::Reg::Mul(product, dHpRaw, h, mask);
-                    AscendC::Reg::DataCopy(dpOut + sliceOff, product, mask);
-                    AscendC::Reg::Mul(hp, h, pFp, mask);
-                    AscendC::Reg::DataCopy(hpFp32Out + sliceOff, hp, mask);
+            auto mask = V::CreateMask<float, V::MaskPattern::ALL>();
+            auto allU32 = V::CreateMask<uint32_t, V::MaskPattern::ALL>();
+            V::RegTensor<float> oneFp, zeroFp, upper, lower;
+            V::RegTensor<uint32_t> absMask, amax;
+            V::Duplicate(oneFp, kOne, mask);
+            V::Duplicate(zeroFp, 0.0F, mask);
+            V::Duplicate(absMask, uint32_t(0x7fffffffu), allU32);
+            V::Duplicate(amax, uint32_t(0u), allU32);
+            if constexpr (Clip) {
+                V::Duplicate(upper, limit, mask);
+                V::Duplicate(lower, -limit, mask);
+            }
 
-                    // Match FP32 SwiGLU reference gradient order:
-                    //   dUp   = dH * silu
-                    //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
-                    AscendC::Reg::Mul(dUpFp, dHFp, silu, mask);
-                    AscendC::Reg::Sub(oneMinusS, oneFp, sig, mask);
-                    AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
-                    AscendC::Reg::Adds(inner, inner, kOne, mask);
-                    AscendC::Reg::Mul(term, dHFp, upC, mask);
-                    AscendC::Reg::Mul(term, term, sig, mask);
-                    AscendC::Reg::Mul(dGateFp, term, inner, mask);
+            for (uint16_t row = 0; row < mSize; ++row) {
+                V::RegTensor<float> pFp;
+                if (params_.topkWeightType) {
+                    V::DataCopy<float, V::LoadDist::DIST_BRC_B32>(pFp, weights32 + firstRow + row);
+                } else {
+                    V::RegTensor<bfloat16_t> pBf;
+                    V::DataCopy<bfloat16_t, V::LoadDist::DIST_BRC_B16>(pBf, weights16 + firstRow + row);
+                    V::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, mask);
+                }
+                const uint32_t offset = (firstRow + row) * nSize + band;
+                const uint32_t sliceOff = uint32_t(row) * 64U;
+                V::RegTensor<bfloat16_t> dhBf, gateBf, upBf;
+                V::RegTensor<float> dHpRaw, dHFp, gateFp, upFp;
+                V::DataCopy<bfloat16_t, V::LoadDist::DIST_UNPACK_B16>(dhBf, dH + offset);
+                V::DataCopy<bfloat16_t, V::LoadDist::DIST_UNPACK_B16>(gateBf, gate + offset);
+                V::DataCopy<bfloat16_t, V::LoadDist::DIST_UNPACK_B16>(upBf, up + offset);
+                V::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dHpRaw, dhBf, mask);
+                V::Mul(dHFp, dHpRaw, pFp, mask);
+                V::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp, gateBf, mask);
+                V::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp, upBf, mask);
+                V::RegTensor<float> neg, exp, denom, sig, silu, h, hp, product;
+                V::RegTensor<float> oneMinusS, inner, term, dUpFp, dGateFp, gateC, upC;
+                V::RegTensor<bfloat16_t> dUpOut, dGateOut;
+                V::MaskReg gateInside, upInside;
+                if constexpr (Clip) {
+                    V::Min(gateC, gateFp, upper, mask);
+                    V::Max(upC, upFp, lower, mask);
+                    V::Min(upC, upC, upper, mask);
                     if constexpr (RawGateUp) {
-                        AscendC::Reg::RegTensor<float> zero;
-                        AscendC::Reg::Duplicate(zero, 0.0F, mask);
-                        AscendC::Reg::Select(dGateFp, dGateFp, zero, gateInside);
-                        AscendC::Reg::Select(dUpFp, dUpFp, zero, upInside);
+                        V::Compare<float, AscendC::CMPMODE::EQ>(gateInside, gateFp, gateC, mask);
+                        V::Compare<float, AscendC::CMPMODE::EQ>(upInside, upFp, upC, mask);
                     }
-                    AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dUpOut, dUpFp, mask);
-                    AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dGateOut, dGateFp, mask);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(dUp + offset, dUpOut,
-                                                                                               mask);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(dGate + offset, dGateOut,
-                                                                                               mask);
+                } else {
+                    gateC = gateFp;
+                    upC = upFp;
+                }
+                V::Muls(neg, gateC, -kOne, mask);
+                V::Exp(exp, neg, mask);
+                V::Adds(denom, exp, kOne, mask);
+                V::Div(sig, oneFp, denom, mask);
+                V::Mul(silu, gateC, sig, mask);
+                V::Mul(h, silu, upC, mask);
+                V::Mul(product, dHpRaw, h, mask);
+                V::DataCopy(dpOut + sliceOff, product, mask);
+                V::Mul(hp, h, pFp, mask);
+                V::DataCopy(hpFp32Out + sliceOff, hp, mask);
+                // Accumulate column-wise |hp| max in-register so Pass 1 UB re-read is eliminated.
+                V::RegTensor<uint32_t> hpAbs;
+                V::And(hpAbs, reinterpret_cast<V::RegTensor<uint32_t>&>(hp), absMask, allU32);
+                V::Max(amax, amax, hpAbs, allU32);
+
+                // Match FP32 SwiGLU reference gradient order:
+                //   dUp   = dH * silu
+                //   dGate = ((dH * up) * sig) * (1 + gate * (1 - sig))
+                V::Mul(dUpFp, dHFp, silu, mask);
+                V::Sub(oneMinusS, oneFp, sig, mask);
+                V::Mul(inner, gateC, oneMinusS, mask);
+                V::Adds(inner, inner, kOne, mask);
+                V::Mul(term, dHFp, upC, mask);
+                V::Mul(term, term, sig, mask);
+                V::Mul(dGateFp, term, inner, mask);
+                if constexpr (RawGateUp) {
+                    V::Select(dGateFp, dGateFp, zeroFp, gateInside);
+                    V::Select(dUpFp, dUpFp, zeroFp, upInside);
+                }
+                V::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dUpOut, dUpFp, mask);
+                V::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dGateOut, dGateFp, mask);
+                V::DataCopy<bfloat16_t, V::StoreDist::DIST_PACK_B32>(dUp + offset, dUpOut, mask);
+                V::DataCopy<bfloat16_t, V::StoreDist::DIST_PACK_B32>(dGate + offset, dGateOut, mask);
+            }
+
+            // Ensure hpFp32Out stores are visible before Pass 2 vector loads.
+            V::LocalMemBar<V::MemType::VEC_STORE, V::MemType::VEC_LOAD>();
+
+            // Exact scale_alg=1 E8M0 and inverse scale per column from in-register amax.
+            V::RegTensor<uint32_t> expMask, maxFp8Exp, invBias, nanU32, zeroU32;
+            V::Duplicate(expMask, uint32_t(0x7f800000u), allU32);
+            V::Duplicate(maxFp8Exp, uint32_t(0x04000000u), allU32);
+            V::Duplicate(invBias, uint32_t(0x7f000000u), allU32);
+            V::Duplicate(nanU32, uint32_t(0x000000ffu), allU32);
+            V::Duplicate(zeroU32, uint32_t(0u), allU32);
+
+            V::MaskReg finite, below;
+            V::RegTensor<uint32_t> rounded, shared, invBits, e8m0;
+            V::Compare<uint32_t, AscendC::CMPMODE::LT>(finite, amax, expMask, allU32);
+            V::Adds(rounded, amax, uint32_t(0x001fffffu), allU32);
+            V::And(rounded, rounded, expMask, allU32);
+            V::Compare<uint32_t, AscendC::CMPMODE::LE>(below, rounded, maxFp8Exp, allU32);
+            V::Select<uint32_t>(rounded, maxFp8Exp, rounded, below);
+            V::Sub(shared, rounded, maxFp8Exp, allU32);
+
+            V::Sub(invBits, invBias, shared, allU32);
+            V::Select<uint32_t>(invBits, invBits, zeroU32, finite);
+
+            V::ShiftRights(e8m0, shared, int16_t(23), allU32);
+            V::Select<uint32_t>(e8m0, e8m0, nanU32, finite);
+            V::DataCopy<uint8_t, V::StoreDist::DIST_PACK4_B32>(
+                outScale, reinterpret_cast<V::RegTensor<uint8_t>&>(e8m0), allU32);
+
+            auto& invFp = reinterpret_cast<V::RegTensor<float>&>(invBits);
+
+            if (mSize == 32U) {
+                for (uint16_t k = 0U; k < 16U; k += 2U) {
+                    const uint32_t r0 = 2U * uint32_t(k);
+                    V::RegTensor<float> v0, v1, v2, v3;
+                    V::RegTensor<fp8_e4m3fn_t> q0, q1, q2, q3;
+                    V::RegTensor<uint32_t> pair0, pair1;
+                    V::DataCopy(v0, hpFp32Out + r0 * 64U);
+                    V::DataCopy(v1, hpFp32Out + (r0 + 1U) * 64U);
+                    V::DataCopy(v2, hpFp32Out + (r0 + 2U) * 64U);
+                    V::DataCopy(v3, hpFp32Out + (r0 + 3U) * 64U);
+                    V::Select<float>(v0, v0, zeroFp, finite);
+                    V::Select<float>(v1, v1, zeroFp, finite);
+                    V::Select<float>(v2, v2, zeroFp, finite);
+                    V::Select<float>(v3, v3, zeroFp, finite);
+                    V::Mul(v0, v0, invFp, mask);
+                    V::Mul(v1, v1, invFp, mask);
+                    V::Mul(v2, v2, invFp, mask);
+                    V::Mul(v3, v3, invFp, mask);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q0, v0, mask);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q1, v1, mask);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q2, v2, mask);
+                    V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q3, v3, mask);
+                    V::Or(pair0, reinterpret_cast<V::RegTensor<uint32_t>&>(q0),
+                          reinterpret_cast<V::RegTensor<uint32_t>&>(q1), allU32);
+                    V::Or(pair1, reinterpret_cast<V::RegTensor<uint32_t>&>(q2),
+                          reinterpret_cast<V::RegTensor<uint32_t>&>(q3), allU32);
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k) * 64U, reinterpret_cast<V::RegTensor<uint16_t>&>(pair0), allU32);
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k + 1U) * 64U, reinterpret_cast<V::RegTensor<uint16_t>&>(pair1), allU32);
+                }
+            } else {
+                for (uint16_t k = 0U; k < 16U; ++k) {
+                    const uint32_t r0 = 2U * uint32_t(k);
+                    const uint32_t r1 = r0 + 1U;
+                    V::RegTensor<uint32_t> q0u, q1u, pairU;
+                    if (r0 < mSize) {
+                        V::RegTensor<float> v0;
+                        V::RegTensor<fp8_e4m3fn_t> q0;
+                        V::DataCopy(v0, hpFp32Out + r0 * 64U);
+                        V::Select<float>(v0, v0, zeroFp, finite);
+                        V::Mul(v0, v0, invFp, mask);
+                        V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8Zero>(q0, v0, mask);
+                        q0u = reinterpret_cast<V::RegTensor<uint32_t>&>(q0);
+                    } else {
+                        q0u = zeroU32;
+                    }
+                    if (r1 < mSize) {
+                        V::RegTensor<float> v1;
+                        V::RegTensor<fp8_e4m3fn_t> q1;
+                        V::DataCopy(v1, hpFp32Out + r1 * 64U);
+                        V::Select<float>(v1, v1, zeroFp, finite);
+                        V::Mul(v1, v1, invFp, mask);
+                        V::Cast<fp8_e4m3fn_t, float, kCastFp32ToFp8One>(q1, v1, mask);
+                        q1u = reinterpret_cast<V::RegTensor<uint32_t>&>(q1);
+                        V::Or(pairU, q0u, q1u, allU32);
+                    } else {
+                        pairU = q0u;
+                    }
+                    V::DataCopy<uint16_t, V::StoreDist::DIST_PACK_B32>(
+                        pairedTmp + uint32_t(k) * 64U, reinterpret_cast<V::RegTensor<uint16_t>&>(pairU), allU32);
                 }
             }
         }
+
+        AscendC::PipeBarrier<PIPE_V>();
+        // Single 16 x 64 uint16_t transpose -> 64 x 16 uint16_t == 64 x 32 uint8_t.
+        uint64_t srcList[16], dstList[16];
+        const uint64_t srcBase = reinterpret_cast<uint64_t>(pairedTmp);
+        const uint64_t dstBase = reinterpret_cast<uint64_t>(outData);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            srcList[i] = srcBase + uint64_t(i) * 64U * sizeof(uint16_t);
+            dstList[i] = dstBase + uint64_t(i) * 16U * sizeof(uint16_t);
+        }
+        AscendC::TransDataTo5HD<uint16_t>(
+            dstList, srcList, AscendC::TransDataTo5HDParams{false, false, 4, 16, 1});
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
@@ -892,17 +1025,24 @@ private:
     __aicore__ inline void SaveDpProductsWithFp32Hp(uint32_t rowStart, uint32_t nLoc, uint32_t singleM,
                                                     uint32_t singleN, bool streamRaw)
     {
-        // All buffers live inside [kMxDataOffset (192 KiB), kGateHighOffset (233 KiB)),
-        // strictly below clip masks [233, 245 KiB) and route weights [247.5, 248 KiB).
-        constexpr uint32_t kHpPairedOff = kMxDataOffset;                     // 192 KiB, 4 KiB
-        constexpr uint32_t kHpDataOff = kHpPairedOff + 4U * 1024U;           // 196 KiB, 4 KiB
-        constexpr uint32_t kHpScale0Off = kHpDataOff + 4U * 1024U;           // 200 KiB, 256 B (2 bands x 128 B)
-        constexpr uint32_t kHpScale1Off = kHpScale0Off + 256U;               // 200.25 KiB, 256 B
-        constexpr uint32_t kHpPairScrOff = kHpScale1Off + 256U;              // 200.5 KiB, 256 B
-        constexpr uint32_t kDpBufOff = kMxDecodedOffset;                     // 201 KiB, 16 KiB (32 x 128 FP32)
-        constexpr uint32_t kHpFp32Off = kDpBufOff + 16U * 1024U;             // 217 KiB, 16 KiB (32 x 128 FP32)
-        static_assert(kHpPairScrOff + 256U <= kDpBufOff);
-        static_assert(kHpFp32Off + 16U * 1024U <= kGateHighOffset);
+        // Two 12 KiB MTE3 ping-pong slots (24 KiB) + 10.625 KiB PIPE_V scratch = 34.625 KiB
+        // inside [kMxDataOffset (192 KiB), kGateHighOffset (233 KiB)), strictly below clip masks
+        // [233, 245 KiB) and route weights [247.5, 248 KiB).
+        constexpr uint32_t kDpSlotBytes = 32U * 64U * sizeof(float);         // 8 KiB
+        constexpr uint32_t kHpDataSlotBytes = 64U * 32U;                     // 2 KiB
+        constexpr uint32_t kPadScaleSlotBytes = 64U * 32U;                   // 2 KiB
+        constexpr uint32_t kSlotBytes = kDpSlotBytes + kHpDataSlotBytes + kPadScaleSlotBytes;  // 12 KiB
+
+        constexpr uint32_t kSlot0Off = kMxDataOffset;                        // 192 KiB
+        constexpr uint32_t kSlot1Off = kSlot0Off + kSlotBytes;               // 204 KiB
+        constexpr uint32_t kHpFp32Off = kSlot1Off + kSlotBytes;              // 216 KiB, 8 KiB (32 x 64 FP32)
+        constexpr uint32_t kHpPairedOff = kHpFp32Off + 8U * 1024U;           // 224 KiB, 2 KiB (16 x 64 u16)
+        constexpr uint32_t kHpScale0Off = kHpPairedOff + 2U * 1024U;         // 226 KiB, 256 B (4 strips x 64 B)
+        constexpr uint32_t kHpScale1Off = kHpScale0Off + 256U;               // 226.25 KiB, 256 B
+        constexpr uint32_t kHpPairScrOff = kHpScale1Off + 256U;              // 226.5 KiB, 128 B
+        static_assert(kHpPairScrOff + 128U <= kGateHighOffset);
+
+        AscendC::SetCtrlSpr<60, 60>(0);
 
         AscendC::GlobalTensor<float> low, high;
         low.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params_.dpLow));
@@ -916,29 +1056,37 @@ private:
         hpDataGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
         hpScaleGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
 
-        AscendC::LocalTensor<uint16_t> pairedUb{AscendC::TPosition::VECCALC, kHpPairedOff, 16U * 128U};
-        AscendC::LocalTensor<int8_t> hpDataUb{AscendC::TPosition::VECOUT, kHpDataOff, 128U * 32U};
+        AscendC::LocalTensor<float> dpUb0{AscendC::TPosition::VECOUT, kSlot0Off, 32U * 64U};
+        AscendC::LocalTensor<int8_t> hpDataUb0{AscendC::TPosition::VECOUT, kSlot0Off + kDpSlotBytes, 64U * 32U};
+        AscendC::LocalTensor<int8_t> padScaleUb0{AscendC::TPosition::VECOUT,
+                                                 kSlot0Off + kDpSlotBytes + kHpDataSlotBytes, 64U * 32U};
+
+        AscendC::LocalTensor<float> dpUb1{AscendC::TPosition::VECOUT, kSlot1Off, 32U * 64U};
+        AscendC::LocalTensor<int8_t> hpDataUb1{AscendC::TPosition::VECOUT, kSlot1Off + kDpSlotBytes, 64U * 32U};
+        AscendC::LocalTensor<int8_t> padScaleUb1{AscendC::TPosition::VECOUT,
+                                                 kSlot1Off + kDpSlotBytes + kHpDataSlotBytes, 64U * 32U};
+
+        AscendC::LocalTensor<float> hpFp32Ub{AscendC::TPosition::VECCALC, kHpFp32Off, 32U * 64U};
+        AscendC::LocalTensor<uint16_t> pairedUb{AscendC::TPosition::VECCALC, kHpPairedOff, 16U * 64U};
         AscendC::LocalTensor<uint8_t> scale0Ub{AscendC::TPosition::VECCALC, kHpScale0Off, 256U};
         AscendC::LocalTensor<uint8_t> scale1Ub{AscendC::TPosition::VECCALC, kHpScale1Off, 256U};
-        AscendC::LocalTensor<uint16_t> pairScrUb{AscendC::TPosition::VECCALC, kHpPairScrOff, 128U};
-        AscendC::LocalTensor<float> dpUb{AscendC::TPosition::VECOUT, kDpBufOff, 32U * 128U};
-        AscendC::LocalTensor<float> hpFp32Ub{AscendC::TPosition::VECCALC, kHpFp32Off, 32U * 128U};
-        AscendC::LocalTensor<int8_t> paddedScaleUb{AscendC::TPosition::VECOUT, kHpFp32Off, 128U * 32U};
+        AscendC::LocalTensor<uint16_t> pairScrUb{AscendC::TPosition::VECCALC, kHpPairScrOff, 64U};
 
+        auto* hpFp32Ptr = reinterpret_cast<__ubuf__ float*>(hpFp32Ub.GetPhyAddr());
         auto* pairedPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairedUb.GetPhyAddr());
-        auto* hpDataPtr = reinterpret_cast<__ubuf__ uint8_t*>(hpDataUb.GetPhyAddr());
         auto* s0Base = reinterpret_cast<__ubuf__ uint8_t*>(scale0Ub.GetPhyAddr());
         auto* s1Base = reinterpret_cast<__ubuf__ uint8_t*>(scale1Ub.GetPhyAddr());
         auto* pairScrPtr = reinterpret_cast<__ubuf__ uint16_t*>(pairScrUb.GetPhyAddr());
-        auto* dpPtr = reinterpret_cast<__ubuf__ float*>(dpUb.GetPhyAddr());
-        auto* hpFp32Ptr = reinterpret_cast<__ubuf__ float*>(hpFp32Ub.GetPhyAddr());
-        auto* padScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(paddedScaleUb.GetPhyAddr());
 
         const uint32_t pitch = params_.hpTokenPitch;
         const uint32_t localRow = params_.hpTokenLocalRow;
         const uint32_t hpCol = params_.hpTokenCol;
         const uint32_t alignedM = (singleM + 63U) / 64U * 64U;
         const uint32_t half = singleN / 2U;
+
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        uint32_t slot = 0U;
 
         for (uint32_t r = 0U; r < alignedM; r += 32U) {
             const uint32_t halfIdx = (r >> 5U) & 1U;
@@ -955,43 +1103,59 @@ private:
                     CopyPlaneTileToUb<false>(upPlaneGm_, index, rows, singleN, outputF_, up);
                 }
             }
-            for (uint32_t bIdx = 0U, band = 0U; band < singleN; ++bIdx, band += 128U) {
-                const uint16_t cols = static_cast<uint16_t>(singleN - band < 128U ? singleN - band : 128U);
-                if (take > 0U) {
-                    ComputeContiguousGradSliceFp32Hp<RawGateUp, Clip>(take, singleN, r, band, cols, dpPtr, hpFp32Ptr);
-                    AscendC::PipeBarrier<PIPE_V>();
-                }
-                auto* scaleDst = (halfIdx == 0U ? s0Base : s1Base) + bIdx * 128U;
-                MegaMoeImpl::MxQuant::QuantizeFp32Col32ToMxFp8(hpFp32Ptr, pairedPtr, hpDataPtr, scaleDst, take, cols);
+            const uint64_t dpOff = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2U;
+            for (uint32_t bIdx = 0U, band = 0U; band < singleN; ++bIdx, band += 64U, slot ^= 1U) {
+                const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
+                auto& dpUb = slot ? dpUb1 : dpUb0;
+                auto& hpDataUb = slot ? hpDataUb1 : hpDataUb0;
+                auto& padScaleUb = slot ? padScaleUb1 : padScaleUb0;
+                auto* dpPtr = reinterpret_cast<__ubuf__ float*>(dpUb.GetPhyAddr());
+                auto* hpDataPtr = reinterpret_cast<__ubuf__ uint8_t*>(hpDataUb.GetPhyAddr());
+                auto* padScalePtr = reinterpret_cast<__ubuf__ uint16_t*>(padScaleUb.GetPhyAddr());
+                auto* scaleDst = (halfIdx == 0U ? s0Base : s1Base) + bIdx * 64U;
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
+                ComputeContiguousGradAndQuantHp64<RawGateUp, Clip>(take, singleN, r, band, dpPtr, hpFp32Ptr,
+                                                                   pairedPtr, hpDataPtr, scaleDst);
                 if (halfIdx == 1U) {
-                    MegaMoeImpl::MxQuant::PackAndExpandColScalePair(padScalePtr, s0Base + bIdx * 128U,
-                                                                    s1Base + bIdx * 128U, pairScrPtr, cols);
+                    MegaMoeImpl::MxQuant::PackAndExpandColScalePair(padScalePtr, s0Base + bIdx * 64U,
+                                                                    s1Base + bIdx * 64U, pairScrPtr, 64U);
                 }
-                SyncFunc<AscendC::HardEvent::V_MTE3>();
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
+
                 if (take > 0U) {
-                    const uint64_t dpOff = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2U;
-                    if (singleN == 256U) {
-                        AscendC::DataCopyExtParams p{take, 128U * 4U, 0U, (uint32_t(outputF_) / 2U - 128U) * 4U, 0U};
-                        if (bIdx == 0U) AscendC::DataCopyPad(low[dpOff], dpUb, p);
-                        else AscendC::DataCopyPad(high[dpOff], dpUb, p);
+                    if (band + 64U <= half) {
+                        AscendC::DataCopyExtParams p{take, 64U * 4U, 0U, (uint32_t(outputF_) / 2U - 64U) * 4U, 0U};
+                        AscendC::DataCopyPad(low[dpOff + band], dpUb, p);
+                    } else if (band >= half) {
+                        AscendC::DataCopyExtParams p{take, 64U * 4U, 0U, (uint32_t(outputF_) / 2U - 64U) * 4U, 0U};
+                        AscendC::DataCopyPad(high[dpOff + (band - half)], dpUb, p);
                     } else {
-                        AscendC::DataCopyExtParams p{take, half * 4U, half / 8U, (uint32_t(outputF_) / 2U - half) * 4U,
-                                                     0U};
-                        AscendC::DataCopyPad(low[dpOff], dpUb, p);
-                        AscendC::DataCopyPad(high[dpOff], dpUb[half], p);
+                        // Split strip when half is 32 (singleN == 64) or 96 (singleN == 192).
+                        const uint32_t loCols = half - band;
+                        const uint32_t hiCols = 64U - loCols;
+                        AscendC::DataCopyExtParams pLo{take, loCols * 4U, hiCols / 8U,
+                                                       (uint32_t(outputF_) / 2U - loCols) * 4U, 0U};
+                        AscendC::DataCopyExtParams pHi{take, hiCols * 4U, loCols / 8U,
+                                                       (uint32_t(outputF_) / 2U - hiCols) * 4U, 0U};
+                        AscendC::DataCopyPad(low[dpOff + band], dpUb, pLo);
+                        AscendC::DataCopyPad(high[dpOff], dpUb[loCols], pHi);
                     }
                 }
                 const uint64_t hpDataOff = uint64_t(hpCol + band) * pitch + localRow + r;
                 AscendC::DataCopyPad(hpDataGm[hpDataOff], hpDataUb,
-                                     AscendC::DataCopyExtParams{cols, 32U, 0U, pitch - 32U, 0U});
+                                     AscendC::DataCopyExtParams{64U, 32U, 0U, pitch - 32U, 0U});
                 if (halfIdx == 1U) {
                     const uint64_t hpScaleOff = uint64_t(hpCol + band) * (pitch / 32U) + (localRow + r - 32U) / 32U;
-                    AscendC::DataCopyPad(hpScaleGm[hpScaleOff], paddedScaleUb,
-                                         AscendC::DataCopyExtParams{cols, 2U, 0U, pitch / 32U - 2U, 0U});
+                    AscendC::DataCopyPad(hpScaleGm[hpScaleOff], padScaleUb,
+                                         AscendC::DataCopyExtParams{64U, 2U, 0U, pitch / 32U - 2U, 0U});
                 }
-                SyncFunc<AscendC::HardEvent::MTE3_V>();
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
             }
         }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
         SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
     }
 #endif
