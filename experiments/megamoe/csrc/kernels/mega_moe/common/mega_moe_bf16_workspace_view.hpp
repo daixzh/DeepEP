@@ -232,11 +232,19 @@ struct BackwardWorkspaceInfo {
 
     __aicore__ inline BackwardWorkspaceInfo() = default;
 
-    __aicore__ inline BackwardWorkspaceInfo(GM_ADDR base, const MegaMoeBf16TilingData* tilingData,
+    __aicore__ inline BackwardWorkspaceInfo(GM_ADDR base, GM_ADDR dispatch, const MegaMoeBf16TilingData* tilingData,
                                             uint32_t splitExperts)
     {
-        const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(*tilingData, splitExperts, 2U * AscendC::GetBlockNum());
-        ptrDO = base + layout.doOffset;
+        const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(
+            *tilingData, splitExperts, 2U * AscendC::GetBlockNum(),
+            tilingData->replaySourceX != 0ULL && tilingData->forwardSchedule == 0U);
+        GM_ADDR inputs = base;
+        if (layout.replayTailBytes != 0U) {
+            const MegaMoeBF16Impl::DispatchOutputLayout replay(
+                tilingData->k, tilingData->maxOutputSize, MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
+            inputs = dispatch + replay.totalBytes;
+        }
+        ptrDO = inputs + layout.doOffset;
         ptrGradZ = base + layout.dzOffset;
         ptrHp = base + layout.hpOffset;
         ptrDpProducts = base + layout.dpOffset;
@@ -247,8 +255,8 @@ struct BackwardWorkspaceInfo {
         ptrBwFlagDHpReady = base + layout.dhpReadyOffset;
         ptrBwFlagDZReady = base + layout.dzReadyOffset;
         ptrBwFlagDXReady = base + layout.dxReadyOffset;
-        ptrRecomputeGate = layout.recompute ? base + layout.recomputeGateOffset : nullptr;
-        ptrRecomputeUp = layout.recompute ? base + layout.recomputeUpOffset : nullptr;
+        ptrRecomputeGate = layout.recompute ? inputs + layout.recomputeGateOffset : nullptr;
+        ptrRecomputeUp = layout.recompute ? inputs + layout.recomputeUpOffset : nullptr;
         ptrDX = layout.gmDataGrad ? ptrDO : nullptr;
         ptrBwFlagDOReleased = layout.gmDataGrad ? base + layout.doReleasedOffset : nullptr;
         ptrStagedReady = layout.stagedReadyOffset ? base + layout.stagedReadyOffset : nullptr;

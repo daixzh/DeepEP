@@ -122,7 +122,9 @@ public:
                     DataCopy(dst[off], zeroUb, n);
                 }
             };
-            const MegaMoeBF16Impl::BackwardWorkspaceLayout bwLayout(*params_.tilingData, splitExperts_, blockAivNum_);
+            const MegaMoeBF16Impl::BackwardWorkspaceLayout bwLayout(
+                *params_.tilingData, splitExperts_, blockAivNum_,
+                params_.tilingData->replaySourceX != 0ULL && params_.tilingData->forwardSchedule == 0U);
             if (bwLayout.totalBytes > bwLayout.controlOffset) {
                 zeroRange(backwardWorkspace + bwLayout.controlOffset, bwLayout.totalBytes - bwLayout.controlOffset);
             }
@@ -829,7 +831,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     gradWeight1GmAddr_ = gradWeight1;
     gradWeight2GmAddr_ = gradWeight2;
     gradTopkWeightsGmAddr_ = gradTopkWeights;
-    bwWs_ = BackwardWorkspaceInfo(backwardWorkspace, tilingData, splitExperts_);
+    bwWs_ = BackwardWorkspaceInfo(backwardWorkspace, dispatchOutput, tilingData, splitExperts_);
     bwFlagDispatch_ = (__gm__ int32_t*)bwWs_.ptrBwFlagDispatchToGmm2Grad;
     bwFlagAiv1Ready_ = (__gm__ int32_t*)bwWs_.ptrBwFlagAiv1Ready;
     bwFlagHDone_ = (__gm__ int32_t*)bwWs_.ptrBwFlagHDone;

@@ -125,14 +125,25 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     !shared.empty() && sourceReplay && !restoreReplicasInKernel && !peerHomeWeights);
     SharedBF16Launch local(shared, gradY, sharedActivationClamp.value_or(swigluLimit), true, recomputeShared);
     tiling.shared = local.args;
+    const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
+                                                                                static_cast<uint32_t>(expertPerRank));
+    const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(
+        tiling, splitExperts, platform_.aic * 2, sourceReplay && tiling.forwardSchedule == 0U);
+    TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
+                    backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
+                "invalid MegaMoe BF16 backward workspace initialization range");
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
     if (sourceReplay) {
         TORCH_CHECK(sourceX.scalar_type() == torch::kBFloat16 && sourceX.device() == gradY.device() &&
                         sourceX.sizes() == gradY.sizes(),
                     "source X must match grad_y's BF16 shape and device");
         tiling.replaySourceX = reinterpret_cast<uint64_t>(sourceX.data_ptr());
-        dispatchOutput =
-            torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, gradY.options().dtype(torch::kUInt8));
+        const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        TORCH_CHECK(dispatchOutputLayout.totalBytes <= limit &&
+                        backwardLayout.replayTailBytes <= limit - dispatchOutputLayout.totalBytes,
+                    "BF16 backward replay workspace overflow");
+        const auto replayBytes = dispatchOutputLayout.totalBytes + backwardLayout.replayTailBytes;
+        dispatchOutput = torch::empty({static_cast<int64_t>(replayBytes)}, gradY.options().dtype(torch::kUInt8));
         c10_npu::NPUCachingAllocator::recordStream(sourceX.storage().data_ptr(), c10_npu::getCurrentNPUStream());
     } else {
         TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&
@@ -172,12 +183,6 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(static_cast<std::size_t>(trainingSavedState.numel()) * trainingSavedState.element_size() >=
                     savedStateLayout.totalBytes,
                 "MegaMoe BF16 training_saved_state is too small: need ", savedStateLayout.totalBytes, " bytes");
-    const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
-                                                                                static_cast<uint32_t>(expertPerRank));
-    const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(tiling, splitExperts, platform_.aic * 2);
-    TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
-                    backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
-                "invalid MegaMoe BF16 backward workspace initialization range");
     // Source replay should release the routed scratch before the next forward.
     // Keep the in-kernel control clear under both allocation policies.
     const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay) &&
