@@ -103,7 +103,7 @@ struct BackwardWorkspaceLayout {
     }
     template <typename Tiling>
     MEGA_MOE_WORKSPACE_HD explicit BackwardWorkspaceLayout(const Tiling& t, uint32_t splitExperts, uint32_t vectorCores,
-                                                              bool splitReplay = false)
+                                                           bool splitReplay = false)
         : BackwardWorkspaceLayout(t.expertPerRank, t.maxOutputSize, t.k, t.n, splitExperts, t.savedGateUpMode,
                                   vectorCores, t.restoreReplicasInKernel, splitReplay)
     {

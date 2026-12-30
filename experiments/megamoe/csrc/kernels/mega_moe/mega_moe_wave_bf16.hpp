@@ -1175,8 +1175,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     const auto& tiling = *params_.tilingData;
     firstPeers = range.begin.wave == 0U && range.begin.packed == 0U && range.begin.row == 0U &&
                  range.end.packed < maxOutputSize_ && rows >= blockNum_ && worldSize_ >= 8U &&
-                 (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ &&
-                 tiling.routeWeightBeforeGmm2 && (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
+                 (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ && tiling.routeWeightBeforeGmm2 &&
+                 (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
@@ -1559,18 +1559,18 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             bool hasCombine = NextWaveSlice(combineCursor, combineGroups, combine);
             uint64_t combineFirstRow = combine.packed;
             WaveRange dispatch = first;
-            MegaMoeReplicaForward::CopyService replicaCopies(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_, worldSize_);
-            MegaMoeReplicaForward::CopyService downWeights(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_, worldSize_);
-            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
-                k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
+            MegaMoeReplicaForward::CopyService replicaCopies(params_.replicaDescriptor, rankId_, k_, f, blockIdx_,
+                                                             waveFirst_.expert, 0, timer_, worldSize_);
+            MegaMoeReplicaForward::CopyService downWeights(params_.replicaDescriptor, rankId_, k_, f, blockIdx_,
+                                                           waveFirst_.expert, 1, timer_, worldSize_);
+            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_,
+                                                  worldSize_, blockIdx_, k_, f, params_.tilingData->homeWeights[0],
+                                                  params_.tilingData->homeWeights[1], timer_);
             const auto weightWorkers = ForwardReplicaWeightWorkers();
 #ifdef DEEPEP_MEGAMOE_UDMA
             MegaMoeReplicaForward::AsyncGetService asyncWeights(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers,
-                waveFirst_.expert, params_.tilingData->replicaWeightOffset, timer_,
-                worldSize_, params_.tilingData->dispatchRanksPerNode,
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, blockNum_, weightWorkers, waveFirst_.expert,
+                params_.tilingData->replicaWeightOffset, timer_, worldSize_, params_.tilingData->dispatchRanksPerNode,
                 MegaMoeTransport::SparseQpSpec(params_.tilingData->udmaStages));
 #endif
             const auto weightsPending = [&]() __aicore__ {

@@ -122,9 +122,8 @@ public:
                     DataCopy(dst[off], zeroUb, n);
                 }
             };
-            const MegaMoeBF16Impl::BackwardWorkspaceLayout bwLayout(
-                *params_.tilingData, splitExperts_, blockAivNum_,
-                params_.tilingData->replaySourceX != 0ULL);
+            const MegaMoeBF16Impl::BackwardWorkspaceLayout bwLayout(*params_.tilingData, splitExperts_, blockAivNum_,
+                                                                    params_.tilingData->replaySourceX != 0ULL);
             if (bwLayout.totalBytes > bwLayout.controlOffset) {
                 zeroRange(backwardWorkspace + bwLayout.controlOffset, bwLayout.totalBytes - bwLayout.controlOffset);
             }

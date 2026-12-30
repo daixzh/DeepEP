@@ -1,4 +1,5 @@
 """Ascend/MoonEP rank planner adapter. Diagnostic materialization is explicit."""
+
 from functools import cached_property
 import hashlib
 import pickle
@@ -25,8 +26,15 @@ def check_admission(status, error=None):
     elif reason == 8:
         message = error or "argument validation or resource preparation failed"
     else:
-        message = ", ".join(name for bit, name in ((1, "logical expert ID out of range"),
-            (2, "duplicate experts within TopK"), (4, "non-finite route weights")) if reason & bit)
+        message = ", ".join(
+            name
+            for bit, name in (
+                (1, "logical expert ID out of range"),
+                (2, "duplicate experts within TopK"),
+                (4, "non-finite route weights"),
+            )
+            if reason & bit
+        )
     raise ValueError(f"rank={peer}: {message}")
 
 
@@ -49,8 +57,8 @@ class _RankWorkspace:
         self._capacity = capacity
 
     def _counts(self, begin):
-        rows = self._work[begin:begin + self._world * self._stride].reshape(self._world, self._stride)
-        return rows[:, :self._world * self._home]
+        rows = self._work[begin : begin + self._world * self._stride].reshape(self._world, self._stride)
+        return rows[:, : self._world * self._home]
 
     def _snapshot(self, from_quota):
         world, stride = self._world, self._stride
@@ -59,9 +67,10 @@ class _RankWorkspace:
         begin = (transfers + world * world + 7) // 8 * 8
         sources = self._counts(0).cpu().numpy()
         alloc = self._counts(begin).cpu().numpy()
-        copies = self.mapping[:, self._home:].contiguous().cpu().numpy()
-        return from_quota(sources, copies, self._quota_fn(sources, alloc.T),
-                          home_experts=self._home, max_recv_tokens=self._capacity)
+        copies = self.mapping[:, self._home :].contiguous().cpu().numpy()
+        return from_quota(
+            sources, copies, self._quota_fn(sources, alloc.T), home_experts=self._home, max_recv_tokens=self._capacity
+        )
 
 
 class DeviceRankPlan(_RankWorkspace):
@@ -73,7 +82,7 @@ class DeviceRankPlan(_RankWorkspace):
 
     @property
     def status_words(self):
-        return self._work[-self._world:]
+        return self._work[-self._world :]
 
     def check_status(self):
         status = self.status_words.cpu().tolist()
@@ -93,11 +102,11 @@ class DeviceRankPlan(_RankWorkspace):
 class W8A8DeviceRankPlan(_RankWorkspace):
     """W8A8 FlexBal device rank planner handle with lazy CPU status inspection."""
 
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False,
-                 locality=False):
+    def __init__(
+        self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False, locality=False
+    ):
         quota_fn = (
-            _locality_source_quota if locality
-            else (_proportional_source_quota if proportional else _source_quota)
+            _locality_source_quota if locality else (_proportional_source_quota if proportional else _source_quota)
         )
         super().__init__(physical_ids, mapping, work, home, capacity, quota_fn)
         self._fixed_owner = fixed_owner
@@ -105,7 +114,7 @@ class W8A8DeviceRankPlan(_RankWorkspace):
 
     @property
     def planner_status(self):
-        return self._work[-self._world:]
+        return self._work[-self._world :]
 
     def source_counts(self):
         return self._counts(0)
@@ -137,8 +146,12 @@ class HostRankPlan:
 
         self.snapshot = plan
         self.physical_ids = physical_ids
-        self.mapping = torch.from_numpy(np.ascontiguousarray(plan.physical_to_logical, dtype=np.int32).copy()).to(device)
-        self._source_counts = torch.from_numpy(np.ascontiguousarray(plan.source_counts, dtype=np.int32).copy()).to(device)
+        self.mapping = torch.from_numpy(np.ascontiguousarray(plan.physical_to_logical, dtype=np.int32).copy()).to(
+            device
+        )
+        self._source_counts = torch.from_numpy(np.ascontiguousarray(plan.source_counts, dtype=np.int32).copy()).to(
+            device
+        )
         self._fixed_owner = fixed_owner
         self.uses_physical = True
 

@@ -118,7 +118,11 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     bf16 = case.startswith("bf16")
     w8a8 = case.startswith("w8a8")
     qps = {
-        "bf16-urma-28": 28, "bf16-urma": 32, "w8a8-urma": 32, "w8a8-urma-36": 36, "w8a8-dual-qp-mismatch": 32,
+        "bf16-urma-28": 28,
+        "bf16-urma": 32,
+        "w8a8-urma": 32,
+        "w8a8-urma-36": 36,
+        "w8a8-dual-qp-mismatch": 32,
     }.get(case, 0)
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
@@ -187,15 +191,20 @@ def test_megamoe_group_bootstrap(monkeypatch, backend, rank, bootstrap, options)
         return SimpleNamespace(close=lambda: None)
 
     native = SimpleNamespace(
-        runtime_busy=lambda: False, next_instance_id=lambda: 0, Runtime=None,
-        instance_unique_id=issue, create_megamoe_runtime=create,
+        runtime_busy=lambda: False,
+        next_instance_id=lambda: 0,
+        Runtime=None,
+        instance_unique_id=issue,
+        create_megamoe_runtime=create,
     )
     monkeypatch.setattr(_runtime, "require_native", lambda operation: native)
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(
-        _runtime, "npu_api",
-        lambda: SimpleNamespace(current_device=lambda: rank, current_stream=lambda device: stream,
-                                Stream=lambda device: stream),
+        _runtime,
+        "npu_api",
+        lambda: SimpleNamespace(
+            current_device=lambda: rank, current_stream=lambda device: stream, Stream=lambda device: stream
+        ),
     )
 
     def exchange(local, stage):
@@ -234,8 +243,9 @@ def test_megamoe_group_bootstrap(monkeypatch, backend, rank, bootstrap, options)
         monkeypatch.setattr(dist, "all_gather_object", gather_object)
 
     if bootstrap in ("uid-error", "mismatch"):
-        error, message = ((RuntimeError, "UID unavailable") if bootstrap == "uid-error"
-                          else (ValueError, "bootstrap endpoint"))
+        error, message = (
+            (RuntimeError, "UID unavailable") if bootstrap == "uid-error" else (ValueError, "bootstrap endpoint")
+        )
         with pytest.raises(error, match=message):
             _MegaRuntime(group, 2 << 20, weight_arena=arena, **args)
         assert not created
@@ -288,11 +298,16 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
         assert not error, (stage, error)
 
     ext = SimpleNamespace(
-        training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5,
-        w8a8_training_buffer_size=lambda *args: 4096, w8a8_backward_buffer_size=lambda *args: 4096,
-        bf16_balance_buffer_size=lambda *args: 4096, rank_planner_window_size=lambda *args: 4096,
+        training_udma_qps=lambda: 32,
+        w8a8_default_udma_stages=31,
+        w8a8_balance_protocol=5,
+        w8a8_training_buffer_size=lambda *args: 4096,
+        w8a8_backward_buffer_size=lambda *args: 4096,
+        bf16_balance_buffer_size=lambda *args: 4096,
+        rank_planner_window_size=lambda *args: 4096,
         BalancePlan=lambda *args: SimpleNamespace(enable_rank_planner=lambda: None, close=lambda: None),
-        W8A8BackwardPlan=lambda *args: plans.append(args) or object(), ffts_config=lambda: 0,
+        W8A8BackwardPlan=lambda *args: plans.append(args) or object(),
+        ffts_config=lambda: 0,
     )
     core = SimpleNamespace(
         megamoe_workspace_address=lambda handle: 4096,
@@ -315,8 +330,17 @@ def test_w8a8_legacy_dispatch_weights_leave_physical_qps_unchanged(monkeypatch, 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda device: None), raising=False)
     monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
     buffer = SymmBuffer(
-        group, 256, 512, 8, 2048, 1024, mma_type="fp8xfp8", need_grad=True, flexbal=flexbal,
-        ranks_per_node=8, backward_dispatch_qp_weights=legacy,
+        group,
+        256,
+        512,
+        8,
+        2048,
+        1024,
+        mma_type="fp8xfp8",
+        need_grad=True,
+        flexbal=flexbal,
+        ranks_per_node=8,
+        backward_dispatch_qp_weights=legacy,
     )
     try:
         buffer._prepare_w8a8_backward(None)
@@ -369,6 +393,7 @@ def test_megamoe_udma_rejects_unsupported_modes(monkeypatch, removed):
     with pytest.raises(ValueError, match="on_demand"):
         _resolve_megamoe_udma_sparse_lanes(32, 32)
 
+
 @pytest.mark.parametrize("flexbal", [False, True])
 def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     pytest.importorskip("torch")
@@ -377,7 +402,6 @@ def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
     class Preflight(Exception):
         pass
 
-    group = SimpleNamespace(size=lambda: 8)
     ext = SimpleNamespace(training_udma_qps=lambda: 32, w8a8_default_udma_stages=31, w8a8_balance_protocol=5)
     monkeypatch.setattr(base_api, "StoreGroup", SimpleNamespace)
     monkeypatch.setattr(base_api, "_extension", lambda: ext)
@@ -394,8 +418,18 @@ def test_w8a8_qp_mode_collective_preflight(monkeypatch, flexbal):
         monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", dense)
         monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA_QP_MODE", mode)
         with pytest.raises(Preflight) as caught:
-            api.W8A8Buffer(SimpleNamespace(size=lambda: ep), max(32, ep), 512, 8, 2048, 1024, mma_type="fp8xfp8",
-                           need_grad=True, flexbal=flexbal, ranks_per_node=8)
+            api.W8A8Buffer(
+                SimpleNamespace(size=lambda: ep),
+                max(32, ep),
+                512,
+                8,
+                2048,
+                1024,
+                mma_type="fp8xfp8",
+                need_grad=True,
+                flexbal=flexbal,
+                ranks_per_node=8,
+            )
         return caught.value.args
 
     error, config = preflight("")

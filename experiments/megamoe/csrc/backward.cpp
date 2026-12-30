@@ -126,8 +126,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     tiling.shared = local.args;
     const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
                                                                                 static_cast<uint32_t>(expertPerRank));
-    const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(
-        tiling, splitExperts, platform_.aic * 2, sourceReplay);
+    const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(tiling, splitExperts, platform_.aic * 2, sourceReplay);
     TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
                     backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
                 "invalid MegaMoe BF16 backward workspace initialization range");
@@ -184,8 +183,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                 "MegaMoe BF16 training_saved_state is too small: need ", savedStateLayout.totalBytes, " bytes");
     // Source replay should release the routed scratch before the next forward.
     // Keep the in-kernel control clear under both allocation policies.
-    const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay) &&
-                           !(compactReplicaWeights && !shared.empty());
+    const bool keepArena =
+        physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay) && !(compactReplicaWeights && !shared.empty());
     torch::Tensor transientWorkspace;
     auto& arena = keepArena ? backward_workspace_ : transientWorkspace;
     if (!arena.defined() || arena.device() != gradY.device() ||

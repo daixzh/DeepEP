@@ -43,8 +43,8 @@ struct W8A8ForwardState {
     torch::Tensor timer;
 };
 
-std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>>
-QuantizeSharedW8A8(const torch::Tensor& gateUp, const torch::Tensor& down);
+std::tuple<std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<torch::Tensor>> QuantizeSharedW8A8(
+    const torch::Tensor& gateUp, const torch::Tensor& down);
 
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
 class Plan {
@@ -63,8 +63,7 @@ public:
         c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out,
         bool use_optimized = false, c10::optional<double> activation_clamp = c10::nullopt,
         const std::vector<torch::Tensor>& shared_mx = {}, uint32_t udma_stages = 0,
-        c10::optional<torch::Tensor> shared_x = c10::nullopt,
-        c10::optional<torch::Tensor> shared_out = c10::nullopt);
+        c10::optional<torch::Tensor> shared_x = c10::nullopt, c10::optional<torch::Tensor> shared_out = c10::nullopt);
 
     W8A8ForwardState training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
                                       torch::Tensor w2, torch::Tensor s1, torch::Tensor s2, torch::Tensor out,
@@ -143,8 +142,8 @@ private:
 int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                                   bool replay = false);
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute,
-                                int64_t sharedElements = 0, bool flexbal = false);
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements = 0,
+                                bool flexbal = false);
 
 }  // namespace deepep::megamoe
 

@@ -88,8 +88,8 @@ struct PeerRowLayout {
             boundary->end = stop;
             boundary->upper = right;
         }
-        MegaMoeImpl::PeerTransferCursor<PeerCounts<Prefix>> cursor(
-            counts, limits, first, stop, lo, hi, peers, rank, ranksPerNode, prepared, fastCut);
+        MegaMoeImpl::PeerTransferCursor<PeerCounts<Prefix>> cursor(counts, limits, first, stop, lo, hi, peers, rank,
+                                                                   ranksPerNode, prepared, fastCut);
         MegaMoeImpl::PeerTransfer transfer{};
         while (cursor.Next(transfer)) {
             visit(transfer, expertBase + transfer.destinationRow);

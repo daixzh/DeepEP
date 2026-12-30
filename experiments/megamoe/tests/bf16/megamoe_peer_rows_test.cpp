@@ -199,13 +199,14 @@ static void CheckSparseDyArrivals(const std::vector<uint32_t>& counts, uint32_t 
         });
         std::size_t visit = 0;
         plan.ForEachDhpRowWithNext(core, cols, start,
-            [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t needed, bool hasNext, uint32_t next, uint32_t ncol) {
-                assert(needed == extent && needed == arrived[row / tile]);
-                assert(visit < visits.size() && visits[visit] == Row(row, col));
-                ++visit;
-                assert(hasNext == (visit < visits.size()));
-                if (hasNext) assert(visits[visit] == Row(next, ncol));
-            });
+                                   [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t needed, bool hasNext,
+                                       uint32_t next, uint32_t ncol) {
+                                       assert(needed == extent && needed == arrived[row / tile]);
+                                       assert(visit < visits.size() && visits[visit] == Row(row, col));
+                                       ++visit;
+                                       assert(hasNext == (visit < visits.size()));
+                                       if (hasNext) assert(visits[visit] == Row(next, ncol));
+                                   });
         assert(visit == visits.size());
     }
 }
@@ -230,7 +231,9 @@ static void CheckSparseDyRoutes()
 static void CheckBf16BackwardBandDrain()
 {
     using MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain;
-    struct Tiling { uint32_t epWorldSize, dispatchRanksPerNode, k, n, topK; };
+    struct Tiling {
+        uint32_t epWorldSize, dispatchRanksPerNode, k, n, topK;
+    };
     for (uint32_t world : {2U, 4U, 8U, 16U, 32U, 64U, 128U}) {
         assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 8, 3584, 3584, 8}, 32));
         assert(UseEp32Bf16BackwardBandDrain(Tiling{world, 4, 4096, 4096, 6}, 24));
@@ -295,18 +298,25 @@ static void CheckCanonicalPeerPrefixReuse()
         for (uint32_t pattern = 0; pattern < 4; ++pattern) {
             std::vector<uint32_t> prefix(peers), reference;
             for (uint32_t peer = 0; peer < peers; ++peer) {
-                const uint32_t n = pattern == 0 ? 0 : pattern == 1 ? 1 : pattern == 2 ? peer % 3 : (peer == peers / 2 ? 37 : 0);
+                const uint32_t n = pattern == 0   ? 0
+                                   : pattern == 1 ? 1
+                                   : pattern == 2 ? peer % 3
+                                                  : (peer == peers / 2 ? 37 : 0);
                 for (uint32_t row = 0; row < n; ++row) reference.push_back(peer);
                 prefix[peer] = reference.size();
             }
             struct ReadOnlyPrefix {
                 const std::vector<uint32_t>& ends;
-                uint32_t Get(uint32_t i) const { return ends.at(i); }
+                uint32_t Get(uint32_t i) const
+                {
+                    return ends.at(i);
+                }
             };
             for (uint32_t begin = 0; begin <= reference.size(); ++begin) {
                 for (uint32_t end : {begin, begin + 1, begin + 8, static_cast<uint32_t>(reference.size() + 1)}) {
                     uint32_t seen = begin;
-                    MegaMoeBF16Impl::VisitCanonicalPeerRows(ReadOnlyPrefix{prefix}, peers, 1, 0, begin, end,
+                    MegaMoeBF16Impl::VisitCanonicalPeerRows(
+                        ReadOnlyPrefix{prefix}, peers, 1, 0, begin, end,
                         [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) {
                             assert(row == seen && count > 0 && row + count <= end);
                             assert(ordinal == row - (peer ? prefix[peer - 1] : 0));
@@ -458,8 +468,8 @@ static void CheckPhysicalWaveRotation(uint32_t groups, uint32_t experts, uint64_
 static void CheckBf16LargeEpTransport()
 {
     using MegaMoeImpl::Bf16DispatchPairFits;
-    using MegaMoeImpl::Bf16LargeEpTrainingTransport;
     using MegaMoeImpl::Bf16ForwardQuartetBand;
+    using MegaMoeImpl::Bf16LargeEpTrainingTransport;
     // A rotation changes the logical row band only. The worker must stay
     // within its quartet, and every band must still be covered exactly once.
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {

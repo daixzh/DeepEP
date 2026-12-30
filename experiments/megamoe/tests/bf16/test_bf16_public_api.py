@@ -33,8 +33,9 @@ def buffer(monkeypatch):
         def prepare(self, *args):
             self.spec = args
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True,
-                    shared=()):
+        def forward(
+            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True, shared=()
+        ):
             self.shared = tuple(t.data_ptr() for t in shared)
             if shared:
                 assert shared[0] is x and shared[3].shape == (2, len(x), shared[2].shape[-1])
@@ -48,8 +49,23 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
-                     shared=(), source_replay=False, weight_grad_out=()):
+        def backward(
+            self,
+            dy,
+            p,
+            w1,
+            w2,
+            counts,
+            saved,
+            dispatch,
+            capacity,
+            limit,
+            mode,
+            capture_timer,
+            shared=(),
+            source_replay=False,
+            weight_grad_out=(),
+        ):
             if shared:
                 assert self.shared == tuple(t.data_ptr() for t in shared[:4])
                 assert (dispatch is shared[0]) == source_replay
@@ -485,6 +501,7 @@ def test_native_shared_rejects_missing_and_aliased_weights(buffer):
     with pytest.raises(ValueError, match="both"):
         call(b, w1, w2, shared_l1_weights=sw1)
     with pytest.raises(ValueError, match="overlap"):
-        call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2,
-             weight_grad_out=(w1.detach(), torch.empty_like(w2)))
+        call(
+            b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=(w1.detach(), torch.empty_like(w2))
+        )
     assert not calls

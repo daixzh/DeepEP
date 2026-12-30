@@ -230,8 +230,12 @@ def test_notify_host_wait_cancellation(notify_wait_binary, case):
 def test_legacy_shmem_without_port_weighted_qps(tmp_path_factory):
     binary = _build_lifecycle(tmp_path_factory, "-rdynamic", "-DTEST_LEGACY_SHMEM")
     for mode in (
-        "megamoe", "megamoe-train", "megamoe-train-udma",
-        "megamoe-uid", "megamoe-train-uid", "megamoe-arena-uid",
+        "megamoe",
+        "megamoe-train",
+        "megamoe-train-udma",
+        "megamoe-uid",
+        "megamoe-train-uid",
+        "megamoe-arena-uid",
     ):
         subprocess.run([binary, mode], check=True, timeout=15)
 
@@ -241,7 +245,9 @@ def test_megamoe_udma_plan(tmp_path_factory):
     compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
     if not compiler or not (root / "csrc").is_dir():
         pytest.skip("MegaMoE UDMA plan verification requires a C++17 compiler and source tree")
-    binary = tmp_path_factory.mktemp("megamoe-udma-plan") / ("plan_test.exe" if sys.platform == "win32" else "plan_test")
+    binary = tmp_path_factory.mktemp("megamoe-udma-plan") / (
+        "plan_test.exe" if sys.platform == "win32" else "plan_test"
+    )
     compile_res = subprocess.run(
         [
             compiler,

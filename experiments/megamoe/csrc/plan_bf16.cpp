@@ -164,9 +164,9 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 #ifndef DEEPEP_MEGAMOE_UDMA
         TORCH_CHECK(false, "balanced BF16 training options require a UDMA build");
 #endif
-        TORCH_CHECK(tiling.routeWeightBeforeGmm2 && !tiling.kimiSiTU &&
-                        saveMode == kSaveNone && expert_per_rank % 2 == 0,
-                    "balanced BF16 options require SwiGLU, paired slots and save=none");
+        TORCH_CHECK(
+            tiling.routeWeightBeforeGmm2 && !tiling.kimiSiTU && saveMode == kSaveNone && expert_per_rank % 2 == 0,
+            "balanced BF16 options require SwiGLU, paired slots and save=none");
         TORCH_CHECK(!relay || uint64_t(m) * k * kBf16Bytes <= std::numeric_limits<uint32_t>::max(),
                     "X relay payload exceeds the UDMA span size");
         TORCH_CHECK(!relay || (tiling.dispatchRanksPerNode && tiling.dispatchRanksPerNode < world_size),
@@ -380,8 +380,7 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
 {
     const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
     TORCH_CHECK(!training_switches_ || stage_bits == 31U, "balanced training options require all UDMA stages");
-    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
-                    (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
+    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) && (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
                 "invalid BF16 transport");
 #ifndef DEEPEP_MEGAMOE_UDMA
     TORCH_CHECK(stage_bits == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");

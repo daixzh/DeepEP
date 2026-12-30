@@ -102,8 +102,7 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int, world_size
     if mode in ("sparse4w12", "sparse_4_12", "4+12", "12"):
         return 12
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense (default), on_demand, or sparse4w12 (4+12); "
-        f"got {raw!r}"
+        f"DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense (default), on_demand, or sparse4w12 (4+12); got {raw!r}"
     )
 
 
@@ -416,7 +415,9 @@ class SymmBuffer:
                 if _reserve_replica_weight_qps and bf16_training and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
-            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size) if bf16_training else 0
+            udma_sparse_lanes = (
+                _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size) if bf16_training else 0
+            )
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -981,10 +982,19 @@ def mega_moe(
             from .balancing import fast_bf16_mega_moe
 
             y = fast_bf16_mega_moe(
-                x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer,
-                shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
-                activation_clamp=activation_clamp, out=out, weight_grad_out=weight_grad_out,
-                shared_x=shared_x, shared_out=shared_out,
+                x,
+                topk_idx,
+                topk_weights,
+                l1_weights,
+                l2_weights,
+                sym_buffer,
+                shared_l1_weights=shared_l1_weights,
+                shared_l2_weights=shared_l2_weights,
+                activation_clamp=activation_clamp,
+                out=out,
+                weight_grad_out=weight_grad_out,
+                shared_x=shared_x,
+                shared_out=shared_out,
             )
             return y if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
         from ._bf16 import run
@@ -1367,13 +1377,21 @@ def bf16_mega_moe(
         from .balancing import balanced_bf16_mega_moe
 
         result = balanced_bf16_mega_moe(
-            y, l1_weights, l2_weights, sym_buffer,
-            plan=plan, activation_clamp=activation_clamp,
-            shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
-            peer_home_weights=peer_home_weights, weight_grad_out=weight_grad_out,
-            shared_x=shared_x, shared_out=shared_out,
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            plan=plan,
+            activation_clamp=activation_clamp,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            peer_home_weights=peer_home_weights,
+            weight_grad_out=weight_grad_out,
+            shared_x=shared_x,
+            shared_out=shared_out,
             backward_weights_provider=backward_weights_provider,
-            weight_version=weight_version, weight_layout=weight_layout,
+            weight_version=weight_version,
+            weight_layout=weight_layout,
         )
         if cumulative_local_expert_recv_stats is not None and sym_buffer.last_counts is not None:
             cumulative_local_expert_recv_stats.add_(sym_buffer.last_counts)

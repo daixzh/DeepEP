@@ -234,9 +234,8 @@ struct BackwardWorkspaceInfo {
     __aicore__ inline BackwardWorkspaceInfo(GM_ADDR base, GM_ADDR dispatch, const MegaMoeBf16TilingData* tilingData,
                                             uint32_t splitExperts)
     {
-        const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(
-            *tilingData, splitExperts, 2U * AscendC::GetBlockNum(),
-            tilingData->replaySourceX != 0ULL);
+        const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(*tilingData, splitExperts, 2U * AscendC::GetBlockNum(),
+                                                              tilingData->replaySourceX != 0ULL);
         GM_ADDR inputs = base;
         if (layout.replayTailBytes != 0U) {
             const MegaMoeBF16Impl::DispatchOutputLayout replay(

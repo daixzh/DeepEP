@@ -31,8 +31,9 @@ static void StageMxReplica(const std::vector<torch::Tensor>& src, const std::vec
         const auto& a = src[i];
         const auto& b = dst[i];
         TORCH_CHECK(a.device() == device && b.device() == device && a.is_contiguous() && b.is_contiguous() &&
-                    a.sizes() == b.sizes() && a.scalar_type() == b.scalar_type() && a.element_size() == 1 &&
-                    a.numel() > 0 && a.numel() % 32 == 0, "Invalid MXFP8 staging plane");
+                        a.sizes() == b.sizes() && a.scalar_type() == b.scalar_type() && a.element_size() == 1 &&
+                        a.numel() > 0 && a.numel() % 32 == 0,
+                    "Invalid MXFP8 staging plane");
         args.sources[i] = reinterpret_cast<uint64_t>(a.data_ptr());
         args.destinations[i] = reinterpret_cast<uint64_t>(b.data_ptr());
         args.bytes[i] = a.numel();
@@ -71,8 +72,8 @@ PYBIND11_MODULE(_C, module)
                                             const std::vector<int64_t>& shape, torch::ScalarType dtype,
                                             const py::capsule& capsule) {
         auto owner = *capsule.get_pointer<std::shared_ptr<void>>();
-        return at_npu::native::from_blob(reinterpret_cast<void*>(address), shape,
-                                         [owner = std::move(owner)](void*) {}, like.options().dtype(dtype));
+        return at_npu::native::from_blob(
+            reinterpret_cast<void*>(address), shape, [owner = std::move(owner)](void*) {}, like.options().dtype(dtype));
     });
     module.attr("bf16_default_udma_stages") = MegaMoeTransport::kBF16Default;
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
@@ -107,9 +108,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"), py::arg("zero_copy_weights") = false, py::arg("grad_element_bytes") = 2U)
-        .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
-             py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
-             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+        .def("enable_rank_planner", &BalancePlan::enable_rank_planner, py::arg("cost_ns") = std::vector<int64_t>{},
+             py::arg("planner_mode") = 0, py::arg("locality_quota") = false, py::arg("fp32_dw") = true,
+             py::arg("has_shared") = true)
         .def("set_v4_options", &BalancePlan::set_v4_options, py::arg("planner_mode"), py::arg("locality_quota"),
              py::arg("fp32_dw") = true, py::arg("has_shared") = true)
         .def("rank_control", &BalancePlan::rank_control)
@@ -117,9 +118,9 @@ PYBIND11_MODULE(_C, module)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false, py::arg("fixed_owner") = false,
              py::arg("planner_mode") = -1, py::arg("locality_quota") = false, py::arg("fp32_dw") = true,
-             py::arg("has_shared") = true, py::arg("signature") = c10::nullopt,
-             py::arg("probabilities") = c10::nullopt, py::arg("rank_prefix") = false,
-             py::arg("integrated_admission") = false, py::arg("trap_on_failure") = false)
+             py::arg("has_shared") = true, py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt,
+             py::arg("rank_prefix") = false, py::arg("integrated_admission") = false,
+             py::arg("trap_on_failure") = false)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"),
@@ -157,12 +158,10 @@ PYBIND11_MODULE(_C, module)
     module.def("flexbal_pipeline_masks", [] {
         return py::make_tuple(deepep::megamoe::flexForwardMask.load(), deepep::megamoe::flexBackwardMask.load());
     });
-    module.def("flexbal_forward_transport_flags", [] {
-        return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed);
-    });
-    module.def("flexbal_backward_transport_flags", [] {
-        return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed);
-    });
+    module.def("flexbal_forward_transport_flags",
+               [] { return deepep::megamoe::flexForwardTransportFlags.load(std::memory_order_relaxed); });
+    module.def("flexbal_backward_transport_flags",
+               [] { return deepep::megamoe::flexBackwardTransportFlags.load(std::memory_order_relaxed); });
     module.def("_stage_mx_replica", &StageMxReplica);
     module.def("w8a8_training_buffer_size", &deepep::megamoe::w8a8_training_buffer_size, py::arg("ep"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"),
@@ -230,11 +229,10 @@ PYBIND11_MODULE(_C, module)
              py::arg("source_replay") = false, py::arg("token_pair") = std::vector<torch::Tensor>{},
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("transpose_weight_grad") = false, py::arg("fp32_weight_grad") = true,
-             py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
-             py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
-             py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false,
-             py::arg("token_pitch_rows") = 0);
+             py::arg("weight_grad_out") = std::vector<torch::Tensor>{}, py::arg("balance_map") = c10::nullopt,
+             py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0, py::arg("replica") = c10::nullopt,
+             py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("flexbal_fast_path") = false,
+             py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0);
 #endif
 #endif
 
