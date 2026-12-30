@@ -11,24 +11,17 @@ namespace deepep::megamoe::bf16 {
 // Execution tensors retain physical-slot numbering. Home slots read the original
 // Parameters; only replica slots consume the per-microbatch weight storage.
 inline void BindHomeWeights(MegaMoeBf16TilingData& tiling, const std::vector<torch::Tensor>& weights,
-                            const torch::Tensor& w1, const torch::Tensor& w2, bool compactReplicaWeights = false,
-                            bool sharedPreloaded = false)
+                            const torch::Tensor& w1, const torch::Tensor& w2, bool compactReplicaWeights = false)
 {
     if (weights.empty()) {
         TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay), "source replay requires compact home weights");
         TORCH_CHECK(!compactReplicaWeights, "compact replica weights require home_weights");
         return;
     }
-    // Schedule 0 has no replica descriptor. Its compact buffer has already
-    // been restored on the caller stream before this launch.
-    const bool sharedReplay = sharedPreloaded && tiling.routeWeightBeforeGmm2 && !tiling.kimiSiTU &&
-                              tiling.savedGateUpMode == MegaMoeBF16Impl::kSaveNone &&
-                              (tiling.udmaStages & ~MegaMoeTransport::kSparseQpMask) == 31U && weights.size() == 2 &&
-                              weights[0].size(0) == w1.size(0);
-    const bool compactReplay =
-        compactReplicaWeights && ((tiling.bf16Switches & kMegaMoeBf16SourceReplay) || sharedReplay);
-    TORCH_CHECK(weights.size() == 2 && (tiling.forwardSchedule == 1 || (compactReplay && tiling.transW)),
-                "direct homes require the wave schedule or the compact preloaded layout");
+    // Unified interleaved schedule supports both direct home weights and compact replica weights.
+    TORCH_CHECK(weights.size() == 2, "direct home weights require two canonical BF16 weights");
+    TORCH_CHECK(!(tiling.bf16Switches & kMegaMoeBf16SourceReplay) || tiling.transW,
+                "source replay requires canonical weights");
     for (const auto& tensor : weights) CheckTensor(tensor, 3, "home weight");
     const auto homes = weights[0].size(0);
     if (compactReplicaWeights) {

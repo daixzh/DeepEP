@@ -164,9 +164,9 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 #ifndef DEEPEP_MEGAMOE_UDMA
         TORCH_CHECK(false, "balanced BF16 training options require a UDMA build");
 #endif
-        TORCH_CHECK(tiling.routeWeightBeforeGmm2 && DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 && !tiling.kimiSiTU &&
+        TORCH_CHECK(tiling.routeWeightBeforeGmm2 && !tiling.kimiSiTU &&
                         saveMode == kSaveNone && expert_per_rank % 2 == 0,
-                    "balanced BF16 options require schedule 0, SwiGLU, paired slots and save=none");
+                    "balanced BF16 options require SwiGLU, paired slots and save=none");
         TORCH_CHECK(!relay || uint64_t(m) * k * kBf16Bytes <= std::numeric_limits<uint32_t>::max(),
                     "X relay payload exceeds the UDMA span size");
         TORCH_CHECK(!relay || (tiling.dispatchRanksPerNode && tiling.dispatchRanksPerNode < world_size),
@@ -207,7 +207,7 @@ torch::Tensor MakeBF16Context(const torch::Tensor& like, void* symmetric_buffer,
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
 {
     using namespace MegaMoeBF16Impl;
-    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave, tiling.forwardSchedule);
+    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave);
     const ForwardTransientWorkspaceLayout transient(tiling.n, tiling.expertPerRank, scratch.hpRows);
     const auto expertWeightBytes = tiling.routeWeightBeforeGmm2 ? TopkWeightBytes(tiling.topkWeightType) : 0U;
     const Wave::ForwardWorkspaceLayout layout(transient.totalBytes, tiling.maxOutputSize, tiling.expertPerRank,
@@ -380,8 +380,9 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
 {
     const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
     TORCH_CHECK(!training_switches_ || stage_bits == 31U, "balanced training options require all UDMA stages");
-    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || (weight_before_gmm2 && udma_qps > 0U)),
-                "invalid BF16 training transport");
+    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
+                    (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
+                "invalid BF16 transport");
 #ifndef DEEPEP_MEGAMOE_UDMA
     TORCH_CHECK(stage_bits == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
 #endif
@@ -420,7 +421,7 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
     MegaMoeBf16TilingData tiling{};
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
-    tiling.forwardSchedule = need_grad ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
+    tiling.forwardSchedule = 0U;
     tiling.bf16Switches = TrainingSwitches(source_replay, expert_backward_pipeline, x_relay);
     const auto host =
         MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0, 0.0,
@@ -436,8 +437,6 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
 {
     TORCH_CHECK(address_ != 0, "BF16 Plan has been closed");
     MegaMoeBf16TilingData tiling{};
-    static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
-                  "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
     TORCH_CHECK(!kimi_situ_ || (limit == 0 && save_type != "mxfp8"), "SiTU needs unclipped BF16");
     tiling.kimiSiTU = kimi_situ_ ? 1U : 0U;
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
@@ -445,7 +444,7 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
     tiling.bf16Switches = training_switches_;
     tiling.udmaStages = udma_stages_;
     tiling.udmaQps = udma_qps_;
-    tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
+    tiling.forwardSchedule = 0U;
     const auto host =
         MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
                        weight_before_gmm2_ ? save_type : "none",

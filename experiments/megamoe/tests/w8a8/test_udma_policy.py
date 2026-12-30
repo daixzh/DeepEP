@@ -506,7 +506,7 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
             assert(UseW8A8DirectRows(large) && flexForwardMask == 31U);
             constexpr auto fold = kFlexFold | kFlexFinalPacked | kFlexFoldCutoff | kFlexSharedEarly;
             assert((large & fold) == (fwd & fold));
-            assert(!(large & (kFlexMetaBatch | kFlexSaveBatch | kFlexPeerCut | kFlexRouteSplit)));
+            assert(bool(large & kFlexPeerCut) == bool(peerCut) && !(large & (kFlexMetaBatch | kFlexSaveBatch | kFlexRouteSplit)));
             const auto dense = FlexForwardCapabilities(16, 32, 8192, 10, 3584, 1792, 32, 6, false);
             const auto noTags = FlexLaunch(31U, false, true, true, false, dense);
             assert((noTags & kFlexFinalPacked) && !(noTags & kFlexFoldCutoff));
@@ -545,7 +545,7 @@ void check_training_schedule() {
         {
             const auto fwd = FlexLaunch(31, false, true, true, false, caps, true);
             assert((fwd & kFlexFinalPacked) && (fwd & kFlexGmm2Lag2));
-            assert(!(fwd & kFlexPeerCut));
+            assert(bool(fwd & kFlexPeerCut) == (world >= 32U));
             assert(bool(fwd & kFlexSharedEarly) && !(fwd & kFlexSaveBatch));
         }
         a.udmaStages = FlexLaunch(31, true, true, true);
@@ -820,7 +820,7 @@ int main(int argc, char** argv) {
             }
         }
         assert(UseTunedDispatchWindow(Tiling{stages, true}) == (tuned && (mask & ForwardDispatch)));
-        assert(!UseTunedDispatchWindow(Tiling{stages, false}));
+        assert(UseTunedDispatchWindow(Tiling{stages, false}) == (tuned && (mask & ForwardDispatch)));
         // The upstream schedule and the two FlexBal masks occupy disjoint
         // bits. A large native receive window must never enter the four-wave
         // delayed-quiet path. Widening source-owned dY is independent.
@@ -837,17 +837,16 @@ int main(int argc, char** argv) {
             if (active && scheduled) {
                 const auto caps = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, true);
                 FlexLaunch(mask, false, true, true, false, caps, true);
-                assert(flexForwardTransportFlags == 16119U);
+                assert(flexForwardTransportFlags == 16375U);
                 const auto bf = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, false);
                 FlexLaunch(mask, false, true, true, false, bf, true);
-                assert(flexForwardTransportFlags == 15607U);
+                assert(flexForwardTransportFlags == 15863U);
                 const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
                 const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
-                assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
-                assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 13527U);
+                assert((reduced & kFlexPeerCut) && !(reduced & (kFlexMetaBatch | kFlexRouteSplit)));
+                assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 13783U);
                 const auto ep64 = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 32, 4, false);
-                // EP64 scans both 32-peer halves. EP128 keeps the generic cursor.
-                assert(FlexLaunch(mask, false, true, true, false, ep64) == (reduced | kFlexPeerCut));
+                assert(FlexLaunch(mask, false, true, true, false, ep64) == reduced);
                 const auto shortBatch = FlexForwardCapabilities(64, 12, 511, 6, 7168, 2304, 32, 4, false);
                 assert(!(FlexLaunch(mask, false, true, true, false, shortBatch) & kFlexGmm2Lag2));
                 const auto noFold = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 24, 4, false);
@@ -886,7 +885,7 @@ int main(int argc, char** argv) {
             assert(TunedDispatchWindowRows(p2) == (join ? 128U : wide ? 64U : fixed));
             assert(TunedDispatchWindowRows(p1) == (join ? 64U : fixed));
         }
-        assert(configure({stages, false}).mGroupsPerWave == 6);
+        assert(configure({stages, false}).mGroupsPerWave == (wide ? 16U : 6U));
         assert(configure({stages, true, 6, 3}).mGroupsPerWave == 6);  // ring stride fixed at plan time
         assert(configure({stages, true, 6, 0, 4095}).mGroupsPerWave == 6);
         const auto regular = configure({stages, true, 6, 0, 6144});

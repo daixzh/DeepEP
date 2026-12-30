@@ -64,6 +64,8 @@ int main()
     constexpr auto mode = kFlexDirectRows | kFlexPeerCut;
     const PeerRowLimits sparse{2048, 0, 2048};
     assert(UseForwardPeerCut(mode, 32, 8, sparse, 0, 1536));
+    assert(UseForwardPeerCut(mode, 64, 8, sparse, 0, 1536));
+    assert(UseForwardPeerCut(mode, 128, 8, sparse, 0, 1536));
     assert(!UseForwardPeerCut(mode, 32, 8, {4096, 128, 128}, 0, 1536));
     assert(!UseForwardPeerCut(mode, 16, 8, sparse, 0, 1536));
     assert(!UseForwardPeerCut(mode, 32, 4, sparse, 0, 1536));

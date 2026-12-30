@@ -546,7 +546,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                     }
                     MegaMoeUrma::PutForwardRows<wait>(
                         dst, gmm2OutGlobal + uint64_t(tokenStart + i + subStart) * rowBytes, subCount, rowBytes,
-                        route.dstRankId, qp, params.workspaceInfo.savedRoutesPtr ? scratch.wqeScratch : nullptr,
+                        route.dstRankId, qp, scratch.wqeScratch,
                         [&](uint32_t j) __aicore__ {
                             return CombineImpl::GetCombineDstRowIndex(
                                 CombineImpl::LoadCombineTokenRoute(records, i + subStart + j), params);
@@ -772,7 +772,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // A group may be partly filled or at an expert boundary. Match
         // WaitForGmm2InputReady exactly, including the interleaved layout.
         bool ready = false;
@@ -792,7 +791,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         }
         if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, gmBlockB, gmBlockScaleB, singleShape);
         else blockMmad.PrefetchWeight(gmBlockB, gmBlockScaleB, singleShape);
-#endif
         // A missing guest stripe has already retired this carry before replica.Wait.
         auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.fixCarry : nullptr;
         const bool issueFirst = carry && carry->count && !eagerPublish && prefetchedGroup == mLoc / L1_TILE_M_256 && carry->tag;
@@ -814,7 +812,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
         // Before reusing any FIX_S slot, probing the next tile or waiting on its stripe.
         if (issueFirst) carry->Retire();
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // Invalidate even when the next weight stripe cannot be prefetched.
         prefetchedGroup = noGroup;
         const uint32_t next = loopIdx + config.blockNum;
@@ -853,7 +850,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 }
             }
         }
-#endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (!gmmAddrInfo.combineRowsReady) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);

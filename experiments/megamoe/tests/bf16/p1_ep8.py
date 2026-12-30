@@ -112,8 +112,8 @@ def main(argv=None):
     dist.init_process_group("hccl", timeout=timedelta(seconds=180))
     hccl = dist.group.WORLD
     rank, world = dist.get_rank(), dist.get_world_size()
-    if world not in (8, 32, 64) or _extension().bf16_forward_schedule != 1:
-        raise ValueError("P1 requires EP8/32/64 and BF16 forward schedule 1")
+    if world not in (8, 32, 64) or _extension().bf16_forward_schedule != 0:
+        raise ValueError("P1 requires EP8/32/64 and unified interleaved BF16 forward schedule 0")
     args.out.mkdir(parents=True, exist_ok=True)
     with np.load(args.routes) as archive:
         frozen = dict(archive)

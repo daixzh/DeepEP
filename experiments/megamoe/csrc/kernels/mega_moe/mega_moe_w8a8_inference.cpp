@@ -6,6 +6,7 @@
 // This entry owns post-GMM2 W8A8 inference. Pre-GMM2 W8A8 inference shares
 // the training forward binary for bit-exact train-infer unity.
 #define MegaMoeSharedBF16 MegaMoeBaseSharedBF16
+#define DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS 1
 
 #if __has_include("version/asc_devkit_version.h")
 #include "version/asc_devkit_version.h"

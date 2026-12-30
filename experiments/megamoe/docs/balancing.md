@@ -221,7 +221,7 @@ group.close()
 在本分支的仓库根目录、已有 CANN/SHMEM 环境中运行。负载均衡 planner 额外需要 NumPy（测试版本 1.26.4）；普通接口保持延迟加载，不要求导入时加载 planner。
 
 ```bash
-export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1
+export DEEPEP_MEGAMOE_UDMA=ON
 bash experiments/megamoe/scripts/build.sh
 
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29862

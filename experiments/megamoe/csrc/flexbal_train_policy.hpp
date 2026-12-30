@@ -23,7 +23,7 @@ constexpr bool FitsTrainingShape(int64_t world, int64_t slots, int64_t m, int64_
 constexpr uint32_t kForwardPipeline = kFlexProduce | kFlexFix | kFlexCombine | kFlexFold | kFlexShared;
 constexpr uint32_t kBackwardPipeline = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
 constexpr uint32_t kForwardPolicy = kFlexDirectRows | kFlexDeferQuiet | kFlexFrontload | kFlexFixCarry |
-    kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexSaveBatch | kFlexGmm2Lag2 |
+    kFlexMetaBatch | kFlexFinalPacked | kFlexGuestPrefix | kFlexPeerCut | kFlexSaveBatch | kFlexGmm2Lag2 |
     kFlexRouteSplit | kFlexBurst8 | kFlexSharedEarly;
 constexpr uint32_t kBackwardPolicy = kRotateTokenQp4 | kReplicaW1Mte | kOwnerDp | kOwnerFold | kOwnerSum |
     kOwnerBalance | kHpPipe | kGradFirst | kDpHandoff | kTailX | kDpOverlap;

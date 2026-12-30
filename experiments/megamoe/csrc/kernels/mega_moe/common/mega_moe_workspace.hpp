@@ -19,16 +19,17 @@ constexpr int64_t SIZE_INT_8 = 1U;
 constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
-// The plan is built before a training call chooses transport or saved-X mode.
-// Reserve both layouts at the same offsets. Only BindTrainingState can activate
-// the packed view. Keep the full row pitch representable by an ND->NZ copy.
+// The plan is built before a call chooses transport or saved-X mode.
+// Reserve both layouts at the same offsets. BindForwardStaging activates the
+// packed view when direct-row UDMA is enabled. Keep the full row pitch
+// representable by an ND->NZ copy.
 HOST_DEVICE uint32_t W8A8DispatchRowPitch(const MegaMoeTilingData& t)
 {
-    if (!t.topkWeightsPrefetch || t.groupedMatmulMode != GROUPED_MATMUL_MODE_GENERAL ||
+    if (t.groupedMatmulMode != GROUPED_MATMUL_MODE_GENERAL ||
         t.topoType != TOPO_TYPE_MTE || t.scratchWaveSlots != 0 || t.h % 64U != 0) {
         return 0;
     }
-    const auto wire = CalcQuantTokenScaleBytes(t.h, 1U, t.topK, true);
+    const auto wire = CalcQuantTokenScaleBytes(t.h, 1U, t.topK, t.topkWeightsPrefetch != 0);
     const auto pitch = Ops::Base::CeilAlign(wire, ALIGN_128);
     return pitch <= 65535 ? static_cast<uint32_t>(pitch) : 0U;
 }

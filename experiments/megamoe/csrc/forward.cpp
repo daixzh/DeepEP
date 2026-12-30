@@ -115,8 +115,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     TORCH_CHECK(shared.empty() || !(tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline) ||
                     (!saveDispatchedX && weightLayout.transW),
                 "shared expert backward pipeline requires redispatch and canonical weights");
-    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights,
-                    !shared.empty() && !saveDispatchedX && !replicaDescriptor && !plannerStatus);
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);

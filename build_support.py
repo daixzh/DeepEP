@@ -425,9 +425,6 @@ def build_configuration(environment=None):
     timer_detail = env.get("DEEPEP_MEGAMOE_TIMER_DETAIL", "OFF")
     if timer_detail not in {"ON", "OFF"} or (timer_detail == "ON" and timer != "ON"):
         raise RuntimeError("DEEPEP_MEGAMOE_TIMER_DETAIL requires MegaMoE TIMER=ON")
-    forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "1")
-    if forward_schedule not in ("0", "1"):
-        raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -499,7 +496,6 @@ def build_configuration(environment=None):
         "timer_detail": timer_detail == "ON",
         "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
         "timer": timer == "ON",
-        "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
@@ -757,7 +753,6 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
-            f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '1')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]

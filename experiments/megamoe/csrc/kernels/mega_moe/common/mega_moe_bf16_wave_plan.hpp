@@ -69,14 +69,13 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr bool UseGmm2Lag(uint32_t sourceRows)
     return sourceRows >= 512;
 }
 
-// Dispatch X and GMM2 output share rows. Interleaved Hp follows those rows;
-// staged Hp must survive the entire GMM1 pass.
+// Dispatch X and GMM2 output share rows; Hp follows the same interleaved wave rows.
 struct ForwardScratch {
     uint64_t rows, hpRows;
     uint32_t slotRows;
-    MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardScratch(uint64_t capacity, uint32_t groups, uint32_t schedule)
+    MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardScratch(uint64_t capacity, uint32_t groups)
         : rows(MegaMoeImpl::WaveScratchRows(capacity, groups * kGroupRows)),
-          hpRows(schedule ? capacity : rows),
+          hpRows(rows),
           slotRows(rows < capacity ? groups * kGroupRows : 0U)
     {
     }
@@ -84,9 +83,9 @@ struct ForwardScratch {
     {
         return MegaMoeImpl::WaveScratchRow(wave, first, packed, slotRows);
     }
-    MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t HpRow(uint64_t physical, uint64_t logical) const
+    MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t HpRow(uint64_t physical, uint64_t) const
     {
-        return hpRows == rows ? physical : logical;
+        return physical;
     }
 };
 

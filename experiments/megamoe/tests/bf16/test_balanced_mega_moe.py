@@ -35,7 +35,7 @@ def arguments(argv=None):
     parser.add_argument("--topk", type=int, default=2)
     parser.add_argument("--save", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--probability-dtype", choices=("bf16", "fp32"), default="fp32")
-    parser.add_argument("--expect-schedule", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--expect-schedule", type=int, choices=(0,), default=0)
     parser.add_argument("--tile-rows", type=int, default=256)
     parser.add_argument("--min-transfer-rows", type=int, default=256)
     parser.add_argument("--clamp", type=float, default=0.0)
@@ -220,10 +220,10 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 ctx = y.grad_fn
                 if buffer.in_kernel_backward_restore or not buffer.redispatch_x or ctx.call.online_plan is not None:
                     raise AssertionError("shared pipeline did not use admitted placement and pre-backward restore")
-                if ctx.call.direct_home != args.compact_replica_weights or (
-                    ctx.call.direct_home and ctx.call.execution
-                ):
+                if not ctx.call.direct_home or ctx.call.compact_replica_weights != args.compact_replica_weights:
                     raise AssertionError("shared replica layout mismatch")
+                if args.compact_replica_weights and ctx.call.execution is not None:
+                    raise AssertionError("shared preloaded weights retained in backward context")
                 if buffer.expert_backward_stages != args.training.get("expert_backward_stages"):
                     raise AssertionError("shared backward stages mismatch")
         return y

@@ -84,7 +84,7 @@ def test_training_options_are_independent(monkeypatch):
 
 @pytest.mark.parametrize("flag", ["source_replay", "expert_backward_pipeline", "x_relay"])
 def test_schedule_one_rejects_training_options(monkeypatch, flag):
-    with pytest.raises(ValueError, match="DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0"):
+    with pytest.raises(ValueError, match="interleaved BF16 wheel"):
         capture_options(monkeypatch, schedule=1, **{flag: True})
 
 

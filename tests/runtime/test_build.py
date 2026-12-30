@@ -496,7 +496,7 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
         "source_sha256": "before",
         "source_version": "1",
         "build_type": "Release",
-        "megamoe": {"enabled": True, "timer": False, "bf16_forward_schedule": "0"},
+        "megamoe": {"enabled": True, "timer": False},
         "ASCEND_HOME_PATH": "/sdk/cann",
         "SHMEM_ROOT": "/sdk/shmem",
         "arch": "Ascend950",
@@ -509,7 +509,7 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
     key = build.build_cache_key(configuration)
     assert build.build_cache_key({**configuration, "source_sha256": "after", "source_version": "2"}) == key
     for name, value in (
-        ("megamoe", {**configuration["megamoe"], "bf16_forward_schedule": "1"}),
+        ("megamoe", {**configuration["megamoe"], "timer": True}),
         ("build_type", "RelWithDebInfo"),
         ("ASCEND_HOME_PATH", "/sdk/new-cann"),
         ("SHMEM_ROOT", "/sdk/new-shmem"),
@@ -1023,16 +1023,16 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
 
 @pytest.mark.parametrize("jit", [True, False])
 @pytest.mark.parametrize(
-    "beta,timer,inplace,schedule,clos_debug",
+    "beta,timer,inplace,clos_debug",
     [
-        (False, False, False, "0", False),
-        (True, False, False, "0", True),
-        (True, True, False, "1", False),
-        (False, False, True, "0", True),
+        (False, False, False, False),
+        (True, False, False, True),
+        (True, True, False, False),
+        (False, False, True, True),
     ],
 )
 def test_packaging_uses_cmake_capabilities_and_removes_old_library(
-    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, clos_debug, jit
+    build, monkeypatch, tmp_path, beta, timer, inplace, clos_debug, jit
 ):
     from setuptools import Distribution, Extension
 
@@ -1054,7 +1054,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(contents, encoding="utf-8")
     configuration = {
-        "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule},
+        "megamoe": {"enabled": beta, "timer": timer},
         "clos_debug": clos_debug,
         "CATLASS_ROOT": str(catlass) if beta else "",
         "source_sha256": "current",
@@ -1132,7 +1132,6 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_DISPATCH_JIT={'ON' if jit else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_BUILD_MEGAMOE={'ON' if beta else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
-    assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
     kernel_src = destination / "_kernel_src"

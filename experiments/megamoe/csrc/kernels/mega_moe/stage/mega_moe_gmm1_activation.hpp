@@ -186,6 +186,14 @@ __aicore__ inline void Gmm1AicMmadTileToUbGeneric(BlockMmad& blockMmad, const Co
                                                 Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
             blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias,
                       weightBlock == 0 ? tensorBlockUbFirst : tensorBlockUbSecond, singleShape);
+            if (weightBlock + 1U < ACTIVATION_N_HALF) {
+                uint32_t nextNOffset = nLoc + (weightBlock + 1U) * config.outputN;
+                auto nextB = gmB.Slice(Te::MakeCoord(kLoc, nextNOffset),
+                                       Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+                auto nextSB = gmScaleB.Slice(Te::MakeCoord(0, nextNOffset),
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+                blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, nextB, nextSB, singleShape);
+            }
         }
     }
 }
@@ -427,6 +435,8 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
     auto l0cOutUbSecond = Te::MakeTensor(Te::MakeMemPtr<Te::Location::UB, ElementC>(ubOffsetSecond), ubLayout);
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    constexpr uint32_t noGroup = ~0U;
+    uint32_t prefetchedGroup = noGroup;
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
@@ -437,9 +447,20 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
+        if (loopIdx == startLoopIdx) {
+            auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
+                                       Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc),
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+            typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                                                 Get<K_VALUE>(actualShape), 0};
+            blockMmad.PrefetchWeight(b, sb, shape);
+        }
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
-            WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            if (waveIdx != prefetchedGroup) {
+                WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            }
             lastWaveWaited = waveIdx;
         }
         if constexpr (IsGmm1Interleaved) {
@@ -468,6 +489,40 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else {
             NotifyVector();
             vecSetSyncCom = 1;
+        }
+        prefetchedGroup = noGroup;
+        const uint32_t nextIdx = loopIdx + config.blockNum;
+        if (nextIdx < tileNum) {
+            const auto nextCoord = workSet.scheduler.GetBlockCoord(nextIdx);
+            const auto nextShape = workSet.scheduler.GetBlockShape(nextCoord);
+            const uint32_t nextMLoc = Get<M_VALUE>(nextCoord);
+            const uint32_t nextWave = nextMLoc / config.tileM;
+            const uint32_t nextTarget =
+                (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
+            const bool newWave = (nextWave != waveIdx) && !IsShared;
+            const bool nextInputReady = !newWave ||
+                                        (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
+                                         AscendC::ReadGmByPassDCache(
+                                             gmmAddrInfo.dispatchToGmm1Flag +
+                                             static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
+                                             static_cast<int32_t>(nextTarget));
+            if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+            if (!IsShared && nextInputReady) prefetchedGroup = nextWave;
+            auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
+                                       Te::MakeShape(Get<K_VALUE>(nextShape), Get<N_VALUE>(nextShape)));
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(nextCoord)),
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(nextShape)));
+            typename BlockMmad::BlockShape shape{Get<M_VALUE>(nextShape), Get<N_VALUE>(nextShape),
+                                                 Get<K_VALUE>(nextShape), 0};
+            if (nextInputReady) {
+                auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
+                                            Te::MakeShape(Get<M_VALUE>(nextShape), Get<K_VALUE>(nextShape)));
+                auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
+                                                  Te::MakeShape(Get<M_VALUE>(nextShape), config.scaleK));
+                blockMmad.PrefetchTile(na, nsa, b, sb, shape);
+            } else {
+                blockMmad.PrefetchWeight(b, sb, shape);
+            }
         }
     }
 }
@@ -1227,7 +1282,7 @@ __aicore__ inline void RunGmm1Generic(
                           IsWeightNZ, TopkWeightsPrefetch, IsShared, false, IsGmm1Interleaved, IsWaveFlagGrained, false,
                           IsWeightRowMajor, IsScaleRowMajor>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
-    if constexpr (TopkWeightsPrefetch && !IsShared) {
+    if constexpr (!IsShared) {
         config.aRowPitch = params.workspaceInfo.dispatchRowPitch;
     }
 

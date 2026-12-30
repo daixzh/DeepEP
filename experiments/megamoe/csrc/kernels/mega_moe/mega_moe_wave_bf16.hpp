@@ -222,9 +222,8 @@ private:
     __gm__ int32_t* waveDispatchReady_{nullptr};
     __gm__ int32_t* waveDownReady_{nullptr};
     __gm__ int32_t* waveIssued_{nullptr};
-    MegaMoeBF16Impl::Wave::ForwardScratch scratch_{0, 0, 0};
+    MegaMoeBF16Impl::Wave::ForwardScratch scratch_{0, 0};
     __gm__ int32_t* waveReleased_{nullptr};
-    __gm__ int32_t* stagedInputDone_{nullptr};
     __aicore__ inline bool OutputSlotAvailable(uint32_t wave) const
     {
         using namespace MegaMoeBF16Impl::Wave;
@@ -232,23 +231,6 @@ private:
         if (ReadGmByPassDCache(waveReleased_ + (wave % MegaMoeImpl::kWaveScratchSlots) * INT_CACHELINE) <
             static_cast<int32_t>((wave / MegaMoeImpl::kWaveScratchSlots) * blockNum_)) {
             return false;
-        }
-        DataSyncBarrier<MemDsbT::ALL>();
-        return true;
-    }
-    __aicore__ inline bool InputsConsumed(const WaveRange& range) const
-    {
-        using namespace MegaMoeBF16Impl::Wave;
-        const WaveCounts counts{waveExpertRows_};
-        auto cursor = range.begin;
-        auto groups = waveGroups_;
-        WaveSlice slice{};
-        const auto columns = (params_.tilingData->n / 2U + kPairedColumns - 1U) / kPairedColumns;
-        auto* flags = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_);
-        while (Next(cursor, groups, expertPerRank_, maxOutputSize_, counts, slice)) {
-            const auto first = ReadySlot(slice.packed - slice.row, slice.expert, slice.row);
-            for (uint32_t m = 0; m < slice.rows; m += kGroupRows)
-                if (ReadGmByPassDCache(flags + first + m / kGroupRows) < static_cast<int32_t>(columns)) return false;
         }
         DataSyncBarrier<MemDsbT::ALL>();
         return true;
@@ -338,7 +320,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
 {
     using namespace MegaMoeBF16Impl;
     const auto groups = params_.tilingData->mGroupsPerWave;
-    scratch_ = {maxOutputSize_, groups, params_.tilingData->forwardSchedule};
+    scratch_ = {maxOutputSize_, groups};
     const ForwardTransientWorkspaceLayout transient(params_.tilingData->n, expertPerRank_, scratch_.hpRows);
     const Wave::ReadyLayout ready(maxOutputSize_, expertPerRank_, scratch_.slotRows != 0);
     const Wave::ForwardWorkspaceLayout layout(transient.totalBytes, maxOutputSize_, expertPerRank_, k_,
@@ -348,7 +330,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::InitForwardWorkspace(GM_
     waveDispatchReady_ = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_ + ready.dispatchOffset);
     waveDownReady_ = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_ + ready.downReadyOffset);
     waveIssued_ = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_ + ready.issuedOffset);
-    stagedInputDone_ = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_ + ready.inputDoneOffset);
     waveReleased_ = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_ + ready.releaseOffset);
     waveOutputBase_ = waveReadyBase_ + ready.outputOffset;
     outputRowsInY_ = layout.rowsInY;
@@ -1179,8 +1160,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     const uint32_t rows = static_cast<uint32_t>(range.end.packed - range.begin.packed);
     uint32_t owner = blockIdx_;
 #ifdef DEEPEP_MEGAMOE_UDMA
-    if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) && K3Bf16Transport(*params_.tilingData)) {
-        owner = K3Bf16Band(blockIdx_, range.begin.wave, blockNum_, worldSize_, rows);
+    if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        params_.tilingData->routeWeightBeforeGmm2) {
+        owner = Bf16ForwardQuartetBand(blockIdx_, range.begin.wave, blockNum_, worldSize_,
+                                       params_.tilingData->dispatchRanksPerNode, rows);
     }
 #endif
     const auto owned = GetRotatedBalancedTokenRange(rows, owner, blockNum_, range.begin.packed);
@@ -1191,7 +1174,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     const auto& tiling = *params_.tilingData;
     firstPeers = range.begin.wave == 0U && range.begin.packed == 0U && range.begin.row == 0U &&
                  range.end.packed < maxOutputSize_ && rows >= blockNum_ && worldSize_ >= 8U &&
-                 (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ && tiling.forwardSchedule == 1U &&
+                 (worldSize_ % 4U) == 0U && (worldSize_ / 4U) <= blockNum_ &&
                  tiling.routeWeightBeforeGmm2 && (tiling.udmaStages & MegaMoeTransport::ForwardDispatch);
 #endif
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -1574,15 +1557,12 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             bool hasCombine = NextWaveSlice(combineCursor, combineGroups, combine);
             uint64_t combineFirstRow = combine.packed;
             WaveRange dispatch = first;
-            WaveRange priorInput = first;
-            const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
-            MegaMoeReplicaForward::CopyService replicaCopies(params_.replicaDescriptor, rankId_, k_, f, blockIdx_,
-                                                             waveFirst_.expert, 0, timer_, worldSize_);
-            MegaMoeReplicaForward::CopyService downWeights(params_.replicaDescriptor, rankId_, k_, f, blockIdx_,
-                                                           waveFirst_.expert, 1, timer_, worldSize_);
-            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_,
-                                                  worldSize_, blockIdx_, k_, f, params_.tilingData->homeWeights[0],
-                                                  params_.tilingData->homeWeights[1], timer_);
+            MegaMoeReplicaForward::CopyService replicaCopies(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_, worldSize_);
+            MegaMoeReplicaForward::CopyService downWeights(
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_, worldSize_);
+            MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
+                k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
             const auto weightWorkers = ForwardReplicaWeightWorkers();
 #ifdef DEEPEP_MEGAMOE_UDMA
             MegaMoeReplicaForward::AsyncGetService asyncWeights(
@@ -1646,10 +1626,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                                        ReadySlot(combine.packed - combine.row, combine.expert, combine.row)) >=
                         GetGmm2ProducerCount(GetGmm2SliceTiles<kGmm2Rows, kTileColumns>(combine.rows, k_), blockNum_);
                 const auto dispatchWave = dispatch.begin.wave;
-                const bool reuseInput = stagedRing && dispatchWave >= MegaMoeImpl::kWaveScratchSlots;
-                const bool canDispatch =
-                    dispatch.valid && (reuseInput ? InputsConsumed(priorInput) : OutputSlotAvailable(dispatchWave));
-                if (ready && ((params_.tilingData->forwardSchedule == 0U && preferCombine) || !canDispatch)) {
+                const bool canDispatch = dispatch.valid && OutputSlotAvailable(dispatchWave);
+                if (ready && (preferCombine || !canDispatch)) {
                     DataSyncBarrier<MemDsbT::ALL>();
                     const auto sent = combineCursor.wave;
                     if (timer_ != nullptr) timer_->SetWave(sent);
@@ -1684,7 +1662,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                     preferCombine = false;
                     progressed = true;
                 } else if (canDispatch) {
-                    if (reuseInput) priorInput = NextWaveRange(priorInput.end);
                     DispatchWave(dispatch);
                     dispatch = NextWaveRange(dispatch.end);
                     preferCombine = true;
@@ -1732,13 +1709,6 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 SwigluWave<SaveMode>(current, epilogue, startBlock, sequence);
                 current = NextWaveRange(current.end);
             }
-            if (scratch_.slotRows && params_.tilingData->forwardSchedule == 1U) {
-                // All Hp tiles live in GM. GMM2 can now take ownership of the Dispatch slots.
-                SyncFunc<HardEvent::MTE3_S>();
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-                AtomicAdd(stagedInputDone_, int32_t(1));
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
-            }
             const auto& shared = params_.tilingData->shared;
             if (shared.w1) {
                 // Routed epilogues and W2 copies must retire before reusing their UB.
@@ -1753,33 +1723,16 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
         WaveRange pending{};
         uint32_t gateStart = 0, downStart = 0, sequence = 0;
         int32_t issued = 0;
-        const bool staged = params_.tilingData->forwardSchedule == 1U;
-        const bool lag = !staged && UseGmm2Lag(m_);
+        const bool lag = UseGmm2Lag(m_);
         while (current.valid) {
             Gmm1Wave<TransW>(current, matmul, gateStart, sequence);
-            if (staged) {
-                // GMM2 starts after this core has submitted all GMM1 tasks.
-            } else if (lag) {
+            if (lag) {
                 if (pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
                 pending = current;
             } else {
                 Gmm2Wave<TransW>(current, matmul, downStart, issued);
             }
             current = NextWaveRange(current.end);
-        }
-        if (staged) {
-            if (scratch_.slotRows) {
-                while (ReadGmByPassDCache(stagedInputDone_) < static_cast<int32_t>(blockNum_)) {
-                }
-                DataSyncBarrier<MemDsbT::ALL>();
-            }
-            current = first;
-            while (current.valid) {
-                while (!OutputSlotAvailable(current.begin.wave)) {
-                }
-                Gmm2Wave<TransW>(current, matmul, downStart, issued);
-                current = NextWaveRange(current.end);
-            }
         }
         if (lag && pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
         GateUpCompletion::Drain();

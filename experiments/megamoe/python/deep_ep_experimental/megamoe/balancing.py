@@ -435,7 +435,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
                     raise RuntimeError("rebuild the BF16 wheel with shared pipeline support")
                 if api._extension().bf16_forward_schedule != 0:
                     raise ValueError(
-                        "balanced training options require a rebuild with DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0"
+                        "balanced training options require the interleaved BF16 wheel"
                     )
                 udma_stages = 31
                 # Per-expert dX needs dZ readiness in physical slot order, not
@@ -615,7 +615,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
 
     @property
     def forward_schedule(self):
-        return int(api._extension().bf16_forward_schedule)
+        return 0
 
     def _validate_inputs(self, bs, *, device_validation=False):
         import torch
@@ -1158,13 +1158,19 @@ def balanced_bf16_mega_moe(
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
         call_key = (signature, online_rank, owner.planner, training)
-        direct_home = online_rank and (owner.forward_schedule == 1 or preload)
+        direct_home = online_rank
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
         # Compact restore reads the admitted map before the routed kernel is launched.
-        defer_status = direct_home and not preload and (fused or async_home)
+        # Shared per-expert backward needs an admitted map before restoring replicas.
+        # Shared per-expert backward needs an admitted map before restoring replicas.
+        defer_status = direct_home and not preload and (fused or async_home) and not (
+            fused and training.expert_backward_pipeline
+        ) and not (
+            fused and training.expert_backward_pipeline
+        )
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)

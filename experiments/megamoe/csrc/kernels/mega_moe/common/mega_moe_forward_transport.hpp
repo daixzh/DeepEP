@@ -113,7 +113,7 @@ constexpr uint32_t FlexForwardCapabilities(uint32_t world, uint32_t slots, uint3
     if (tokens >= 512U) mode |= kFlexGmm2Lag2 | kFlexFixCarry;
     if (saveMx) mode |= kFlexSaveBatch;
     if (topk == 8U) mode |= kFlexMetaBatch;
-    if (world == 32U || world == 64U) mode |= kFlexPeerCut;
+    if (world >= 32U && world <= 128U) mode |= kFlexPeerCut;
     if (cubes == 32U && groups * rowsPerGroup > kLegacyDispatchWindowRows) mode |= kFlexFrontload;
     const uint32_t workers = 2U * cubes;
     // A compact base span must fit the route UB of each paired sender.
@@ -164,7 +164,7 @@ __aicore__
 #endif
 bool UseTunedDispatchWindow(const T& t)
 {
-    return t.topkWeightsPrefetch && (t.udmaStages & ForwardDispatch) &&
+    return (t.udmaStages & ForwardDispatch) &&
            UseW8A8UdmaTuning(t.udmaStages);
 }
 

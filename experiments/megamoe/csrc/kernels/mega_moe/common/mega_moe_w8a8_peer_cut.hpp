@@ -86,7 +86,7 @@ MEGAMOE_PEER_CUT_HD inline bool UseForwardPeerCut(uint32_t mode, uint32_t peers,
                                                   const PeerRowLimits& limits, uint32_t first, uint32_t last)
 {
     constexpr uint32_t required = MegaMoeTransport::kFlexDirectRows | MegaMoeTransport::kFlexPeerCut;
-    return (mode & required) == required && peers == 32U && ranksPerNode == 8U &&
+    return (mode & required) == required && peers >= 32U && peers <= 128U && ranksPerNode == 8U &&
            !CanUseRegularPeerSlice(limits, peers, first, last);
 }
 

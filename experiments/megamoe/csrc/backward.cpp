@@ -121,14 +121,13 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         // The shared kernel finishes its own replay and publishes dY before the routed pipeline starts.
         tiling.bf16Switches |= ExpertBackwardStages(static_cast<uint32_t>(expertBackwardMask));
     }
-    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights,
-                    !shared.empty() && sourceReplay && !restoreReplicasInKernel && !peerHomeWeights);
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
     SharedBF16Launch local(shared, gradY, sharedActivationClamp.value_or(swigluLimit), true, recomputeShared);
     tiling.shared = local.args;
     const uint32_t splitExperts = MegaMoeBF16Impl::BackwardDispatchSplitExperts(tiling.savedGateUpMode, tiling.n / 2,
                                                                                 static_cast<uint32_t>(expertPerRank));
     const MegaMoeBF16BackwardWorkspaceLayout backwardLayout(
-        tiling, splitExperts, platform_.aic * 2, sourceReplay && tiling.forwardSchedule == 0U);
+        tiling, splitExperts, platform_.aic * 2, sourceReplay);
     TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
                     backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
                 "invalid MegaMoe BF16 backward workspace initialization range");
@@ -186,7 +185,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     // Source replay should release the routed scratch before the next forward.
     // Keep the in-kernel control clear under both allocation policies.
     const bool keepArena = physicalMap && !(tiling.bf16Switches & kMegaMoeBf16SourceReplay) &&
-                           !(compactReplicaWeights && !shared.empty() && tiling.forwardSchedule == 0);
+                           !(compactReplicaWeights && !shared.empty());
     torch::Tensor transientWorkspace;
     auto& arena = keepArena ? backward_workspace_ : transientWorkspace;
     if (!arena.defined() || arena.device() != gradY.device() ||

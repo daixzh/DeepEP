@@ -177,8 +177,7 @@ struct ForwardWorkspaceInfo {
             tilingData->k, tilingData->maxOutputSize, MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
         ptrA = dispatchOutputBase;
         ptrDispatchedTopkWeights = dispatchOutputBase ? dispatchOutputBase + dispatchLayout.topkWeightsOffset : nullptr;
-        const MegaMoeBF16Impl::Wave::ForwardScratch scratch(tilingData->maxOutputSize, tilingData->mGroupsPerWave,
-                                                            tilingData->forwardSchedule);
+        const MegaMoeBF16Impl::Wave::ForwardScratch scratch(tilingData->maxOutputSize, tilingData->mGroupsPerWave);
         const MegaMoeBF16Impl::ForwardTransientWorkspaceLayout transientLayout(tilingData->n, tilingData->expertPerRank,
                                                                                scratch.hpRows);
         ptrA2 = transientWorkspaceBase + transientLayout.ptrA2Offset;
@@ -237,7 +236,7 @@ struct BackwardWorkspaceInfo {
     {
         const MegaMoeBF16Impl::BackwardWorkspaceLayout layout(
             *tilingData, splitExperts, 2U * AscendC::GetBlockNum(),
-            tilingData->replaySourceX != 0ULL && tilingData->forwardSchedule == 0U);
+            tilingData->replaySourceX != 0ULL);
         GM_ADDR inputs = base;
         if (layout.replayTailBytes != 0U) {
             const MegaMoeBF16Impl::DispatchOutputLayout replay(

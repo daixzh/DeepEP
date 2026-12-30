@@ -254,8 +254,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
     megamoe_training_ = megamoe_train;
-    if (udma_port_weighted_qps && (!megamoe_train || !megamoe_udma_qps))
-        throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
+    if (udma_port_weighted_qps && !megamoe_udma_qps)
+        throw std::invalid_argument("Port-weighted QPs require UDMA QPs on a MegaMoE Session");
     if (megamoe_udma_sparse_lanes && (!megamoe_train || !megamoe_udma_qps))
         throw std::invalid_argument("Sparse MegaMoE QPs require a MegaMoE training Session with UDMA");
     if (megamoe_udma_sparse_lanes != 0U && megamoe_udma_sparse_lanes != 4U &&
@@ -263,7 +263,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("megamoe_udma_sparse_lanes must be 0, 4, or 12");
 #ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
     if (udma_port_weighted_qps)
-        throw std::runtime_error("MegaMoE training UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
+        throw std::runtime_error("MegaMoE UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
 #endif
 #if !defined(ACLSHMEM_HAS_UDMA_ON_DEMAND_QP0) || !defined(ACLSHMEM_HAS_UDMA_SPARSE_PORT_WEIGHTED_QPS)
     if (megamoe_udma_sparse_lanes)
@@ -271,8 +271,6 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             "MegaMoE sparse UDMA QPs require the updated SHMEM SDK (on-demand QP0 + sparse port-weighted QPs); "
             "rebuild SHMEM with scripts/build_shmem.py --rebuild");
 #endif
-    if (megamoe_udma_qps && !megamoe_train)
-        throw std::invalid_argument("Training QPs require a MegaMoE training Session");
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");

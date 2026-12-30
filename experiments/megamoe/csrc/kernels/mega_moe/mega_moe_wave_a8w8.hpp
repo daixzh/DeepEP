@@ -128,7 +128,7 @@ public:
         replica_.Bind(descriptor);
         replica_.weightSlotBase = descriptor[MegaMoeBalance::kForwardWeightSlotBase];
     }
-    __aicore__ inline void BindForwardStaging(GM_ADDR staging)
+    __aicore__ inline void BindForwardStaging(GM_ADDR staging, bool allowDirectRows = true)
     {
         if (staging) {
             const auto* t = params_.tilingData;
@@ -137,12 +137,24 @@ public:
             params_.workspaceInfo.combineRowsReady = staging;
             params_.workspaceInfo.dispatchStaging =
                 (t->udmaStages & MegaMoeTransport::ForwardDispatch) ? staging + flags : nullptr;
+#ifdef DEEPEP_MEGAMOE_UDMA
+            auto& workspace = params_.workspaceInfo;
+            if (allowDirectRows && workspace.dispatchStaging && !t->bf16Dispatch &&
+                MegaMoeTransport::UseW8A8DirectRows(t->udmaStages)) {
+                const uint32_t pitch = W8A8DispatchRowPitch(*t);
+                if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
+                    workspace.dispatchRowPitch = pitch;
+                    workspace.dispatchRevScalePtr =
+                        workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
+                }
+            }
+#endif
         }
     }
     __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp,
                                              GM_ADDR staging)
     {
-        BindForwardStaging(staging);
+        BindForwardStaging(staging, !dispatch && !scales);
         params_.workspaceInfo.savedDispatchBf16Ptr = scales ? nullptr : dispatch;
         params_.workspaceInfo.savedDispatchFp8Ptr = scales ? dispatch : nullptr;
         params_.workspaceInfo.savedDispatchScalePtr = scales;
@@ -153,20 +165,6 @@ public:
         params_.workspaceInfo.savedPlaneRows = params_.workspaceInfo.saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
             params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
-#ifdef DEEPEP_MEGAMOE_UDMA
-        // Inference never binds training state. Saved-X calls keep the compact
-        // planes used by the backward pass, including saved BF16 Dispatch.
-        auto& workspace = params_.workspaceInfo;
-        const auto& t = *params_.tilingData;
-        if (workspace.dispatchStaging && routes && !dispatch && !scales && !t.bf16Dispatch &&
-            MegaMoeTransport::UseW8A8DirectRows(t.udmaStages)) {
-            const uint32_t pitch = W8A8DispatchRowPitch(t);
-            if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
-                workspace.dispatchRowPitch = pitch;
-                workspace.dispatchRevScalePtr = workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
-            }
-        }
-#endif
     }
 
 private:
@@ -271,7 +269,7 @@ private:
     {
         const uint32_t steady = mGroupsPerWave_;
         if constexpr (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT) return steady;
-        if (!params_.workspaceInfo.savedRoutesPtr || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
+        if (!params_.workspaceInfo.combineRowsReady || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
             return steady;
         }
         const uint32_t edge = steady / 2U;
@@ -303,8 +301,19 @@ private:
     __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width, uint32_t* full = nullptr);
     DEEPEP_MEGAMOE_FLEX_STAGE
     __aicore__ inline void DispatchAndSendReadyRows();
+#ifdef DEEPEP_MEGAMOE_UDMA
+    __attribute__((noinline)) __aicore__ inline bool TryCombineSparsePreFilteredTile(
+        const ExpertTokenRange& pending, const ExpertTokenPosition& candidate, uint32_t e, uint32_t count,
+        uint64_t physical, uint32_t sparseLanes, bool useAsyncUrma, bool fold, uint32_t noticeCapacity,
+        const WaveCombineBufferConfig& buffers, PeerRowLimitsCache& combinePeerLimitsCache,
+        ForwardPeerCutCache& combinePeerCutCache, ForwardCombinePendingPeers& dirtyUrmaPeers,
+        uint32_t& sparseInFlightRows, uint32_t* notices, uint32_t& noticeCount);
+#endif
     __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    __attribute__((noinline)) __aicore__ inline void PrepublishOtherWeightGroupSlots(
+        uint32_t home, uint32_t physicalSlots, uint32_t weightWorkers, uint32_t sparseSpec,
+        uint32_t sparseWeightLanes, uint32_t weightGroups, uint32_t myWeightGroup);
     __aicore__ inline uint32_t ForwardReplicaWeightWorkers() const;
     __aicore__ inline bool SubmitForwardReplicaGet(uint32_t slot, uint32_t expert, uint32_t matrix,
                                                    uint32_t begin, uint32_t end, uint32_t workers);
@@ -853,6 +862,159 @@ __aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFu
 // AIV1 supplies upcoming GMM1 rows and returns completed GMM2 rows. Blocking on
 // another Cube's last N tile while its future GMM1 input is outstanding creates
 // a cycle. Only drain synchronously at slot reuse or after the final Dispatch.
+#ifdef DEEPEP_MEGAMOE_UDMA
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__attribute__((noinline)) __aicore__ inline bool
+MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::TryCombineSparsePreFilteredTile(
+    const ExpertTokenRange& pending, const ExpertTokenPosition& candidate, uint32_t e, uint32_t count,
+    uint64_t physical, uint32_t sparseLanes, bool useAsyncUrma, bool fold, uint32_t noticeCapacity,
+    const WaveCombineBufferConfig& buffers, PeerRowLimitsCache& combinePeerLimitsCache,
+    ForwardPeerCutCache& combinePeerCutCache, ForwardCombinePendingPeers& dirtyUrmaPeers,
+    uint32_t& sparseInFlightRows, uint32_t* notices, uint32_t& noticeCount)
+{
+    if (CombineQuantMode != COMBINE_NO_QUANT ||
+        (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) == 0U ||
+        candidate.globalTokenIndex + count > tokenDispatchConfig_.maxOutputSize) {
+        return false;
+    }
+    const uint32_t expertGlobalRowBegin =
+        e == 0U
+            ? 0U
+            : static_cast<uint32_t>(
+                  tokenDispatchScratch_.cumsumInfoTensor.GetValue(e * commonConfig_.worldSize - 1U));
+    const uint32_t expertGlobalRowEnd = static_cast<uint32_t>(
+        tokenDispatchScratch_.cumsumInfoTensor.GetValue((e + 1U) * commonConfig_.worldSize - 1U));
+    const bool usePeerBalanced =
+        !TopkWeightsPrefetch || expertGlobalRowEnd <= tokenDispatchConfig_.maxOutputSize;
+    if (!usePeerBalanced) {
+        return false;
+    }
+    const uint32_t waveGlobalBegin = static_cast<uint32_t>(
+        pending.begin.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
+            ? pending.begin.globalTokenIndex
+            : tokenDispatchConfig_.maxOutputSize);
+    const uint32_t waveGlobalEnd = static_cast<uint32_t>(
+        pending.end.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
+            ? pending.end.globalTokenIndex
+            : tokenDispatchConfig_.maxOutputSize);
+    const uint32_t waveSliceBegin =
+        waveGlobalBegin > expertGlobalRowBegin ? waveGlobalBegin - expertGlobalRowBegin : 0U;
+    const uint32_t waveSliceEnd = waveGlobalEnd < expertGlobalRowEnd
+                                      ? waveGlobalEnd - expertGlobalRowBegin
+                                      : expertGlobalRowEnd - expertGlobalRowBegin;
+    DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor, e * commonConfig_.worldSize};
+#if MEGAMOE_PREFILL_PEER_FAST_PATH
+    const PeerRowLimits& limits =
+        GetCachedPeerRowLimits(combinePeerLimitsCache, counts, e, commonConfig_.worldSize);
+#else
+    const PeerRowLimits limits = GetPeerRowLimits(counts, commonConfig_.worldSize);
+#endif
+    const bool isRegularSlice =
+        CanUseRegularPeerSlice(limits, commonConfig_.worldSize, waveSliceBegin, waveSliceEnd);
+    const PeerTransferState* cutState = nullptr;
+    if (!isRegularSlice) {
+        cutState = combinePeerCutCache.PrepareN(
+            counts, limits, commonConfig_.worldSize, e, waveSliceBegin, waveSliceEnd,
+            candidate.tokenIndexInExpert);
+    }
+    const uint32_t combineQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+    const uint32_t combineRpn = params_.tilingData->dispatchRanksPerNode;
+    const uint32_t tileBegin = candidate.tokenIndexInExpert;
+    const uint32_t tileEnd = tileBegin + count;
+    auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
+    PeerTransferCursor<DispatchPeerCounts> peers(
+        counts, limits, waveSliceBegin, waveSliceEnd, tileBegin, tileEnd,
+        commonConfig_.worldSize, commonConfig_.rankId, combineRpn, cutState);
+    PeerTransfer transfer{};
+    uint32_t seq = 0U;
+    while (peers.Next(transfer)) {
+        const uint32_t peer = transfer.sourceRank;
+        const uint32_t dstRow = transfer.destinationRow;
+        const uint32_t rowCount = transfer.rowCount;
+        if (!rowCount) continue;
+        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
+            commonConfig_.rankId, peer, commonConfig_.worldSize, combineRpn, sparseLanes);
+        WorkRange sub{};
+        if (!useUdma) {
+            sub = GetBalancedTokenRange(rowCount, blockIdx_, blockNum_);
+        } else {
+            uint32_t lane = 0U;
+            if (!MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, peer, combineQp,
+                                                commonConfig_.worldSize, combineRpn, blockNum_,
+                                                sparseLanes, lane)) {
+                continue;
+            }
+            sub = GetBalancedTokenRange(rowCount, lane, sparseLanes);
+        }
+        if (!sub.count) continue;
+        const uint32_t tileRelStart = (dstRow - tileBegin) + sub.start;
+        for (uint32_t done = 0U; done < sub.count;) {
+            const auto n = Min(sub.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
+            const uint32_t first = tileRelStart + done;
+            PreloadWaveCombineMetaInfo(params_, waveCombineScratch_,
+                                       candidate.globalTokenIndex + first, n, 0U);
+            CombineWaveTokenRange<COMBINE_NO_QUANT>(
+                commonConfig_, buffers, waveCombineScratch_, params_, data, first, n, 0U, seq,
+                useAsyncUrma ? &dirtyUrmaPeers : nullptr, true, &sparseInFlightRows);
+            if (fold) {
+                for (uint32_t k = 0U; k < n; ++k) {
+                    const auto route =
+                        CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, k);
+                    if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                    const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                    notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                }
+            }
+            done += n;
+        }
+    }
+    DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+    if (cutState) {
+        const auto after = peers.IrregularState();
+        if (after.destination == tileEnd) {
+            combinePeerCutCache.resume = after;
+        }
+    }
+    return true;
+}
+#endif
+
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__attribute__((noinline)) __aicore__ inline void
+MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PrepublishOtherWeightGroupSlots(
+    uint32_t home, uint32_t physicalSlots, uint32_t weightWorkers, uint32_t sparseSpec,
+    uint32_t sparseWeightLanes, uint32_t weightGroups, uint32_t myWeightGroup)
+{
+    auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
+    const int32_t fullW1 = static_cast<int32_t>((params_.tilingData->hiddenDim / 2U) / 256U);
+    const int32_t fullW2 = static_cast<int32_t>(k_ / 256U);
+    bool publishedOther = false;
+    for (uint32_t slot = home; slot < physicalSlots; ++slot) {
+        const int32_t expert = ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
+        if (expert < 0) continue;
+        const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, owner, worldSize_, tokenDispatchConfig_.ranksPerNode,
+                                             sparseSpec)) {
+            continue;
+        }
+        const uint32_t slotGroup = MegaMoeUdmaPlan::SparsePeerWeightGroup(
+            rankId_, owner, tokenDispatchConfig_.ranksPerNode, sparseWeightLanes);
+        if (myWeightGroup >= weightGroups || slotGroup != myWeightGroup) {
+            MegaMoeBalance::ForwardReplicaWindow::PublishLines(
+                blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
+                    WriteGmByPassDCache(replica_.Line(0, slot, line), fullW1);
+                    WriteGmByPassDCache(replica_.Line(1, slot, line), fullW2);
+                });
+            publishedOther = true;
+        }
+    }
+    if (publishedOther) {
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+}
+#endif
+
 template <TemplateMegaMoeA8W8WaveTypeClass>
 DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchAndSendReadyRows()
@@ -963,36 +1125,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         return (myWeightGroup < weightGroups && slotGroup == myWeightGroup) ? expert : -1;
     };
     if (sparseOctetWindow) {
-        // Under sparse weight pulls, the 24 weight QPs form disjoint aligned
-        // groups (3x8 octets for 4+8, or 2x12 halves for 4+12). Pre-publish
-        // ready lines for slots owned by OTHER groups once up front so all groups
-        // pull distinct replica slots concurrently without per-wave overhead.
-        auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
-        const int32_t fullW1 = static_cast<int32_t>((params_.tilingData->hiddenDim / 2U) / 256U);
-        const int32_t fullW2 = static_cast<int32_t>(k_ / 256U);
-        bool publishedOther = false;
-        for (uint32_t slot = home; slot < physicalSlots; ++slot) {
-            const int32_t expert = ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
-            if (expert < 0) continue;
-            const uint32_t owner = static_cast<uint32_t>(expert) / home;
-            if (!MegaMoeUdmaPlan::UseUdmaForPeer(rankId_, owner, worldSize_, tokenDispatchConfig_.ranksPerNode,
-                                                 sparseSpec)) {
-                continue;
-            }
-            const uint32_t slotGroup = MegaMoeUdmaPlan::SparsePeerWeightGroup(
-                rankId_, owner, tokenDispatchConfig_.ranksPerNode, sparseWeightLanes);
-            if (myWeightGroup >= weightGroups || slotGroup != myWeightGroup) {
-                MegaMoeBalance::ForwardReplicaWindow::PublishLines(
-                    blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
-                        WriteGmByPassDCache(replica_.Line(0, slot, line), fullW1);
-                        WriteGmByPassDCache(replica_.Line(1, slot, line), fullW2);
-                    });
-                publishedOther = true;
-            }
-        }
-        if (publishedOther) {
-            DataSyncBarrier<MemDsbT::ALL>();
-        }
+        PrepublishOtherWeightGroupSlots(home, physicalSlots, weightWorkers, sparseSpec, sparseWeightLanes,
+                                        weightGroups, myWeightGroup);
     }
     MegaMoeBalance::ForwardReplicaWindow window{home};
     const uint32_t shortNode = MegaMoeBalance::ForwardReplicaShortNode(
@@ -1138,9 +1272,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!done && !miss && owned.count) {
                 if (!blocking && pairCombine && sentRows + owned.count > turnRows) return false;
                 sentRows += owned.count;
-                // A nonblocking training hit already saw every FIX for this logical
+                // A nonblocking hit already saw every FIX for this logical
                 // group. The counter is monotonic even when the data slot is reused.
-                if (!TopkWeightsPrefetch || blocking) {
+                if (blocking) {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
                     MegaMoeTrainTimerFlagScope ready(trainingTimer_, false, 0x84, e, blockIdx_,
                                                        candidate.tokenIndexInExpert / L1_TILE_M_256);
@@ -1156,116 +1290,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                                                       candidate.globalTokenIndex - pending.begin.globalTokenIndex
                                                 : candidate.globalTokenIndex;
 #ifdef DEEPEP_MEGAMOE_UDMA
-                bool sparsePreFiltered = false;
-                if (sparseCombine && CombineQuantMode == COMBINE_NO_QUANT &&
-                    (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) != 0U &&
-                    candidate.globalTokenIndex + count <= tokenDispatchConfig_.maxOutputSize) {
-                    const uint32_t expertGlobalRowBegin =
-                        e == 0U
-                            ? 0U
-                            : static_cast<uint32_t>(
-                                  tokenDispatchScratch_.cumsumInfoTensor.GetValue(e * commonConfig_.worldSize - 1U));
-                    const uint32_t expertGlobalRowEnd = static_cast<uint32_t>(
-                        tokenDispatchScratch_.cumsumInfoTensor.GetValue((e + 1U) * commonConfig_.worldSize - 1U));
-                    const bool usePeerBalanced =
-                        !TopkWeightsPrefetch || expertGlobalRowEnd <= tokenDispatchConfig_.maxOutputSize;
-                    if (usePeerBalanced) {
-                        const uint32_t waveGlobalBegin = static_cast<uint32_t>(
-                            pending.begin.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
-                                ? pending.begin.globalTokenIndex
-                                : tokenDispatchConfig_.maxOutputSize);
-                        const uint32_t waveGlobalEnd = static_cast<uint32_t>(
-                            pending.end.globalTokenIndex < tokenDispatchConfig_.maxOutputSize
-                                ? pending.end.globalTokenIndex
-                                : tokenDispatchConfig_.maxOutputSize);
-                        const uint32_t waveSliceBegin =
-                            waveGlobalBegin > expertGlobalRowBegin ? waveGlobalBegin - expertGlobalRowBegin : 0U;
-                        const uint32_t waveSliceEnd = waveGlobalEnd < expertGlobalRowEnd
-                                                          ? waveGlobalEnd - expertGlobalRowBegin
-                                                          : expertGlobalRowEnd - expertGlobalRowBegin;
-                        DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor,
-                                                  e * commonConfig_.worldSize};
-#if MEGAMOE_PREFILL_PEER_FAST_PATH
-                        const PeerRowLimits& limits = GetCachedPeerRowLimits(
-                            combinePeerLimitsCache, counts, e, commonConfig_.worldSize);
-#else
-                        const PeerRowLimits limits = GetPeerRowLimits(counts, commonConfig_.worldSize);
-#endif
-                        // Pre-filter sparse Combine directly from UB cumsumInfoTensor on BOTH
-                        // regular slices (O(1) arithmetic) and skewed slices (cached per-wave
-                        // ForwardPeerCutN, avoiding per-tile binary search and 32x redundant
-                        // 256-row metaInfo GM loads).
-                        const bool isRegularSlice =
-                            CanUseRegularPeerSlice(limits, commonConfig_.worldSize, waveSliceBegin, waveSliceEnd);
-                        const PeerTransferState* cutState = nullptr;
-                        if (!isRegularSlice) {
-                            cutState = combinePeerCutCache.PrepareN(
-                                counts, limits, commonConfig_.worldSize, e, waveSliceBegin, waveSliceEnd,
-                                candidate.tokenIndexInExpert);
-                        }
-                        {
-                            const uint32_t combineQp = ForwardUdmaQueueForOwner(params_, blockIdx_);
-                            const uint32_t combineRpn = params_.tilingData->dispatchRanksPerNode;
-                            const uint32_t tileBegin = candidate.tokenIndexInExpert;
-                            const uint32_t tileEnd = tileBegin + count;
-                            auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
-                            PeerTransferCursor<DispatchPeerCounts> peers(
-                                counts, limits, waveSliceBegin, waveSliceEnd, tileBegin, tileEnd,
-                                commonConfig_.worldSize, commonConfig_.rankId, combineRpn, cutState);
-                            PeerTransfer transfer{};
-                            uint32_t seq = 0U;
-                            while (peers.Next(transfer)) {
-                                const uint32_t peer = transfer.sourceRank;
-                                const uint32_t dstRow = transfer.destinationRow;
-                                const uint32_t rowCount = transfer.rowCount;
-                                if (!rowCount) continue;
-                                const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(
-                                    commonConfig_.rankId, peer, commonConfig_.worldSize, combineRpn, sparseLanes);
-                                WorkRange sub{};
-                                if (!useUdma) {
-                                    sub = GetBalancedTokenRange(rowCount, blockIdx_, blockNum_);
-                                } else {
-                                    uint32_t lane = 0U;
-                                    if (!MegaMoeUdmaPlan::TokenPeerLane(commonConfig_.rankId, peer, combineQp,
-                                                                        commonConfig_.worldSize, combineRpn, blockNum_,
-                                                                        sparseLanes, lane)) {
-                                        continue;
-                                    }
-                                    sub = GetBalancedTokenRange(rowCount, lane, sparseLanes);
-                                }
-                                if (!sub.count) continue;
-                                const uint32_t tileRelStart = (dstRow - tileBegin) + sub.start;
-                                for (uint32_t done = 0U; done < sub.count;) {
-                                    const auto n = Min(sub.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
-                                    const uint32_t first = tileRelStart + done;
-                                    PreloadWaveCombineMetaInfo(params_, waveCombineScratch_,
-                                                               candidate.globalTokenIndex + first, n, 0U);
-                                    CombineWaveTokenRange<COMBINE_NO_QUANT>(
-                                        commonConfig_, buffers, waveCombineScratch_, params_, data, first, n, 0U, seq,
-                                        useAsyncUrma ? &dirtyUrmaPeers : nullptr, true, &sparseInFlightRows);
-                                    if (fold) {
-                                        for (uint32_t k = 0U; k < n; ++k) {
-                                            const auto route =
-                                                CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, k);
-                                            if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
-                                            const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
-                                            notices[noticeCount++] = (route.dstRankId << 16U) | row;
-                                        }
-                                    }
-                                    done += n;
-                                }
-                            }
-                            DrainCombineRowBuffers(seq, buffers.rowBufferCount);
-                            if (cutState) {
-                                const auto after = peers.IrregularState();
-                                if (after.destination == tileEnd) {
-                                    combinePeerCutCache.resume = after;
-                                }
-                            }
-                            sparsePreFiltered = true;
-                        }
-                    }
-                }
+                const bool sparsePreFiltered =
+                    sparseCombine &&
+                    TryCombineSparsePreFilteredTile(pending, candidate, e, count, physical, sparseLanes, useAsyncUrma,
+                                                    fold, noticeCapacity, buffers, combinePeerLimitsCache,
+                                                    combinePeerCutCache, dirtyUrmaPeers, sparseInFlightRows, notices,
+                                                    noticeCount);
                 if (!sparsePreFiltered)
 #endif
                 {
@@ -1462,7 +1492,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Full waves repeatedly map each peer node to one slot in every QP quartet.
         // Permute logical bands only. All turns of this wave use the same owner mapping.
-        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        if (params_.workspaceInfo.combineRowsReady && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
@@ -1499,7 +1529,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // The first wave has no Y in flight. Never exchange ownership
         // based on local progress, and never revisit a partial turn.
-        if (producedWaves == 0U && params_.workspaceInfo.savedRoutesPtr &&
+        if (producedWaves == 0U && params_.workspaceInfo.combineRowsReady &&
             params_.workspaceInfo.dispatchRowPitch && !slots &&
             (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
             initialPeers = true;
@@ -2250,8 +2280,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     const uint32_t slots = params_.tilingData->scratchWaveSlots;
-    const bool lagGmm2 =
-        params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
+    const bool lagGmm2 = params_.workspaceInfo.combineRowsReady != nullptr &&
+                         params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
     using WeightKey = GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                              QuantScaleOutType, false>;
     using RowKey = GmmKernel::MxMatmulKey<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
@@ -2781,7 +2811,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
 
 // Borrow only the inactive route scratch before input publication. The reset
 // tensor has already been zeroed and is live until ResetSyncStatus.
-template <typename QuantOutType>
+template <typename QuantOutType, bool TopkWeightsPrefetch>
 __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                               const Params& params, const QuantProcessConfig& config,
                                               SharedMXPair sharedX, uint32_t resetOffset)
@@ -2791,12 +2821,13 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     constexpr uint32_t batch = 4U;
     const uint32_t h = common.tokenHiddenDim;
     const uint32_t scales = h / 32U;
-    const uint32_t probBytes = common.topK * 4U;
+    const uint32_t probBytes = TopkWeightsPrefetch ? common.topK * 4U : 0U;
     const uint32_t scalePitch = config.quantScaleAlignBytes;
     const uint32_t wire = config.quantTokenScaleAlignBytes;
-    // Only full vector rows with complete 32-byte probability blocks. All
+    // Only full vector rows with complete 32-byte probability blocks (when prefetched). All
     // other layouts retain QuantizeLocalTokens, including its masked tails.
-    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+    if (!h || h % 256U || scales > 256U ||
+        (TopkWeightsPrefetch && (!probBytes || probBytes > 128U || probBytes % 32U)) ||
         config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
         scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
     constexpr uint32_t tempBytes = 2048U;
@@ -2814,7 +2845,9 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     GlobalTensor<float> probs;
     GlobalTensor<uint8_t> packets, data, scale;
     x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr));
-    probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    if constexpr (TopkWeightsPrefetch) {
+        probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    }
     packets.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
     data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
     scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
@@ -2831,12 +2864,14 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         WaitFlag<HardEvent::V_MTE2>(ev);
         DataCopy(input, x[row * h], n * h);
         // MTE2 owns the suffix only after all three preceding stores retired.
-        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
-        auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
         WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
-        DataCopyPad(suffix, probs[row * common.topK],
-                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
-                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        if constexpr (TopkWeightsPrefetch) {
+            LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+            auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
+            DataCopyPad(suffix, probs[row * common.topK],
+                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                        DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
     issue(0U, 0U);
@@ -2890,10 +2925,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
     bool batched = false;
-    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+    if constexpr (g_coreType == AIV && QuantMode != E2M1_QUANT &&
                   Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
-        batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
-                                                       sharedX, resetOffset);
+        batched = TryQuantizePacketBatch<QuantOutType, TopkWeightsPrefetch>(aivJob_, commonConfig_, params_,
+                                                                            quantProcessConfig_, sharedX, resetOffset);
     }
     if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
@@ -2915,9 +2950,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
         }
     }
-    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
-        if (GetSubBlockIdx() == 1U) {
-            replica_.ResetReady(GetBlockIdx() / 2);
+    if constexpr (g_coreType == AIV) {
+        if constexpr (TopkWeightsPrefetch) {
+            if (GetSubBlockIdx() == 1U) {
+                replica_.ResetReady(GetBlockIdx() / 2);
+            }
         }
         if (params_.workspaceInfo.combineRowsReady) {
             auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
@@ -2926,9 +2963,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 WriteGmByPassDCache(ready + group * INT_CACHELINE, int32_t{0});
         }
         DataSyncBarrier<MemDsbT::ALL>();
-        if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
-            replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
-                                params_.tilingData->hiddenDim / 2);
+        if constexpr (TopkWeightsPrefetch) {
+            if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
+                replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
+                                    params_.tilingData->hiddenDim / 2);
+        }
     }
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if constexpr (g_coreType == AIV) {

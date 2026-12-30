@@ -56,18 +56,13 @@ class CatlassMxMatmul {
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, SBLayoutTag, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
-    static constexpr bool kTraining = true;
+    static constexpr bool kTuned = true;
     using Policy = MegaMoeTrainW8A8::TunedMxPolicy;
-#else
-    static constexpr bool kTraining = false;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-#endif
     using L1 = MegaMoeTrainW8A8::TunedMxPolicy::L1Tile;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy,
         Catlass::Gemm::Tile::TileMmadTla<Arch, A, typename TileCopy::LayoutTagL1A>,
-        kTraining, MegaMoeTrainW8A8::TunedMxPolicy::kScaleStages, kTraining, false>;
+        kTuned, MegaMoeTrainW8A8::TunedMxPolicy::kScaleStages, kTuned, false>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
     uint32_t k_ = 0;
@@ -115,7 +110,6 @@ public:
     template <class TB, class TSB>
     __aicore__ inline void PrefetchWeight(TB& b, TSB& sb, const BlockShape& shape)
     {
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (k_ >= 64U && (k_ % 64U == 0U)) {
             const uint32_t cols = AscendC::Std::get<1>(shape);
             const uint32_t k = AscendC::Std::get<2>(shape);
@@ -127,13 +121,11 @@ public:
             auto st = tla::GetTile(sv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
             block_.PrefetchWeight(bt, st, cols, k);
         }
-#endif
     }
 
     template <class TA, class TSA, class TB, class TSB>
     __aicore__ inline void PrefetchTile(TA& a, TSA& sa, TB& b, TSB& sb, const BlockShape& shape)
     {
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (k_ >= 64U && (k_ % 64U == 0U)) {
             const uint32_t rows = AscendC::Std::get<0>(shape);
             const uint32_t cols = AscendC::Std::get<1>(shape);
@@ -150,7 +142,6 @@ public:
             auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
             block_.PrefetchTile(at, sat, bt, sbt, rows, cols, k);
         }
-#endif
     }
 
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>

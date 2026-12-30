@@ -8,11 +8,6 @@ find_program(BISHENG bisheng PATHS "${ASCEND_HOME_PATH}/tools/bisheng_compiler/b
 # Reuse the framework and ABI discovered by the top-level build.
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
 
-set(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE "1" CACHE STRING "BF16 training forward: 0=interleaved, 1=staged")
-if(NOT DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE MATCHES "^[01]$")
-    message(FATAL_ERROR "DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
-endif()
-
 set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "MegaMoE entry points to build (full, w8a8_train, bf16_train)")
 set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full w8a8_train bf16_train)
 if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|w8a8_train|bf16_train)$")
@@ -68,9 +63,6 @@ set(bf16_include_dirs "${CMAKE_CURRENT_SOURCE_DIR}"
     "${ASCEND_HOME_PATH}/compiler/tikcpp" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw"
     "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl"
     "${PROJECT_SOURCE_DIR}")
-# The Host writes forwardSchedule into tiling. Keep the device-side definition
-# at its original default so changing this Host option preserves device caches.
-set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE})
 
 # One compile configuration for every entry: all kernels align to the same
 # regime (auto-sync off, static compile, tensor API).
@@ -82,7 +74,6 @@ set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
 foreach(definition IN LISTS megamoe_definitions)
     list(APPEND megamoe_device_flags "-D${definition}")
 endforeach()
-list(APPEND megamoe_device_flags -DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0)
 foreach(path IN LISTS quantized_include_dirs bf16_include_dirs)
     list(APPEND megamoe_device_flags "-I${path}")
 endforeach()
@@ -165,7 +156,7 @@ target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_
     ${TORCH_INCLUDE_DIRS} "${TORCH_NPU_PATH}/include" "${TORCH_NPU_PATH}/..")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
+target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions}
     DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}"
     DEEPEP_MEGAMOE_BUILD_INFERENCE=${build_inference}
     DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=${build_w8a8_train}

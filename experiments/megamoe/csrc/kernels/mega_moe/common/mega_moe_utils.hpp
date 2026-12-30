@@ -43,7 +43,7 @@ constexpr uint16_t AIV_SYNC_AIC_FLAG = 6;
 __aicore__ inline uint32_t ForwardUdmaQueueForOwner(const Params& params, uint32_t owner)
 {
     const auto* tiling = params.tilingData;
-    if (params.workspaceInfo.savedRoutesPtr == nullptr) return owner;
+    if (params.workspaceInfo.combineRowsReady == nullptr) return owner;
     return W8A8UdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
                                  tiling->dispatchRanksPerNode, GetBlockNum());
 }
