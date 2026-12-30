@@ -144,8 +144,36 @@ static void CheckShapes()
     }
 }
 
+static void CheckReplayScratch()
+{
+    for (uint32_t rows : {1U, 257U, 8192U, 151552U}) {
+        for (uint32_t ffn : {256U, 1536U, 2048U, 3072U, 7168U}) {
+            for (uint32_t mode : {kSaveNone, kSaveBf16, kSaveMxFp8}) {
+                for (uint32_t hidden : {256U, 1536U, 4096U}) {
+                    const BackwardWorkspaceLayout original(16, rows, hidden, 2 * ffn, 16, mode, 64);
+                    const BackwardWorkspaceLayout replay(16, rows, hidden, 2 * ffn, 16, mode, 64, 0, true);
+                    assert(original.replayHpBytes == 0 && original.replayTailBytes == 0);
+                    if (mode == kSaveNone) {
+                        const uint64_t plane = AlignUp(uint64_t(rows) * 2 * ffn, 512);
+                        assert(replay.replayHpBytes == plane && replay.hpOffset == 0);
+                        assert(replay.dzOffset == 0 && replay.dpOffset >= plane * 2);
+                        assert(replay.recomputeUpOffset + plane == replay.replayTailBytes);
+                    } else {
+                        assert(replay.replayHpBytes == 0 && replay.replayTailBytes == 0);
+                        assert(replay.hpOffset == original.hpOffset);
+                    }
+                    const uint64_t outside = replay.replayTailBytes + replay.replayHpBytes;
+                    assert(original.controlOffset == replay.controlOffset + outside);
+                    assert(original.totalBytes == replay.totalBytes + outside);
+                }
+            }
+        }
+    }
+}
+
 int main()
 {
+    CheckReplayScratch();
     CheckShapes();
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U})
         for (uint32_t width : {0U, 4U, 8U, world})

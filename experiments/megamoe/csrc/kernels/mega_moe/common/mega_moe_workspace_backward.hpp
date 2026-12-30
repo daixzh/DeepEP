@@ -20,7 +20,7 @@ struct BackwardWorkspaceLayout {
     uint64_t dhpReadyOffset, dzReadyOffset, dxReadyOffset, doReleasedOffset;
     // Replay owns a temporary dispatch allocation. In split mode dO and
     // the two recomputed halves use its aligned tail, not a live saved tensor.
-    uint64_t controlOffset, totalBytes, replayTailBytes;
+    uint64_t controlOffset, totalBytes, replayTailBytes, replayHpBytes;
     uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset, sharedSyncOffset, dynamicScheduleOffset;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
@@ -43,6 +43,7 @@ struct BackwardWorkspaceLayout {
           controlOffset(0),
           totalBytes(0),
           replayTailBytes(0),
+          replayHpBytes(0),
           stagedReadyOffset(0),
           wideDpOffset(0),
           restoreReadyOffset(0),
@@ -62,8 +63,15 @@ struct BackwardWorkspaceLayout {
         }
         dzOffset = offset;
         offset += AlignUp(2 * r * n, 512);
-        hpOffset = offset;
-        offset += AlignUp(r * n, 512);
+        // dHp is overwritten by Hp and outlives SwiGLU until dW2. Keep
+        // both in one plane, separate from dZ so the allocator can reuse
+        // a smaller cached block between replay and forward dispatch.
+        if (splitReplay && recompute) {
+            replayHpBytes = AlignUp(r * n, 512);
+        } else {
+            hpOffset = offset;
+            offset += AlignUp(r * n, 512);
+        }
         dpOffset = offset;
         offset += AlignUp(4 * r * BackwardTopkPartialCount(savedMode, n / 2), 512);
         if (UseStreamedTopkGrad(savedMode, n / 2)) {

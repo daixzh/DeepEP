@@ -244,7 +244,7 @@ struct BackwardWorkspaceInfo {
         }
         ptrDO = inputs + layout.doOffset;
         ptrGradZ = base + layout.dzOffset;
-        ptrHp = base + layout.hpOffset;
+        ptrHp = layout.replayHpBytes ? reinterpret_cast<GM_ADDR>(tilingData->replayHp) : base + layout.hpOffset;
         ptrDpProducts = base + layout.dpOffset;
         ptrWideDp = layout.wideDpOffset ? base + layout.wideDpOffset : nullptr;
         ptrBwFlagDispatchToGmm2Grad = base + layout.dispatchReadyOffset;

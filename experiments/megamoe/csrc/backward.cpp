@@ -130,6 +130,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
                     backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
                 "invalid MegaMoe BF16 backward workspace initialization range");
+    torch::Tensor replayHp;
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
     if (sourceReplay) {
         TORCH_CHECK(sourceX.scalar_type() == torch::kBFloat16 && sourceX.device() == gradY.device() &&
@@ -142,6 +143,12 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     "BF16 backward replay workspace overflow");
         const auto replayBytes = dispatchOutputLayout.totalBytes + backwardLayout.replayTailBytes;
         dispatchOutput = torch::empty({static_cast<int64_t>(replayBytes)}, gradY.options().dtype(torch::kUInt8));
+        if (backwardLayout.replayHpBytes) {
+            TORCH_CHECK(backwardLayout.replayHpBytes <= limit, "BF16 replay Hp workspace overflow");
+            replayHp = torch::empty({static_cast<int64_t>(backwardLayout.replayHpBytes)},
+                                    gradY.options().dtype(torch::kUInt8));
+            tiling.replayHp = reinterpret_cast<uint64_t>(replayHp.data_ptr());
+        }
         c10_npu::NPUCachingAllocator::recordStream(sourceX.storage().data_ptr(), c10_npu::getCurrentNPUStream());
     } else {
         TORCH_CHECK(dispatchOutput.scalar_type() == torch::kUInt8 &&

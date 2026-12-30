@@ -88,5 +88,7 @@ struct MegaMoeBf16TilingData {
     MegaMoeImpl::SharedBF16Args shared{};
     // Nonzero only when a remote node needs an X proxy.
     uint64_t xRelayBase{0};
+    // Call-local dHp/Hp plane for source replay. Not part of the saved activation.
+    uint64_t replayHp{0};
 };
 #endif
