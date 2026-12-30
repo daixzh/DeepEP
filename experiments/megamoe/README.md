@@ -18,7 +18,7 @@ BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + �
 - **负载均衡与非负载均衡统一**：BF16 与 W8A8 训练均通过 `SymmBuffer(..., need_grad=True, flexbal=False|True)` 切换 Native 与 FlexBal 路径，并共用 `bf16_mega_moe` / `fp8_fp4_mega_moe` / `mega_moe`。
 - **临时兼容层说明**：既有的 `BalancedBF16Buffer`、`balanced_bf16_mega_moe`、`fast_bf16_mega_moe` 仍作为临时兼容入口保留（转发至同一底层实现），**计划在后续正式版本合入前移除**，新接入请直接使用统一的 `SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)` 与 `bf16_mega_moe`。负载均衡算法与验收细节见 [负载均衡说明](docs/balancing.md)。
 
-使用在线比例规划并以模式 0 构建时，支持独立设置 `source_replay`、`expert_backward_pipeline` 和 `x_relay`。参见 [BF16 训练配置与验证](docs/bf16-balanced-training.md)。
+BF16 在线比例规划使用交错流水，支持分别设置 `source_replay`、`expert_backward_pipeline` 和 `x_relay`。参见 [BF16 训练配置与验证](docs/bf16-balanced-training.md)。
 
 ## 训练构建模式与快速迭代
 

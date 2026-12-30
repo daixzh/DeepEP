@@ -1,5 +1,7 @@
 # MegaMoE 固定 Owner 负载均衡
 
+当前 BF16 训练与推理统一使用交错流水。在线比例规划直接读取 Home 权重。训练选项、容量约束和设备验收方法见 [BF16 训练配置与验证](bf16-balanced-training.md)。下文的旧协议版本和历史性能数据仅对应各自记录的构建。
+
 ## BF16 UDMA 合入与八卡验收（2026-12-10）
 
 带 UDMA 的 BF16 训练 wheel 默认使用 `udma_stages=31`。五个位依次选择前向 Dispatch（1）、前向 Combine（2）、反向 X/p Redispatch（4）、反向 dY Dispatch（8）和反向 dX Combine（16）。显式设置 `udma_stages=0` 可走 MTE 对照。
@@ -53,7 +55,7 @@
 | 自动微分 | 返回原输入形状 dX/dP，原 Home 参数形状 dW；支持多前向后逆序反向和梯度累加 |
 | 空执行 | 空 Home、无副本、未启用槽位均可；Owner 没有本地 token 仍接收远端 dW |
 
-`need_grad=True` 是首版的必要配置。`torch.no_grad()` 可以只跑前向，但仍使用训练的前乘路由权重语义，不切换到原推理的后乘语义。前向调度 1 可通过 `fuse_shared_and_redispatch=True` 接入一个 BF16 共享专家和反向 X/p 重派发。权重须使用 canonical 布局。
+`need_grad=True` 是首版的必要配置。`torch.no_grad()` 可以只跑前向，但仍使用训练的前乘路由权重语义，不切换到原推理的后乘语义。交错流水可通过 `fuse_shared_and_redispatch=True` 接入一个 BF16 共享专家和反向 X/p 重派发。权重须使用 canonical 布局。
 H/F 仍须满足原 BF16 对齐与 UB 约束；新增 8 KiB copy scratch 会使少数原本刚好占满 AIV1 UB 的 H 不再合法，构造阶段会检查。
 
 ## 2. 逻辑路由如何映射
@@ -90,20 +92,17 @@ planner 优先把热 Owner 的热点专家按 `tile_rows` 搬给轻载 rank，�
 
 设置 `save_dispatched_x=False` 时，每次训练前向先设置 `buffer.dispatch_rebuilder` 为接收本次物理 ID 张量的函数。回调返回与原生 BF16 相同布局的 UInt8 缓冲，依次为按物理专家、源 rank、源内 token/slot 排列的 X 和 p，每段按 512 字节对齐。框架可以闭包捕获本 microbatch 的输入；算子为每次前向独立保留回调和物理 ID。调用完成后 `buffer.last_counts` 可查看本 rank 的设备实收行数，顺序为物理专家槽。上卡验证直接比较此值和 `last_plan.execution_counts[rank]`。
 
-## 3. 模式 1 和实际权重流水
+## 3. 交错流水与副本权重
 
-本版建议先使用 **模式 1**：它先发 GMM1，再发 GMM2，与本版“全部副本 W1，再全部副本 W2”的复制顺序一致。
-模式 0 的代码路径也保留同一个 copy service，但首个 GMM2 可能等待其他专家 W1 搬完才能轮到自己的 W2。
-因此不能根据“模式 0 可执行”推导其效率与模式 1 相同；须用独立构建作对照。
-仓库原默认仍是模式 0，下面的构建命令显式选择模式 1。
+BF16 在 GMM1 和 GMM2 之间交错调度。在线规划直接读取 Home 权重，仅为副本分配执行权重。启用源输入回放或共享专家紧凑预载时，先完成准入，再按本次物理布局恢复副本。
 
 每次有副本的前向按以下依赖执行：
 
-1. 原始 Home 参数复制到本次调用私有的 execution weights 的前 L 槽。
+1. 直读路径使用本地 Home 参数。需要完整执行权重的路径将 Home 参数复制到前 L 槽。
 2. 独立 native publication kernel 把 Home W1/W2 发布到 SHMEM 后缀镜像，并完成跨 rank 发布屏障。
 3. 融合 MegaMoE 开始。AIV1 原有循环同时推进 Dispatch、Combine、GMM2 completion credit 和副本复制。
 4. 每个 AIV1 负责不重叠的 strided 8 KiB 权重块。每次 copy 都等待其 MTE3 目标写入完成后返回，随后再 poll GMM2 completion，避免占住单个 completion credit。
-5. AIV0 在调度 1 的 SwiGLU 完成后搬 W2。在交错调度 0 中提前搬 W2，保证 GMM2 进度独立于下一次 Gate/Up 交接。两个投影均在各自条带的最后一次写入完成后更新本 worker 的 64 字节 ready line。
+5. AIV0 提前搬 W2，保证 GMM2 进度独立于下一次 Gate/Up 交接。两个投影均在各自条带的最后一次写入完成后更新本 worker 的 64 字节 ready line。
 6. CopyService 不等待 token ring 的 slot credit。即使第一波就是副本，或者 Dispatch 的环槽等待 AIC 消费，权重服务仍能推进；循环退出条件也包含 pending copies。
 
 因此权重搬完后，等待就绪位的 AIC 会在**同一次融合 kernel 内**继续计算。
@@ -170,7 +169,7 @@ native 内部分配 OOM、进程退出等仍按分布式作业失败处理。
 
 | 位置 | 当前分支 | 对重叠的影响 |
 | --- | --- | --- |
-| 前向副本权重 | 核前复制并发布 Home 权重，核内 AIV1 搬 W1，AIV0 搬 W2，各按 256 个输出通道放行 | 调度 1 下 AIV0 完成本组 SwiGLU 并释放输入后搬 W2，AIC 可以消费已经发布的条带 |
+| 前向副本权重 | 核前复制并发布 Home 权重，核内 AIV1 搬 W1，AIV0 搬 W2，各按 256 个输出通道放行 | AIV0 提前搬 W2，AIC 可以消费已经发布的条带 |
 | 反向副本权重 | autograd 持有每次前向的 execution weights，直接供 dHp/dX 使用 | FlexBal 的反向按块拉取 W2/W1 是节省镜像驻留的另一种路径，本配置无需二次搬权重 |
 | 反向 X/p | OpenPangu 的 `save_dispatched_x=False` 在进入融合反向前调用框架 redispatch | 这项开销仍在完整反向内，FlexBal V4 的该保存策略也有核外重派发 |
 | 权重梯度 | 有副本时按 tile 归主。保存 Gate/Up 的 tile 模式对被复制的 Home 和对应副本依次计算 dW2、dW1、dX，其余专家在 P3 计算 dW1 | 保留原来的 dO 读者释放屏障。无副本、staged 归主及不保存激活的路径沿用原排程 |
@@ -227,7 +226,7 @@ bash experiments/megamoe/scripts/build.sh
 export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29862
 torchrun --standalone --nproc-per-node=2 \
   experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
-  --expect-schedule 1 --save bf16 --loops 10
+  --expect-schedule 0 --save bf16 --loops 10
 ```
 
 同一入口比较原 `SymmBuffer/bf16_mega_moe` 与新接口，先销毁原 runtime 再创建新 runtime。
@@ -245,7 +244,7 @@ torchrun --standalone --nproc-per-node=2 \
 | 容量边界 | 默认 B=257；补 B=1、256、8193（显存允许） |
 | 物理槽位 | 默认 L=2/S=2；`--home 32 --replica-slots 32`；S=0 |
 | clipping | `--clamp 0` 和 `--clamp 0.5` |
-| 调度 | 分别以环境变量 1、0 重建，运行时对应 `--expect-schedule` |
+| 调度 | 交错流水，使用 `--expect-schedule 0` 核对扩展 |
 
 CPU 验证可在无 NPU 环境执行：
 
@@ -269,19 +268,19 @@ CPU suite 分别验证：独立 float64 数学对照、真实稳定重映射、�
 
 <a id="large-ep-bf16"></a>
 
-### BF16 多机 EP32/64/128 验收
+### BF16 多机 EP16/32/64/128 验收
 
 EP128 需要整体重编 wheel。所有模式都要求 EP × (L + S) ≤ 2048，在线比例规划 S=L，因此 EP128 每卡最多 8 个常驻专家。以 896 个专家为例，L=S=7，物理槽位共 1792 个。EP128 的跨机数值、通信和性能仍需在 16 节点实测。下方固定 64 个专家的 P1 用例仅适用于 EP32/64。
 
-EP 是进程组的总 rank 数。每节点使用 8 卡时，EP32 使用 4 个节点，EP64 使用 8 个节点，EP128 使用 16 个节点。`ranks_per_node=8` 描述连续的节点内 rank 编号。所有节点须在同一 SHMEM 可直接访问的通信域内，能解析组内每个 peer 的对称窗口。每个节点使用同一 Ascend950 wheel、CANN、SHMEM 和前向调度 1。
+EP 是进程组的总 rank 数。每节点使用 8 卡时，EP16 使用 2 个节点，EP32 使用 4 个节点，EP64 使用 8 个节点，EP128 使用 16 个节点。`ranks_per_node=8` 描述连续的节点内 rank 编号。所有节点须在同一 SHMEM 可直接访问的通信域内，能解析组内每个 peer 的对称窗口。每个节点使用同一 Ascend950 wheel、CANN、SHMEM 和交错流水。
 
 | 路径 | EP | 容量和槽位条件 |
 | --- | --- | --- |
 | Host `tile` | 2、4、8、16、32、64、128 | Home 数 L 为 1 到 32，副本槽 S 为 0 到 32 |
-| 在线 `moonep_rank_proportional` | 8、32、64、128 | S=L，每个 rank 的输入路由数一致，单卡接收容量须覆盖规划结果 |
+| 在线 `moonep_rank_proportional` | 8、16、32、64、128 | S=L，每个 rank 的输入路由数一致，单卡接收容量须覆盖规划结果 |
 | 历史 `moonep_plus`、`moonep_rank` | 8 | S=L |
 
-EP16 可继续用两台八卡节点运行 `test_balanced_mega_moe.py --ranks-per-node 8` 验收 Host `tile`。
+EP16 可在两台八卡节点运行 `test_balanced_mega_moe.py --ranks-per-node 8` 验收 Host `tile`。增加 `--proportional` 并保持每卡 Home 和副本槽数相等即可验收在线比例规划。
 
 三条路径均要求全组物理槽数 `EP × (L+S) ≤ 2048`。H/F 的对齐和 UB 约束在创建 buffer 时检查。接收容量按物理路由行计，三次前向后逆序反向会同时保留三个微批的状态。
 
@@ -305,7 +304,7 @@ EP64 将 `NNODES` 设为 8 后重新设置 `ROUTES` 和 `OUT`。脚本先比较�
 
 计时使用三种带共享专家融合和反向 X/p 重派发的公开调用。`fixed-fused` 使用 Host tile 接口和零副本槽，其耗时含 Host 校验和映射。`tile-fused` 启用 Host 放置及副本。`C-fused` 启用设备在线比例放置及副本。各执行正序和逆序两批，每批每种策略 6 个样本。汇总先取每个前、反向阶段最慢 rank 的墙钟时间，再按微批配对相加，输出 P50/P95 和各 rank 的 PyTorch 峰值分配字节。原始数值和每卡计时在 `OUT/{gate,first,reverse}`，汇总在 `OUT/summary.json`。
 
-### OpenPangu 2.0-Pro 的 EP8 BF16 对照
+### OpenPangu 2.0-Pro 的 EP8 BF16 对照（历史构建）
 
 使用前向调度 1 的同一个 wheel。每卡 4,096 token，H=5,120、F=1,792、48 个路由专家、TopK=8、无共享专家。两组都保存 BF16 Gate/Up，反向按对应物理路由重派发 X/p，接收容量为 71,168 行。固定归属下的最忙卡为 71,107 行，卡间 max/mean 为 2.170013。单专家 MaxVio 定义为最大行数除以平均行数再减一，在此 shape 取到上限 5。
 
