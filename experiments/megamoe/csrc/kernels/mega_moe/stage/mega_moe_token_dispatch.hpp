@@ -201,17 +201,19 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (params.workspaceInfo.dispatchStaging && UseDispatchUdma(context, params, remoteRankIdx)) {
         // After quiet the payload already belongs to GMM1. Fetch only the
-        // aligned FP32 TopK suffix, keeping its existing offset in the UB slot.
+        // aligned FP32 TopK suffix (when present), keeping its existing offset in the UB slot.
         const auto& ws = params.workspaceInfo;
         const uint32_t offset = ws.dispatchRowPitch ? context.quantTokenAlignBytes + context.quantScaleAlignBytes : 0U;
-        const uint64_t slot = uint64_t(GetBlockIdx() / GetTaskRation()) * context.receiveRows + stagingRow;
-        auto* packet = ws.dispatchRowPitch
-                           ? ws.dispatchRevDataPtr + uint64_t(dstRow + ws.waveRowDelta) * ws.dispatchRowPitch
-                           : ws.dispatchStaging + slot * context.wireBytes;
-        GlobalTensor<ActivationType> local;
-        local.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(packet + offset));
-        local.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopy(copyTmpTensor[offset], local, context.wireBytes - offset);
+        if (context.wireBytes > offset) {
+            const uint64_t slot = uint64_t(GetBlockIdx() / GetTaskRation()) * context.receiveRows + stagingRow;
+            auto* packet = ws.dispatchRowPitch
+                               ? ws.dispatchRevDataPtr + uint64_t(dstRow + ws.waveRowDelta) * ws.dispatchRowPitch
+                               : ws.dispatchStaging + slot * context.wireBytes;
+            GlobalTensor<ActivationType> local;
+            local.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(packet + offset));
+            local.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            DataCopy(copyTmpTensor[offset], local, context.wireBytes - offset);
+        }
     } else
 #endif
     {
@@ -666,8 +668,8 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
         if (params.workspaceInfo.dispatchRowPitch &&
             UseForwardPeerCut(params.tilingData->udmaStages, common.worldSize, context.ranksPerNode,
                               limits, sliceBegin, sliceEnd)) {
-            state = scratch.peerCuts.Prepare(counts, limits, expertIdx, sliceBegin, sliceEnd,
-                                             coreRange.localExpertRowBegin);
+            state = scratch.peerCuts.PrepareN(counts, limits, common.worldSize, expertIdx, sliceBegin, sliceEnd,
+                                              coreRange.localExpertRowBegin);
         }
     }
 #endif

@@ -186,43 +186,45 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     // All shared scratch and outputs are BF16 even for prequantized routed input.
     SharedW8A8Launch local(shared, y, limit, StreamAllocations{}, false, false, platform_.block_dim);
     auto launch_tiling = tiling_;
-    launch_tiling.udmaStages = udma_stages;
+    launch_tiling.udmaStages = udma_stages ? W8A8TrainingTransport(udma_stages) : 0U;
     launch_tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(launch_tiling.udmaStages);
     launch_tiling.w8a8RowMajorWeight = row_major_weight;
     launch_tiling.w8a8RowMajorWeightScale = row_major_scale1;
     if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
     if (local.args.f) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
-    auto staging = torch::empty({W8ForwardStagingBytes(launch_tiling)}, x.options().dtype(torch::kUInt8));
-    const int64_t readyBytes = (CeilDiv<int64_t>(launch_tiling.maxOutputSize, 256) +
-                                launch_tiling.moeExpertPerRank) * 64;
-    staging.narrow(0, 0, readyBytes).zero_();
+    if (launch_tiling.topkWeightsPrefetch) {
+        ConfigureW8A8Dispatch(launch_tiling);
+    }
+    const auto staging_bytes = W8ForwardStagingBytes(launch_tiling);
+    if (!forward_staging_.defined() || forward_staging_.numel() < staging_bytes) {
+        forward_staging_ = torch::empty({staging_bytes}, x.options().dtype(torch::kUInt8));
+    }
+    c10_npu::NPUCachingAllocator::recordStream(forward_staging_.storage().data_ptr(), stream);
     torch::Tensor s1_exec = weight_scales1;
     torch::Tensor s2_exec = weight_scales2;
+    if (row_major_weight && !row_major_scale1) {
+        s1_exec = weight_scales1.transpose(1, 2).contiguous();
+        s2_exec = weight_scales2.transpose(1, 2).contiguous();
+        launch_tiling.w8a8RowMajorWeightScale = 1;
+    }
     if (launch_tiling.topkWeightsPrefetch) {
         // Pre-GMM2 inference shares the exact W8A8 training forward binary for
         // bit-exact train-infer unity. Canonical/row-major scales match training.
-        if (row_major_weight && !row_major_scale1) {
-            s1_exec = weight_scales1.transpose(1, 2).contiguous();
-            s2_exec = weight_scales2.transpose(1, 2).contiguous();
-            launch_tiling.w8a8RowMajorWeightScale = 1;
-        }
-        ConfigureW8A8Dispatch(launch_tiling);
         mega_moe_w8a8_training_forward_do(
             platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
             x_scales ? ptr(*x_scales) : nullptr, ptr(topk_ids), ptr(topk_weights), ptr(weight1), ptr(weight2),
             ptr(s1_exec), ptr(s2_exec), ptr(y), ptr(expert_tokens), ptr(workspace_), nullptr, nullptr, nullptr,
-            nullptr, ptr(staging), reinterpret_cast<const uint8_t*>(&launch_tiling), ffts_, nullptr, &local.args,
-            MegaMoeBalance::ReplicaDescriptor{});
+            nullptr, ptr(forward_staging_), reinterpret_cast<const uint8_t*>(&launch_tiling), ffts_, nullptr,
+            &local.args, MegaMoeBalance::ReplicaDescriptor{});
     } else {
-        TORCH_CHECK(!row_major_scale1, "Post-GMM2 W8A8 inference requires [E,N,K/64,2] scales");
         mega_moe_w8a8_inference_do(platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x),
                                    x_scales ? ptr(*x_scales) : nullptr, ptr(topk_ids), ptr(topk_weights), ptr(weight1),
                                    ptr(weight2), ptr(s1_exec), ptr(s2_exec), ptr(y), ptr(expert_tokens),
-                                   ptr(workspace_), ptr(staging), reinterpret_cast<const uint8_t*>(&launch_tiling),
-                                   ffts_, &local.args);
+                                   ptr(workspace_), ptr(forward_staging_),
+                                   reinterpret_cast<const uint8_t*>(&launch_tiling), ffts_, &local.args);
     }
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &s1_exec, &s2_exec,
-                               &workspace_, &context_, &y, &expert_tokens, &staging}) {
+                               &workspace_, &context_, &y, &expert_tokens}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
     for (const auto& tensor : shared) {

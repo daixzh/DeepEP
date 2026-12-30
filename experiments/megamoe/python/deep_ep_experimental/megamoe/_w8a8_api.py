@@ -121,10 +121,7 @@ class W8A8Buffer(SymmBuffer):
                 or bool(symmetric_weight_layers) != zero_copy):
             raise ValueError("W8A8 FlexBal requires at least one symmetric weight layer, other modes require zero")
         if ranks_per_node is None:
-            ranks_per_node = 8 if bf16_training or w8a8_training else 0
-            if w8a8_training and flexbal:
-                # Incomplete or non-node-major groups can use generic peer order.
-                ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
+            ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
         stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         udma_stages = token_qps = udma_qps = udma_sparse_lanes = 0
         if gmm1_save_type is None:
@@ -150,9 +147,14 @@ class W8A8Buffer(SymmBuffer):
                 raise ValueError("save_shared_gate_up=False conflicts with saving shared GMM1")
             stage_transport = bf16 or mma_type == "fp8xfp8"
             udma_available = stage_transport and hasattr(api._extension(), "training_udma_qps")
-            if need_grad and udma_available:
+            if udma_available:
                 ext = api._extension()
-                udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
+                if need_grad:
+                    udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
+                else:
+                    # Default inference to ForwardDispatch | ForwardCombine UDMA.
+                    # Small-BS Decode callers can explicitly pass forward_dispatch="mte", forward_combine="mte".
+                    udma_stages = 3
             for i, engine in enumerate(stages):
                 if engine not in (None, "mte", "udma"):
                     raise ValueError("Stage transport must be mte or udma")
@@ -231,8 +233,8 @@ class W8A8Buffer(SymmBuffer):
                 raise ValueError("Variable token counts require FP8xFP4")
             if route_weight_before_quant and (mma_type != "fp8xfp4" or num_topk > 8):
                 raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
-            if num_experts % size or num_experts // size > (32 if bf16 else 128):
-                raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
+            if num_experts % size or num_experts // size > (64 if bf16 else 128):
+                raise ValueError(f"Experts must divide EP, with at most {64 if bf16 else 128} local experts")
             _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type)
             if route_weight_before_gmm2 is None:
                 route_weight_before_gmm2 = bool(need_grad)
@@ -260,7 +262,7 @@ class W8A8Buffer(SymmBuffer):
                 # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
                 # Preserve every original token QP and use spare IDs for forward weights.
                 udma_qps = max(udma_qps, min(2 * udma_qps, 56))
-            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size)
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size) if need_grad else 0
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。

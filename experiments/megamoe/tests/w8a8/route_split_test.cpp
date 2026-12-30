@@ -29,7 +29,7 @@ void CheckLaunch()
         assert(!(bf & kFlexSaveBatch) && (bf | kFlexSaveBatch) == mx);
         assert(bool(bf & kFlexFold) == FitsFlexFold(ep, slots, kTokens, kTopK, 3584));
         assert(bool(bf & kFlexRouteSplit) == (ep <= 32));
-        assert(bool(bf & kFlexPeerCut) == (ep == 32 || ep == 64));
+        assert(bool(bf & kFlexPeerCut) == (ep >= 32 && ep <= 128));
     }
     for (auto ep : {32U, 64U, 128U}) {
         const auto slots = 2U * 384U / ep;

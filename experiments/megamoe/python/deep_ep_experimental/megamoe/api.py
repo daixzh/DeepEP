@@ -126,7 +126,7 @@ class _MegaRuntime(Runtime):
         self._megamoe_train = bf16 or w8a8_training
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
-        self._megamoe_udma_port_weighted_qps = (bf16_training or w8a8_training) and udma_qps > 0
+        self._megamoe_udma_port_weighted_qps = udma_qps > 0
         self._megamoe_udma_sparse_lanes = udma_sparse_lanes if udma_qps > 0 else 0
         self._megamoe_ranks_per_node = ranks_per_node if self._megamoe_udma_sparse_lanes > 0 else 0
         self._megamoe_udma_token_qps = udma_token_qps if self._megamoe_udma_sparse_lanes > 0 else 0
@@ -265,7 +265,7 @@ class SymmBuffer:
         mma_type: str = "fp8xfp4",
         activation: str = "swiglu",
         *,
-        ranks_per_node: int = 0,
+        ranks_per_node: int | None = None,
         timeout: int = 120,
         need_grad: bool = False,
         flexbal: bool = False,
@@ -276,6 +276,11 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         redispatch_x: bool = False,
         shared_gmm1_save_type: str = "bf16",
+        forward_dispatch: str | None = None,
+        forward_combine: str | None = None,
+        backward_redispatch: str | None = None,
+        backward_dispatch: str | None = None,
+        backward_combine: str | None = None,
         _extra_symmetric_bytes: int = 0,
         _external_buffers=(),
         udma_stages: int | None = None,
@@ -290,6 +295,9 @@ class SymmBuffer:
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
+        if ranks_per_node is None:
+            ranks_per_node = min(size, 8) if (bf16 and (size <= 8 or size % 8 == 0)) else 0
+        stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
         error = None
         udma_qps = token_qps = udma_sparse_lanes = 0
         try:
@@ -330,9 +338,28 @@ class SymmBuffer:
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
             bf16_training = bf16 and need_grad is True
+            udma_available = bf16 and hasattr(_extension(), "training_udma_qps")
             if udma_stages is None:
-                udma_stages = getattr(_extension(), "bf16_default_udma_stages", 0) if bf16_training else 0
+                if bf16_training:
+                    udma_stages = getattr(_extension(), "bf16_default_udma_stages", 0)
+                elif udma_available:
+                    # Default BF16 inference to ForwardDispatch | ForwardCombine UDMA.
+                    # Small-BS Decode callers can explicitly pass forward_dispatch="mte", forward_combine="mte".
+                    udma_stages = 3
+                else:
+                    udma_stages = 0
             integer("udma_stages", udma_stages, 0, 31)
+            for i, engine in enumerate(stages):
+                if engine not in (None, "mte", "udma"):
+                    raise ValueError("Stage transport must be mte or udma")
+                if engine is not None and (not bf16 or (i >= 2 and not need_grad)):
+                    raise ValueError("Transport settings require BF16; backward stages require training")
+                if engine == "udma" and not udma_available:
+                    raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
+                if engine == "udma":
+                    udma_stages |= 1 << i
+                elif engine == "mte":
+                    udma_stages &= ~(1 << i)
             if _external_buffers:
                 raise ValueError("Legacy external VMM buffers were replaced by SymmetricWeightArena")
             integer("symmetric_weight_layers", symmetric_weight_layers, 0, 1024)
@@ -340,17 +367,19 @@ class SymmBuffer:
             if symmetric_weight_layers and not bf16_training:
                 raise ValueError("symmetric_weight_layers requires BF16 training SymmBuffer")
             if udma_stages:
-                if not bf16_training:
-                    raise ValueError("UDMA stage mask requires BF16 training")
+                if not bf16:
+                    raise ValueError("UDMA stage mask requires BF16")
+                if not bf16_training and (udma_stages & ~3):
+                    raise ValueError("Backward UDMA stages require BF16 training")
                 get_qps = getattr(_extension(), "training_udma_qps", None)
                 if get_qps is None:
                     raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
                 token_qps = int(get_qps())
                 udma_qps = token_qps
-                if _reserve_replica_weight_qps and udma_stages & 1:
+                if _reserve_replica_weight_qps and bf16_training and udma_stages & 1:
                     # Ascend950 SDK ACLSHMEM_MAX_QP_NUM. Preserve every token QP.
                     udma_qps = max(token_qps, min(2 * token_qps, 56))
-            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size)
+            udma_sparse_lanes = _resolve_megamoe_udma_sparse_lanes(udma_qps, token_qps, world_size=size) if bf16_training else 0
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。

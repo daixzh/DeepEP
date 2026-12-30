@@ -374,8 +374,9 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       udma_qps_(udma_qps)
 {
     const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
-    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || (weight_before_gmm2 && udma_qps > 0U)),
-                "invalid BF16 training transport");
+    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
+                    (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
+                "invalid BF16 transport");
 #ifndef DEEPEP_MEGAMOE_UDMA
     TORCH_CHECK(stage_bits == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
 #endif

@@ -128,7 +128,7 @@ public:
         replica_.Bind(descriptor);
         replica_.weightSlotBase = descriptor[MegaMoeBalance::kForwardWeightSlotBase];
     }
-    __aicore__ inline void BindForwardStaging(GM_ADDR staging)
+    __aicore__ inline void BindForwardStaging(GM_ADDR staging, bool allowDirectRows = true)
     {
         if (staging) {
             const auto* t = params_.tilingData;
@@ -137,12 +137,24 @@ public:
             params_.workspaceInfo.combineRowsReady = staging;
             params_.workspaceInfo.dispatchStaging =
                 (t->udmaStages & MegaMoeTransport::ForwardDispatch) ? staging + flags : nullptr;
+#ifdef DEEPEP_MEGAMOE_UDMA
+            auto& workspace = params_.workspaceInfo;
+            if (allowDirectRows && workspace.dispatchStaging && !t->bf16Dispatch &&
+                MegaMoeTransport::UseW8A8DirectRows(t->udmaStages)) {
+                const uint32_t pitch = W8A8DispatchRowPitch(*t);
+                if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
+                    workspace.dispatchRowPitch = pitch;
+                    workspace.dispatchRevScalePtr =
+                        workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
+                }
+            }
+#endif
         }
     }
     __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp,
                                              GM_ADDR staging)
     {
-        BindForwardStaging(staging);
+        BindForwardStaging(staging, !dispatch && !scales);
         params_.workspaceInfo.savedDispatchBf16Ptr = scales ? nullptr : dispatch;
         params_.workspaceInfo.savedDispatchFp8Ptr = scales ? dispatch : nullptr;
         params_.workspaceInfo.savedDispatchScalePtr = scales;
@@ -153,20 +165,6 @@ public:
         params_.workspaceInfo.savedPlaneRows = params_.workspaceInfo.saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
             params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
-#ifdef DEEPEP_MEGAMOE_UDMA
-        // Inference never binds training state. Saved-X calls keep the compact
-        // planes used by the backward pass, including saved BF16 Dispatch.
-        auto& workspace = params_.workspaceInfo;
-        const auto& t = *params_.tilingData;
-        if (workspace.dispatchStaging && routes && !dispatch && !scales && !t.bf16Dispatch &&
-            MegaMoeTransport::UseW8A8DirectRows(t.udmaStages)) {
-            const uint32_t pitch = W8A8DispatchRowPitch(t);
-            if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
-                workspace.dispatchRowPitch = pitch;
-                workspace.dispatchRevScalePtr = workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
-            }
-        }
-#endif
     }
 
 private:
@@ -271,7 +269,7 @@ private:
     {
         const uint32_t steady = mGroupsPerWave_;
         if constexpr (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT) return steady;
-        if (!params_.workspaceInfo.savedRoutesPtr || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
+        if (!params_.workspaceInfo.combineRowsReady || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
             return steady;
         }
         const uint32_t edge = steady / 2U;
@@ -1274,9 +1272,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
             if (!done && !miss && owned.count) {
                 if (!blocking && pairCombine && sentRows + owned.count > turnRows) return false;
                 sentRows += owned.count;
-                // A nonblocking training hit already saw every FIX for this logical
+                // A nonblocking hit already saw every FIX for this logical
                 // group. The counter is monotonic even when the data slot is reused.
-                if (!TopkWeightsPrefetch || blocking) {
+                if (blocking) {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
                     MegaMoeTrainTimerFlagScope ready(trainingTimer_, false, 0x84, e, blockIdx_,
                                                        candidate.tokenIndexInExpert / L1_TILE_M_256);
@@ -1494,7 +1492,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // Full waves repeatedly map each peer node to one slot in every QP quartet.
         // Permute logical bands only. All turns of this wave use the same owner mapping.
-        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+        if (params_.workspaceInfo.combineRowsReady && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
             dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
             commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
             (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
@@ -1531,7 +1529,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         // The first wave has no Y in flight. Never exchange ownership
         // based on local progress, and never revisit a partial turn.
-        if (producedWaves == 0U && params_.workspaceInfo.savedRoutesPtr &&
+        if (producedWaves == 0U && params_.workspaceInfo.combineRowsReady &&
             params_.workspaceInfo.dispatchRowPitch && !slots &&
             (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
             initialPeers = true;
@@ -2282,8 +2280,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     const uint32_t slots = params_.tilingData->scratchWaveSlots;
-    const bool lagGmm2 =
-        params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
+    const bool lagGmm2 = params_.workspaceInfo.combineRowsReady != nullptr &&
+                         params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
     using WeightKey = GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                              QuantScaleOutType, false>;
     using RowKey = GmmKernel::MxMatmulKey<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
@@ -2813,7 +2811,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
 
 // Borrow only the inactive route scratch before input publication. The reset
 // tensor has already been zeroed and is live until ResetSyncStatus.
-template <typename QuantOutType>
+template <typename QuantOutType, bool TopkWeightsPrefetch>
 __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const MoeStageCommonConfig& common,
                                               const Params& params, const QuantProcessConfig& config,
                                               SharedMXPair sharedX, uint32_t resetOffset)
@@ -2823,12 +2821,13 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     constexpr uint32_t batch = 4U;
     const uint32_t h = common.tokenHiddenDim;
     const uint32_t scales = h / 32U;
-    const uint32_t probBytes = common.topK * 4U;
+    const uint32_t probBytes = TopkWeightsPrefetch ? common.topK * 4U : 0U;
     const uint32_t scalePitch = config.quantScaleAlignBytes;
     const uint32_t wire = config.quantTokenScaleAlignBytes;
-    // Only full vector rows with complete 32-byte probability blocks. All
+    // Only full vector rows with complete 32-byte probability blocks (when prefetched). All
     // other layouts retain QuantizeLocalTokens, including its masked tails.
-    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+    if (!h || h % 256U || scales > 256U ||
+        (TopkWeightsPrefetch && (!probBytes || probBytes > 128U || probBytes % 32U)) ||
         config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
         scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
     constexpr uint32_t tempBytes = 2048U;
@@ -2846,7 +2845,9 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     GlobalTensor<float> probs;
     GlobalTensor<uint8_t> packets, data, scale;
     x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr));
-    probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    if constexpr (TopkWeightsPrefetch) {
+        probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    }
     packets.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
     data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
     scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
@@ -2863,12 +2864,14 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         WaitFlag<HardEvent::V_MTE2>(ev);
         DataCopy(input, x[row * h], n * h);
         // MTE2 owns the suffix only after all three preceding stores retired.
-        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
-        auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
         WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
-        DataCopyPad(suffix, probs[row * common.topK],
-                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
-                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        if constexpr (TopkWeightsPrefetch) {
+            LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+            auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
+            DataCopyPad(suffix, probs[row * common.topK],
+                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                        DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
     issue(0U, 0U);
@@ -2922,10 +2925,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
     bool batched = false;
-    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+    if constexpr (g_coreType == AIV && QuantMode != E2M1_QUANT &&
                   Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
-        batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
-                                                       sharedX, resetOffset);
+        batched = TryQuantizePacketBatch<QuantOutType, TopkWeightsPrefetch>(aivJob_, commonConfig_, params_,
+                                                                            quantProcessConfig_, sharedX, resetOffset);
     }
     if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
@@ -2947,9 +2950,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
         }
     }
-    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
-        if (GetSubBlockIdx() == 1U) {
-            replica_.ResetReady(GetBlockIdx() / 2);
+    if constexpr (g_coreType == AIV) {
+        if constexpr (TopkWeightsPrefetch) {
+            if (GetSubBlockIdx() == 1U) {
+                replica_.ResetReady(GetBlockIdx() / 2);
+            }
         }
         if (params_.workspaceInfo.combineRowsReady) {
             auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
@@ -2958,9 +2963,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 WriteGmByPassDCache(ready + group * INT_CACHELINE, int32_t{0});
         }
         DataSyncBarrier<MemDsbT::ALL>();
-        if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
-            replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
-                                params_.tilingData->hiddenDim / 2);
+        if constexpr (TopkWeightsPrefetch) {
+            if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
+                replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
+                                    params_.tilingData->hiddenDim / 2);
+        }
     }
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if constexpr (g_coreType == AIV) {

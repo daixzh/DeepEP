@@ -1154,8 +1154,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
     uint32_t owner = blockIdx_;
 #ifdef DEEPEP_MEGAMOE_UDMA
     if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
-        K3Bf16Transport(*params_.tilingData)) {
-        owner = K3Bf16Band(blockIdx_, range.begin.wave, blockNum_, worldSize_, rows);
+        params_.tilingData->routeWeightBeforeGmm2) {
+        owner = Bf16ForwardQuartetBand(blockIdx_, range.begin.wave, blockNum_, worldSize_,
+                                       params_.tilingData->dispatchRanksPerNode, rows);
     }
 #endif
     const auto owned = GetRotatedBalancedTokenRange(rows, owner, blockNum_, range.begin.packed);
