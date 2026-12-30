@@ -18,6 +18,16 @@ struct PeerCounts {
     }
 };
 
+// A cache lives for one immutable count table on one vector worker. Only
+// adjacent slices of the same expert share a cut. Rotation and revisits
+// compute both boundaries anew. Never retain a consumed extraPeers counter.
+struct SpanBoundary {
+    uint32_t expert = UINT32_MAX;
+    uint32_t end = 0;
+    MegaMoeImpl::PeerRowCut upper{};
+    uint32_t onlySource = UINT32_MAX;
+};
+
 // Dispatch reads and Combine writes the same packed source row for each expert row.
 template <class Prefix>
 struct PeerRowLayout {
@@ -25,6 +35,7 @@ struct PeerRowLayout {
     uint32_t peers, experts, rank;
     uint32_t ranksPerNode = 0;
     bool fastCut = false;
+    SpanBoundary* boundary = nullptr;
 
     MEGA_MOE_PEER_HOST_DEVICE inline uint32_t SourceRow(const Slice& s, const MegaMoeImpl::PeerTransfer& t) const
     {
@@ -44,9 +55,41 @@ struct PeerRowLayout {
         const uint64_t expertBase = slice.packed - slice.row;
         const PeerCounts<Prefix> counts{countsPrefix, experts, slice.expert, slice.fullRows};
         const auto& limits = MegaMoeImpl::GetCachedPeerRowLimits(cache, counts, slice.expert, peers);
+        if (begin >= end) return;
+        const uint32_t first = slice.row;
+        const uint32_t stop = first + slice.rows;
+        const uint32_t lo = static_cast<uint32_t>(begin - expertBase);
+        const uint32_t hi = static_cast<uint32_t>(end - expertBase);
+        MegaMoeImpl::PeerTransferState initial{};
+        const MegaMoeImpl::PeerTransferState* prepared = nullptr;
+        if (fastCut && boundary && peers && !MegaMoeImpl::CanUseRegularPeerSlice(limits, peers, first, stop)) {
+            const bool same = boundary->expert == slice.expert;
+            if (limits.maximum == limits.total && limits.total > 0U) {
+                // A single nonempty source uses identity route ordinals. Preserve
+                // the caller's exact send interval and sparse QP lane splitting.
+                if (!same || boundary->onlySource >= peers) {
+                    uint32_t src = 0;
+                    while (src + 1U < peers && !counts.Get(src)) ++src;
+                    boundary->onlySource = src;
+                    boundary->expert = slice.expert;
+                    boundary->end = 0U;
+                }
+                const MegaMoeImpl::PeerTransfer span{boundary->onlySource, lo, hi - lo, lo};
+                visit(span, begin);
+                return;
+            }
+            const auto left = same && boundary->end == first
+                                  ? boundary->upper
+                                  : MegaMoeImpl::FastPeerRowCut(counts, peers, limits, first);
+            const auto right = MegaMoeImpl::FastPeerRowCut(counts, peers, limits, stop);
+            initial = {left, right, 0U, first};
+            prepared = &initial;
+            boundary->expert = slice.expert;
+            boundary->end = stop;
+            boundary->upper = right;
+        }
         MegaMoeImpl::PeerTransferCursor<PeerCounts<Prefix>> cursor(
-            counts, limits, slice.row, slice.row + slice.rows, static_cast<uint32_t>(begin - expertBase),
-            static_cast<uint32_t>(end - expertBase), peers, rank, ranksPerNode, fastCut);
+            counts, limits, first, stop, lo, hi, peers, rank, ranksPerNode, prepared, fastCut);
         MegaMoeImpl::PeerTransfer transfer{};
         while (cursor.Next(transfer)) {
             visit(transfer, expertBase + transfer.destinationRow);

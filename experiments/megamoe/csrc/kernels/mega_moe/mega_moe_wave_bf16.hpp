@@ -250,6 +250,7 @@ private:
     // Dispatch and Combine can visit different experts in the same forward.
     MegaMoeImpl::PeerRowLimitsCache dispatchPeerLimits_{};
     MegaMoeImpl::PeerRowLimitsCache combinePeerLimits_{};
+    MegaMoeBF16Impl::Wave::SpanBoundary combineBoundary_{};
     MegaMoeImpl::PeerRowLimitsCache savePeerLimits_{};
     LocalTensor<int32_t> waveCumsum_;
     LocalTensor<int32_t> waveSourcePrefix_;
@@ -1426,6 +1427,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
                                        worldSize_,    expertPerRank_,
                                        rankId_,       params_.tilingData->dispatchRanksPerNode};
     layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
+    layout.boundary = &combineBoundary_;
     auto* sliceOutput = reinterpret_cast<__gm__ bfloat16_t*>(SliceOutput(scratchRow));
     const uint32_t rpn = params_.tilingData->dispatchRanksPerNode;
     layout.ForEachSpan(
