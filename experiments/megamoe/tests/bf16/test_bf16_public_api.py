@@ -146,7 +146,13 @@ def test_public_signature_and_export():
         "weight_grad_out",
         "shared_x",
         "shared_out",
+        "plan",
+        "peer_home_weights",
+        "backward_weights_provider",
+        "weight_version",
+        "weight_layout",
     ]
+    assert inspect.signature(api.bf16_mega_moe).parameters["weight_layout"].default == "canonical"
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
 
@@ -394,8 +400,9 @@ def test_invalid_options_rejected(buffer, kwargs, error):
 def test_capture_state_belongs_to_its_graph(buffer, monkeypatch):
     b, calls, _ = buffer
     x, p, w1, w2 = inputs(b)
-    package = importlib.import_module("deep_ep_experimental.megamoe")
-    monkeypatch.setattr(package, "_C", SimpleNamespace(timer_enabled=True), raising=False)
+    extension = api._extension()
+    extension.timer_enabled = True
+    monkeypatch.setattr(api, "_extension", lambda: extension)
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
     with TimerCapture(b) as capture:

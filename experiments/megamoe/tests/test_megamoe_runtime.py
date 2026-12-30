@@ -130,7 +130,7 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         try:
             assert len(created) == 1
             assert created[0][:3] == (0, 2, capacity)
-            assert created[0][-3:] == (bf16 or w8a8, qps, w8a8 and bool(qps))
+            assert created[0][-3:] == (bf16 or w8a8, qps, bool(qps))
             assert (runtime.stream is caller) == (bf16 or w8a8)
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):

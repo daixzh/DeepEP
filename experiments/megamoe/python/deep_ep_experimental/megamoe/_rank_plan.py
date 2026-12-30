@@ -4,7 +4,6 @@ import hashlib
 import pickle
 
 import numpy as np
-import torch
 
 from .balancing_plan import _locality_source_quota, _proportional_source_quota, _source_quota, plan_from_quota
 
@@ -134,6 +133,8 @@ class HostRankPlan:
     """Host-solved FixedOwnerPlan materialized onto NPU with the same contract as W8A8DeviceRankPlan."""
 
     def __init__(self, plan, physical_ids, device, *, fixed_owner=False):
+        import torch
+
         self.snapshot = plan
         self.physical_ids = physical_ids
         self.mapping = torch.from_numpy(np.ascontiguousarray(plan.physical_to_logical, dtype=np.int32).copy()).to(device)

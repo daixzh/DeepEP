@@ -262,4 +262,5 @@ def test_megamoe_udma_plan(tmp_path_factory):
     assert compile_res.returncode == 0, compile_res.stdout + compile_res.stderr
     run_res = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
     assert run_res.returncode == 0, run_res.stdout + run_res.stderr
-    assert "OK world=128 totalQps=56 lanes=4" in run_res.stdout
+    for spec in (4, 12):
+        assert f"OK world=128 totalQps=56 spec={spec} " in run_res.stdout

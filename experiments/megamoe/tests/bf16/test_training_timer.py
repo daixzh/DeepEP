@@ -72,13 +72,25 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
     )
 
 
-def test_schema_matches_device_header(timer):
+@pytest.mark.parametrize("detail", [False, True])
+def test_schema_matches_device_header(timer, detail):
     header = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
         encoding="utf-8"
     )
+    # The unified device header appends the pipeline events only in detail builds.
+    header, matches = re.subn(
+        r"#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL\n(.*?)#endif",
+        r"\1" if detail else "",
+        header,
+        flags=re.S,
+    )
+    assert matches > 0
+    dynamic = timer.p.UNIFIED_DYNAMIC_NAMES
+    if not detail:
+        dynamic = dynamic[: dynamic.index("AIC_PIPELINE_WAIT")]
     for enum, sentinel, expected in (
-        ("FixedTiming", "FIXED_TIMING_COUNT", timer.p.FIXED_NAMES),
-        ("DynamicTimingType", "DYNAMIC_TYPE_COUNT", timer.p.DYNAMIC_NAMES),
+        ("FixedTiming", "FIXED_TIMING_COUNT", timer.p.UNIFIED_FIXED_NAMES),
+        ("DynamicTimingType", "DYNAMIC_TYPE_COUNT", dynamic),
     ):
         body = re.search(r"enum " + enum + r"\s*\{(.*?)\};", header, re.S)[1]
         names = [x.split("=")[0].strip() for x in body.split(",") if x.strip() and sentinel not in x]
