@@ -434,9 +434,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 ):
                     raise RuntimeError("rebuild the BF16 wheel with shared pipeline support")
                 if api._extension().bf16_forward_schedule != 0:
-                    raise ValueError(
-                        "balanced training options require the interleaved BF16 wheel"
-                    )
+                    raise ValueError("balanced training options require the interleaved BF16 wheel")
                 udma_stages = 31
                 # Per-expert dX needs dZ readiness in physical slot order, not
                 # the dynamic replica order used by in-kernel weight restore.
@@ -1163,14 +1161,9 @@ def balanced_bf16_mega_moe(
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
-        # Compact restore reads the admitted map before the routed kernel is launched.
-        # Shared per-expert backward needs an admitted map before restoring replicas.
-        # Shared per-expert backward needs an admitted map before restoring replicas.
-        defer_status = direct_home and not preload and (fused or async_home) and not (
-            fused and training.expert_backward_pipeline
-        ) and not (
-            fused and training.expert_backward_pipeline
-        )
+        # Preloaded replicas and the shared per-expert pipeline use the admitted map.
+        admit_first = preload or (fused and training.expert_backward_pipeline)
+        defer_status = direct_home and not admit_first and (fused or async_home)
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)

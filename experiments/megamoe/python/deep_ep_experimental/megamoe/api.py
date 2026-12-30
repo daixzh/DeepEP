@@ -467,7 +467,8 @@ class SymmBuffer:
                 num_experts // size,
                 max_recv_tokens,
                 route_weight_before_gmm2,
-                **({"ranks_per_node": ranks_per_node} if ranks_per_node else {}),
+                # Only the cross-node relay window depends on the node width.
+                **({"ranks_per_node": ranks_per_node} if _training_options.x_relay else {}),
                 **_training_options.native_kwargs(),
             )
         else:

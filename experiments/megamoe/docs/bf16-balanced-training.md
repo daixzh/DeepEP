@@ -11,14 +11,14 @@
 | `source_replay` | 关闭 | 保存分发前的 X，反向重新分发。直接读取 Home 权重，前反向按需恢复紧凑副本，使用独立的 X 和 dY 区域 |
 | `expert_backward_pipeline` | 关闭 | 均衡 SwiGLU 反向行数。在有副本梯度映射且满足内核条件时，按专家 dZ 就绪顺序推进 dX，并按实际行数和矩阵分块调度 dW |
 | `expert_backward_stages` | `None` | 开启流水后默认启用全部阶段。可传入非空且不重复的列表或元组，从 `swiglu`（按行均衡）、`dw`（权重梯度分块均衡）、`dx`（逐专家输入梯度）中选择 |
-| `compact_replica_weights` | 关闭 | 共享融合、原生重分发时，直接读取 Home 权重，只为副本槽分配执行权重。可独立于反向流水开启 |
+| `compact_replica_weights` | 关闭 | 共享融合、原生重分发时，先确认规划成功，再由调用流预载副本，省去核内副本读取描述符。可独立于反向流水开启 |
 | `x_relay` | 关闭 | 将 X 分段发给各远端节点的代理，再由目的卡在节点内合并连续行读取。仅当反向也重分发 X 时才中转反向 X。dY 保持直传 |
 
 ### 兼容性
 
 `redispatch_x` 继续控制融合共享专家时的原生重分发，默认开启。非融合时，即使显式传入 `redispatch_x=True`，也不会开启新增路径。启用 `fuse_shared_and_redispatch` 时应关闭 `source_replay` 和 `x_relay`。非共享融合的紧凑副本由 `source_replay` 负责，不需要也不能再设置 `compact_replica_weights=True`。
 
-BF16 训练要求 `api_protocol=7` 和 `balance_protocol=4`。从旧版升级时请重新构建并安装完整 wheel。此前使用 `HY4_P0_RELAY=x` 的调用方应移除该环境变量，并在每个 rank 显式设置所需参数。旧变量仅触发迁移提示，不参与调度。单机只启用回放和反向流水时，应保持 `x_relay=False`。
+BF16 训练要求 `api_protocol=16` 和 `balance_protocol=4`。请重新构建并安装完整 wheel。在线规划直接读取 Home 权重，执行缓冲区只存放副本。显式启用源输入回放或共享融合的紧凑预载时，先完成准入再恢复副本。单机保持 `x_relay=False`。
 
 ### 共享专家输入和裁剪
 
@@ -43,11 +43,10 @@ routed, shared = balanced_bf16_mega_moe(
 按 [MegaMoE 构建说明](../README.md) 构建，使用以下值覆盖示例中的同名选项。所有 rank 使用同一版 Python、Host 和 Device 代码。
 
 ```bash
-export DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0
 export DEEPEP_MEGAMOE_UDMA=ON
 ```
 
-BF16 训练默认构建模式 1。表中选项使用模式 0 的交错调度，启用前请按上面的参数重新构建并安装。运行时设置环境变量不会切换已编译的调度。不启用这些选项时，原有模式 1 的行为不变。
+BF16 训练与推理统一使用交错流水。扩展的 `bf16_forward_schedule` 固定返回 `0`，构建时无需额外指定调度。
 
 上游的 `planner_mode` 和 `locality_quota` 可与这些选项一起配置，默认分别为 `"default"` 和 `False`。所有 rank 必须使用相同的规划参数。偏载通信分段开关 `DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT` 沿用上游默认值，可单独设为 `0` 关闭，不改变回放、反向流水或中转设置。
 
@@ -67,7 +66,7 @@ BF16 训练默认构建模式 1。表中选项使用模式 0 的交错调度，�
 
 ### UDMA 建链与中转
 
-在 32 个 Token QP 下，默认使用 `DEEPEP_MEGAMOE_UDMA_QP_MODE=on_demand`。所有 rank 在创建缓冲区前统一设为 `dense` 可切换到全量建链。`DEEPEP_SHMEM_DENSE_QPS=1` 也会强制全量建链。两种模式都向 Python 传入 `udma_stages=31`，内部启动参数单独编码队列模式。
+默认全量建链，`DEEPEP_MEGAMOE_UDMA_QP_MODE=auto` 和 `dense` 效果相同。在 32 个 Token QP 下可显式选择 `on_demand`（4+8）或 `sparse4w12`（4+12）。`DEEPEP_SHMEM_DENSE_QPS=1` 强制全量建链。以上模式均向 Python 传入 `udma_stages=31`，内部启动参数单独编码队列模式。
 
 按需建链时，每个非本卡对端保留 4 个 Token QP。中转分两步执行。
 
@@ -104,9 +103,9 @@ def make_buffer(group, max_recv_tokens):
 | 关 | 开 | 每节点一份 X | 192 MiB |
 | 开 | 开 | 一份 dY 和每节点一份 X | 216 MiB |
 
-数值为窗口布局增量，不含对齐、逐层快照、工作区及其他分配。逐专家反向流水本身不新增对称窗口。直接使用原生接口时，`bf16_buffer_size` 和 `BF16Plan` 的三个开关及 `ranks_per_node` 必须一致，Python 接口会自动传递。
+数值为窗口布局增量，不含对齐、逐层快照、工作区及其他分配。逐专家反向流水本身不新增对称窗口。直接使用原生接口时，`bf16_buffer_size` 和 `BF16Plan` 的三个开关必须一致。启用中转时，二者的 `ranks_per_node` 也必须一致。Python 接口会自动传递。
 
-启用源输入回放时，反向临时工作区按调用申请，结束后交还分配器，保留核内控制区清零。共享的通信上下文可以跨计划复用。分配器可能继续缓存空闲块，实际显存峰值要以整卡物理 HBM 采样为准。
+源输入回放的反向工作区按调用分配，部分临时数据放在回放区尾部，减少单次连续分配的大小。两块工作区的边界由 Host 和 Device 共用的布局计算确定。反向结束后缓存分配器可复用空闲块，显存峰值以整卡物理 HBM 采样为准。
 
 ## 验证
 

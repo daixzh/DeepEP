@@ -459,6 +459,24 @@ static void CheckBf16LargeEpTransport()
 {
     using MegaMoeImpl::Bf16DispatchPairFits;
     using MegaMoeImpl::Bf16LargeEpTrainingTransport;
+    using MegaMoeImpl::Bf16ForwardQuartetBand;
+    // A rotation changes the logical row band only. The worker must stay
+    // within its quartet, and every band must still be covered exactly once.
+    for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {
+        for (uint32_t wave = 0; wave < 8; ++wave) {
+            bool visited[32]{};
+            for (uint32_t worker = 0; worker < 32; ++worker) {
+                const auto band = Bf16ForwardQuartetBand(worker, wave, 32, world, 8, 8192);
+                assert(band / 4 == worker / 4 && !visited[band]);
+                visited[band] = true;
+                if (world == 8) assert(band == worker);
+                if (world > 8 && wave == 1 && worker == 0) assert(band != worker);
+                assert(Bf16ForwardQuartetBand(worker, wave, 32, world, 4, 8192) == worker);
+                assert(Bf16ForwardQuartetBand(worker, wave, 32, world, 8, 8191) == worker);
+                if (worker < 24) assert(Bf16ForwardQuartetBand(worker, wave, 24, world, 8, 8192) == worker);
+            }
+        }
+    }
     struct Tiling {
         uint32_t k, n, topK, dispatchRanksPerNode, epWorldSize, routeWeightBeforeGmm2;
     };

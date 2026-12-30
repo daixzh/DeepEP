@@ -319,6 +319,10 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
         u.copy_(a)
         v.copy_(b)
 
+    def descriptor(mapping, ready, *, stream_weights):
+        assert not compact and stream_weights
+        return torch.ones(1)
+
     owner._rank_plan = plan
     owner._balance = SimpleNamespace(
         base_offset=16,
@@ -326,8 +330,8 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
         restore_replica_weights=restore,
         rank_outputs=lambda ids: (ids, torch.zeros((1, 2), dtype=torch.int32), None),
         rank_control=lambda *args: torch.tensor(0),
-        make_forward_descriptor=lambda *args: torch.ones(1),
-        publish_weights=lambda *a: None,
+        make_forward_descriptor=descriptor,
+        publish_weights=lambda *a: pytest.fail("direct shared weights must not be republished"),
     )
 
     def forward(out, src, ids, p, u, v, cap, limit, mode, timer, save_x, desc, shared, **kw):
@@ -335,9 +339,10 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
         assert not save_x and (desc is not None) == (replicas and not compact)
         assert len(shared) == 5 and shared[0].shape == (2, 128)
         assert kw["shared_activation_clamp"] == 0 and limit == 10
-        assert kw.get("compact_replica_weights", False) == compact
-        assert u.size(0) == v.size(0) == (1 if compact else 2)
-        assert ("home_weights" in kw) == compact
+        # Both online paths read Home directly. Only preloading skips the descriptor.
+        assert kw["compact_replica_weights"]
+        assert u.size(0) == v.size(0) == owner.replica_slots
+        assert all(w.size(0) == owner.home_experts for w in kw["home_weights"])
         assert "planner_status" not in kw
         shared[4].copy_(shared[0])
         return SimpleNamespace(y=out.copy_(src), counts=ids, saved_state=torch.empty(0), dispatch_output=None)
@@ -348,9 +353,10 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
         assert kw["source_replay"] and kw["shared_activation_clamp"] == 0
         assert not kw.get("restore_replicas_in_kernel", False)
         assert kw.get("expert_backward_mask", 7) == (mask or 7)
-        assert kw.get("compact_replica_weights", False) == compact
+        assert kw["compact_replica_weights"]
+        assert u.size(0) == v.size(0) == owner.replica_slots
         assert len(args) == (7 if replicas else 4)
-        a, b = kw.get("home_weights", (u[:1], v[:1]))
+        a, b = kw["home_weights"]
         assert torch.all(a == dispatch[0, 0]) and torch.all(b == dispatch[0, 0])
         if replicas:
             assert torch.equal(u[-1:], a) and torch.equal(v[-1:], b)
@@ -395,6 +401,8 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
             weight_grad_out=destinations,
         )
         assert out.grad_fn.call.training.source_replay is False
+        assert out.grad_fn.call.direct_home
+        assert out.grad_fn.call.compact_replica_weights is compact
         if compact:
             assert out.grad_fn.call.execution is None
         runs.append((out, sout, (owner.x, owner.topk_weights, sx), (w1, w2, sw1, sw2), destinations))
